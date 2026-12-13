@@ -1,0 +1,225 @@
+"""Loopback API. Bind each bearer credential to an owner at startup."""
+
+import json
+from contextlib import asynccontextmanager
+from hmac import compare_digest
+from threading import Event, Thread
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from psycopg import Error as DatabaseError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+from .gateway import Gateway, GatewayError
+from .runner import Worker
+from .storage import StorageError, Store
+
+
+def unique_fields(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate field")
+    return values
+
+
+class RequestRoute(APIRoute):
+    """Reject ambiguous decisions before the framework chooses a value."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def checked(request: Request):
+            for name in ("content-type", "idempotency-key", "last-event-id", "content-length"):
+                if len(request.headers.getlist(name)) > 1:
+                    raise HTTPException(422, "duplicate_header")
+            if request.method in {"POST", "PUT"}:
+                length = request.headers.get("content-length", "0")
+                if "transfer-encoding" in request.headers or not length.isdecimal():
+                    raise HTTPException(400, "invalid_framing")
+                if len(length) > 6 or int(length) > 100_000:
+                    raise HTTPException(413, "request_too_large")
+                data = await request.body()
+                if data:
+                    try:
+                        value = json.loads(data.decode(), object_pairs_hook=unique_fields)
+                        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+                    except (ValueError, RecursionError):
+                        raise HTTPException(422, "invalid_request") from None
+            response = await handle(request)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return checked
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+
+class Principal(Input):
+    token: SecretStr = Field(min_length=32, max_length=256)
+    tenant: str = Field(pattern=r"^[\w.-]{1,64}$")
+    user: str = Field(pattern=r"^[\w.-]{1,64}$")
+    approve: bool = False
+
+    @property
+    def owner(self):
+        return self.tenant, self.user
+
+
+class Start(Input):
+    prompt: str = Field(min_length=1, max_length=4096)
+
+
+class Document(Input):
+    content: str = Field(min_length=1, max_length=8192)
+    if_version: int = Field(ge=0)
+
+
+class Decision(Input):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    approve: bool
+
+
+def create_app(
+    store: Store,
+    principals: list[Principal],
+    gateway: Gateway | None = None,
+    *,
+    embedded_worker: bool = True,
+    tracing=None,
+) -> FastAPI:
+    credentials = {p.token.get_secret_value(): p for p in principals}
+    if (
+        not credentials
+        or len(credentials) != len(principals)
+        or any(not (key.isascii() and key.isprintable()) or " " in key for key in credentials)
+    ):
+        raise ValueError("Invalid or duplicate runtime credential")
+    mode = "local" if gateway else "demo"
+    stop = Event()
+    worker = Thread(target=Worker(store, gateway).serve, args=(stop,), daemon=True)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if embedded_worker:
+            worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            if embedded_worker:
+                worker.join(timeout=3)
+            if tracing is not None:
+                tracing.force_flush(timeout_millis=5000)
+
+    app = FastAPI(
+        telemetry={"auto_configure": False, "tracing": False, "metrics": False, "logs": False},
+        title="Polyagent Runtime",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+    )
+
+    app.router.route_class = RequestRoute
+
+    def authenticate(request: Request) -> Principal:
+        values = request.headers.getlist("authorization")
+        if len(values) == 1 and values[0].isascii():
+            for key, principal in credentials.items():
+                if compare_digest(values[0], "Bearer " + key):
+                    return principal
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    Caller = Annotated[Principal, Depends(authenticate)]
+
+    @app.exception_handler(RequestValidationError)
+    async def bad_request(request, exc):
+        return JSONResponse({"detail": "invalid_request"}, status_code=422)
+
+    @app.exception_handler(StorageError)
+    async def denied(request, exc):
+        status = {"not_found": 404, "conflict": 409, "expired": 410}.get(str(exc), 422)
+        return JSONResponse({"detail": str(exc)}, status_code=status)
+
+    @app.exception_handler(DatabaseError)
+    async def unavailable(request, exc):
+        return JSONResponse({"detail": "storage_unavailable"}, status_code=503)
+
+    @app.get("/health/live")
+    def live():
+        return {"status": "live"}
+
+    @app.get("/health/ready")
+    def ready():
+        try:
+            store.check(worker=embedded_worker)
+            if gateway:
+                gateway.check()
+        except (StorageError, GatewayError, DatabaseError):
+            raise HTTPException(503, "dependency_unavailable") from None
+        if embedded_worker and not worker.is_alive():
+            raise HTTPException(503, "worker_unavailable")
+        return {
+            "status": "ready",
+            "mode": mode,
+            "worker": "embedded" if embedded_worker else "external",
+        }
+
+    @app.post("/sessions", status_code=201)
+    def create_session(caller: Caller):
+        return {"id": store.create_session(caller.owner)}
+
+    @app.put("/memories/{filename}")
+    def put(filename: str, doc: Document, caller: Caller):
+        version = store.put_memory(
+            caller.owner, "/memories/" + filename, doc.content, doc.if_version
+        )
+        return {"version": version}
+
+    @app.get("/memories/{filename}")
+    def get(filename: str, caller: Caller):
+        return store.read_memory(caller.owner, "/memories/" + filename)
+
+    @app.post("/sessions/{session_id}/runs", status_code=202)
+    def start(
+        session_id: UUID,
+        body: Start,
+        caller: Caller,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ):
+        return {
+            "id": store.enqueue(caller.owner, str(session_id), idempotency_key, body.prompt, mode)
+        }
+
+    @app.get("/runs/{run_id}")
+    def run(run_id: UUID, caller: Caller):
+        return store.get_run(caller.owner, str(run_id))
+
+    @app.get("/runs/{run_id}/events")
+    def events(
+        run_id: UUID, caller: Caller, after: int = 0, last_event_id: int | None = Header(None)
+    ):
+        cursor = after if last_event_id is None else last_event_id
+        rows = store.events(caller.owner, str(run_id), cursor)
+        # A bounded replay. Clients reconnect with the last sequence number.
+        body = "".join(
+            f"id: {row['seq']}\nevent: {row['kind']}\ndata: {json.dumps(row)}\n\n" for row in rows
+        )
+        return Response(body, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    @app.post("/runs/{run_id}/cancel", status_code=204)
+    def cancel(run_id: UUID, caller: Caller):
+        store.cancel(caller.owner, str(run_id))
+
+    @app.post("/approvals/{approval_id}/decision", status_code=204)
+    def decide(approval_id: UUID, body: Decision, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.decide(caller.owner, str(approval_id), body.digest, body.approve)
+
+    return app

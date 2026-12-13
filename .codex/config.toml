@@ -1,0 +1,19 @@
+# Codex CLI configuration — Tier 1 base template
+
+# --- Sandbox / Approval policy ---
+# Host default: workspace-write + on-request.
+# - workspace-write: allows file edits / shell execution inside the workspace; blocks external network and system writes
+# - on-request: asks for approval only when the model deems it necessary
+#
+# DevContainer: under Docker's default seccomp profile, which the template's
+# Compose file keeps, bubblewrap cannot create user namespaces, so sandboxed
+# shell calls fail. Run headless Codex there as:
+#   codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "<prompt>" </dev/null
+# That is a compatibility measure, not a security boundary: commands run
+# unsandboxed, and docker.sock grants host-level power. Outside containers,
+# keep this default. See REFERENCE.md §"Codex sandbox bypass (DevContainer only)".
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[features]
+hooks = true

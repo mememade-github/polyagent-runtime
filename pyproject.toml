@@ -1,0 +1,40 @@
+[project]
+name = "polyagent-runtime"
+version = "0.1.0"
+description = "Session and approval runtime for local agent workflows"
+requires-python = ">=3.11,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
+dependencies = [
+    "deepagents>=0.7.49,<0.8",
+    "langchain-core>=1,<2",
+    "fastapi>=0.168.0,<1",
+    "pydantic>=2.12,<3",
+    "httpx>=0.28,<1",
+    "psycopg[binary]>=3.2,<4",
+    "uvicorn>=0.34,<1",
+    "opentelemetry-sdk>=1.37,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.37,<2",
+    "langsmith>=0.4,<1",
+    "requests>=2.32,<3",
+]
+
+[project.scripts]
+polyagent-runtime = "polyagent_runtime.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+demo = [
+    "pgserver==0.1.4",
+]
+dev = ["pytest>=8,<10", "ruff>=0.12,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

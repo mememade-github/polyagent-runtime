@@ -1,0 +1,16 @@
+# Optional host-local proxy. Inference serves its example-chat profile on port 8000.
+model_list:
+  - model_name: local-text
+    litellm_params:
+      model: hosted_vllm/example-chat
+      api_base: os.environ/INFERENCE_BASE_URL
+      timeout: 55
+      num_retries: 0
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+litellm_settings:
+  drop_params: false
+  num_retries: 0
+  turn_off_message_logging: true
+router_settings:
+  num_retries: 0

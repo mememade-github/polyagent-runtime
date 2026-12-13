@@ -1,0 +1,288 @@
+"""Use a dedicated PostgreSQL test database with no live workers."""
+
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from polyagent_runtime.storage import StorageError, Store
+
+PATH = "/memories/note.txt"
+CALL = {"id": "call", "name": "read_document", "path": PATH, "version": 1, "policy": "read-v1"}
+
+
+@pytest.fixture(scope="module")
+def store():
+    dsn = os.environ.get("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Set TEST_DATABASE_URL for PostgreSQL integration tests")
+    db = Store(dsn)
+    db.migrate()
+    db.migrate()
+    db.check(worker=True)
+    return db
+
+
+@pytest.fixture
+def owner(store):
+    identity = (str(uuid4()), str(uuid4()))
+    yield identity
+    # Isolate subsequent queue tests even after an assertion failure.
+    with store._transaction("api", identity) as db:
+        pending = db.execute(
+            "SELECT id FROM runs WHERE status IN ('queued','running','awaiting_approval')"
+        ).fetchall()
+    for row in pending:
+        store.cancel(identity, row["id"])
+
+
+def pending_read(store, owner, ttl=60):
+    store.put_memory(owner, PATH, "private", 0)
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "key", f"read {PATH}@1", "demo")
+    job = store.claim("first", 60)
+    assert job["id"] == run and job["owner"] == owner and job["approved"] is None
+    store.request_approval(run, job["generation"], CALL, ttl)
+    return run, store.get_run(owner, run)["approval"]
+
+
+def test_readiness_requires_embedded_worker_role(store, monkeypatch):
+    # Use a transaction-local test identity, without changing the bootstrap login.
+    connect = psycopg.connect
+    with connect(store.dsn) as db:
+        if db.execute("SHOW is_superuser").fetchone()[0] != "on":
+            pytest.skip("SET SESSION AUTHORIZATION requires a test superuser")
+
+    @contextmanager
+    def api_login(dsn, **kwargs):
+        with connect(dsn, **kwargs) as db, db.transaction(force_rollback=True):
+            login = psycopg.sql.Identifier("test_" + uuid4().hex)
+            db.execute(psycopg.sql.SQL("CREATE ROLE {} NOLOGIN").format(login))
+            db.execute(
+                psycopg.sql.SQL("GRANT polyagent_api, polyagent_approver TO {}").format(login)
+            )
+            db.execute(psycopg.sql.SQL("SET SESSION AUTHORIZATION {}").format(login))
+            yield db
+
+    monkeypatch.setattr(psycopg, "connect", api_login)
+    store.check()
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        store.check(worker=True)
+
+
+def test_owner_and_database_roles(store, owner):
+    run, approval = pending_read(store, owner)
+    for other in [(owner[0], "other"), ("other", owner[1])]:
+        with pytest.raises(StorageError, match="not_found"):
+            store.events(other, run)
+        with pytest.raises(StorageError, match="not_found"):
+            store.decide(other, approval["id"], approval["digest"], True)
+        with pytest.raises(StorageError, match="not_found"):
+            store.read_memory(other, PATH)
+        with store._transaction("api", other) as db:
+            assert db.execute("SELECT * FROM runs").fetchall() == []
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                db.execute("INSERT INTO sessions(tenant_id,user_id) VALUES (%s,%s)", owner)
+
+    with store._transaction("api") as db:
+        assert not db.execute("SELECT * FROM events").fetchall()
+    with store._transaction("approver", owner) as db:
+        assert db.execute("SELECT kind FROM events").fetchall() == [{"kind": "approval.requested"}]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("SELECT content FROM memories")
+    for role in ("api", "approver", "worker"):
+        with (
+            store._transaction(role, owner) as db,
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+        ):
+            db.execute("UPDATE events SET kind='other' WHERE run_id=%s", (run,))
+    with (
+        store._transaction("worker", owner) as db,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        db.execute("UPDATE memories SET content='other'")
+
+
+def test_rejected_event_rolls_back_state_and_cursor(store, owner, monkeypatch):
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "key", "hello", "demo")
+    append = store._append
+    with monkeypatch.context() as patch:
+        # API clients may cancel their runs but cannot record an approval.
+        patch.setattr(
+            store, "_append", lambda db, r, kind, data: append(db, r, "approval.granted", data)
+        )
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            store.cancel(owner, run)
+    assert store.get_run(owner, run)["status"] == "queued"
+    store.cancel(owner, run)
+    assert [(e["seq"], e["kind"]) for e in store.events(owner, run)] == [
+        (1, "run.queued"),
+        (2, "run.cancelled"),
+    ]
+
+
+def test_memory_compare_and_set(store, owner):
+    for path in ("/memories/../note.txt", "/memories/x/y.txt", "/memories/note.txt\n"):
+        with pytest.raises(StorageError, match="invalid"):
+            store.put_memory(owner, path, "test", 0)
+    for content in ('{"api_key": "example"}', "-----BEGIN PRIVATE KEY-----", "x" * 8193):
+        with pytest.raises(StorageError, match="invalid"):
+            store.put_memory(owner, PATH, content, 0)
+    assert store.put_memory(owner, PATH, "original", 0) == 1
+    with ThreadPoolExecutor(2) as pool:
+        writes = [pool.submit(store.put_memory, owner, PATH, v, 1) for v in ("one", "two")]
+    (winner,) = [i for i, job in enumerate(writes) if not job.exception()]
+    assert writes[winner].result() == 2
+    with pytest.raises(StorageError, match="conflict"):
+        writes[1 - winner].result()
+    assert store.read_memory(owner, PATH) == {"content": ("one", "two")[winner], "version": 2}
+    with store._transaction("api", owner) as db:
+        revisions = db.execute("SELECT content FROM memories ORDER BY version").fetchall()
+        assert len(revisions) == 2 and revisions[0]["content"] == "original"
+
+
+def test_queue_races_fencing_and_cancellation(store, owner):
+    session = store.create_session(owner)
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [
+            pool.submit(store.enqueue, owner, session, "key", "hello", "demo") for _ in range(2)
+        ]
+        run = jobs[0].result()
+        assert jobs[1].result() == run
+        for args in (
+            ("key", "hello", "local"),
+            ("key", "other", "demo"),
+            ("other", "hello", "demo"),
+        ):
+            with pytest.raises(StorageError, match="conflict"):
+                store.enqueue(owner, session, *args)
+        claims = list(pool.map(lambda worker: store.claim(worker, 1), ("a", "b")))
+    (first,) = [job for job in claims if job]
+    assert first["id"] == run
+    time.sleep(1.05)
+    with pytest.raises(StorageError, match="conflict"):
+        store.renew(run, first["generation"], 60)
+    next_job = store.claim("replacement", 60)
+    assert next_job["generation"] == first["generation"] + 1
+    with pytest.raises(StorageError, match="conflict"):
+        store.fail(run, first["generation"], "stale")
+    store.renew(run, next_job["generation"], 60)
+    store.cancel(owner, run)
+    with pytest.raises(StorageError, match="conflict"):
+        store.finish(run, next_job["generation"], "late", 1)
+    assert store.get_run(owner, run)["status"] == "cancelled"
+    assert store.enqueue(owner, session, "key", "hello", "demo") == run
+    assert not store.claim("other", 60)
+
+
+def test_bound_approval_and_receipt_replay(store, owner):
+    run, approval = pending_read(store, owner)
+    changed = Store(store.dsn, policy="read-v2")
+    with pytest.raises(StorageError, match="conflict"):
+        store.decide(owner, approval["id"], "wrong", True)
+    with pytest.raises(StorageError, match="conflict"):
+        changed.decide(owner, approval["id"], approval["digest"], True)
+    store.decide(owner, approval["id"], approval["digest"], True)
+    with pytest.raises(StorageError, match="conflict"):
+        store.decide(owner, approval["id"], approval["digest"], False)
+
+    worker = Store(store.dsn)
+    job = worker.claim("replacement", 60)
+    assert job["id"] == run and job["approved"] == CALL
+    generation = job["generation"]
+    with pytest.raises(StorageError, match="conflict"):
+        worker.finish(run, generation, "skipped", None)
+    for change in (
+        {"id": "new"},
+        {"path": "/memories/b.txt"},
+        {"version": 2},
+        {"version": True},
+        {"policy": "read-v2"},
+        {"extra": None},
+    ):
+        with pytest.raises(StorageError, match="conflict"):
+            worker.execute_read(run, generation, {**CALL, **change})
+    with pytest.raises(StorageError, match="conflict"):
+        changed.execute_read(run, generation, CALL)
+
+    worker.renew(run, generation, 1)
+    original = worker.execute_read(run, generation, CALL)
+    assert original == {"version": 1, "content": "private"}
+    store.put_memory(owner, PATH, "updated", 1)
+    time.sleep(1.05)
+    replay = Store(store.dsn)
+    retry = replay.claim("resumed", 60)
+    with pytest.raises(StorageError, match="conflict"):
+        worker.execute_read(run, generation, CALL)
+    assert replay.execute_read(run, retry["generation"], retry["approved"]) == original
+    replay.finish(run, retry["generation"], original["content"], None)
+    assert store.get_run(owner, run)["result"] == "private"
+    events = store.events(owner, run, after=2)
+    assert [e["kind"] for e in events] == [
+        "approval.requested",
+        "approval.granted",
+        "run.claimed",
+        "tool.completed",
+        "run.claimed",
+        "run.succeeded",
+    ]
+    assert events[-1]["data"]["usage"] is None
+
+
+@pytest.mark.parametrize("approve_first", [False, True])
+def test_expiry_before_decision_or_before_read(store, owner, approve_first):
+    run, approval = pending_read(store, owner, ttl=1)
+    args = (owner, approval["id"], approval["digest"], True)
+    if approve_first:
+        store.decide(*args)
+        job = store.claim("late", 60)
+    time.sleep(1.05)
+    if approve_first:
+        with pytest.raises(StorageError, match="expired"):
+            store.execute_read(run, job["generation"], CALL)
+        store.fail(run, job["generation"], "expired")
+        assert store.get_run(owner, run)["error"] == "expired"
+    else:
+        with pytest.raises(StorageError, match="expired"):
+            store.decide(*args)
+        assert store.get_run(owner, run)["status"] == "cancelled"
+        assert store.events(owner, run)[-1]["kind"] == "approval.expired"
+    assert all(event["kind"] != "tool.completed" for event in store.events(owner, run))
+
+
+@pytest.mark.parametrize("approve_first", [False, True])
+def test_target_version_is_checked_again(store, owner, approve_first):
+    run, approval = pending_read(store, owner)
+    args = (owner, approval["id"], approval["digest"])
+    if approve_first:
+        store.decide(*args, True)
+    store.put_memory(owner, PATH, "new", 1)
+    if approve_first:
+        job = store.claim("second", 60)
+        with pytest.raises(StorageError, match="conflict"):
+            store.execute_read(run, job["generation"], CALL)
+    else:
+        with pytest.raises(StorageError, match="conflict"):
+            store.decide(*args, True)
+        store.decide(*args, False)
+        assert store.get_run(owner, run)["status"] == "cancelled"
+        assert not store.claim("second", 60)
+
+
+def test_history_is_bounded_and_separates_modes(store, owner):
+    session = store.create_session(owner)
+    for index, mode in enumerate(["local", "local", "demo", "local", "local"]):
+        run = store.enqueue(owner, session, str(index), f"q{index}", mode)
+        worker = store.claim("worker", 60)
+        store.finish(run, worker["generation"], f"a{index}", 3)
+    assert store.history(owner, session, "local") == [
+        {"role": role, "content": prefix + str(index)}
+        for index in (1, 3, 4)
+        for role, prefix in (("user", "q"), ("assistant", "a"))
+    ]
+    assert [m["content"] for m in store.history(owner, session, "demo")] == ["q2", "a2"]

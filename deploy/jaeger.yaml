@@ -1,0 +1,35 @@
+# Single-user workstation. Run from a private data directory.
+extensions:
+  jaeger_storage:
+    backends:
+      traces:
+        badger:
+          ephemeral: false
+          directories:
+            keys: ./trace-keys
+            values: ./trace-values
+          ttl:
+            spans: 24h
+  jaeger_query:
+    storage:
+      traces: traces
+    http:
+      endpoint: 127.0.0.1:16686
+    grpc:
+      endpoint: 127.0.0.1:16685
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: traces
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [jaeger_storage_exporter]

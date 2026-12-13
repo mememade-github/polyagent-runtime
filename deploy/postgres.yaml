@@ -1,0 +1,19 @@
+# Optional development database for clients on the Docker host.
+name: polyagent-runtime-db
+services:
+  db:
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate a password for the development database}
+      POSTGRES_DB: runtime
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - state:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "runtime"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  state:

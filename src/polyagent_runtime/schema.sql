@@ -1,0 +1,176 @@
+-- Bootstrap with a database owner. Service logins need membership in the
+-- roles they use, never table ownership, CREATEROLE, SUPERUSER or BYPASSRLS.
+CREATE SCHEMA IF NOT EXISTS polyagent;
+SET LOCAL search_path TO polyagent, pg_catalog, pg_temp;
+DO $$
+DECLARE
+    name text;
+BEGIN
+    FOREACH name IN ARRAY ARRAY['polyagent_api', 'polyagent_worker', 'polyagent_approver']
+    LOOP
+        BEGIN
+            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOBYPASSRLS', name);
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = name
+                           AND NOT (rolcanlogin OR rolsuper OR rolbypassrls)) THEN
+                RAISE EXCEPTION 'Unsafe runtime role %', name;
+            END IF;
+        END;
+        -- PostgreSQL 16 grants a role creator membership without SET by default.
+        IF NOT pg_has_role(current_user, name, 'SET') THEN
+            EXECUTE format('GRANT %I TO CURRENT_USER', name);
+        END IF;
+    END LOOP;
+END $$;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    seq bigint NOT NULL DEFAULT 0,
+    UNIQUE (id, tenant_id, user_id)
+);
+
+-- Queue and lease metadata. Inputs, tool calls and answers live in events.
+CREATE TABLE IF NOT EXISTS runs (
+    id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    request_key text NOT NULL,
+    request_digest text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    status text NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued','running','awaiting_approval','cancelled','succeeded','failed')),
+    worker text,
+    generation bigint NOT NULL DEFAULT 0,
+    lease_until timestamptz,
+    CHECK ((status = 'running') = (worker IS NOT NULL AND lease_until IS NOT NULL)),
+    FOREIGN KEY (session_id, tenant_id, user_id) REFERENCES sessions(id, tenant_id, user_id),
+    UNIQUE (session_id, request_key),
+    UNIQUE (id, session_id, tenant_id, user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_run ON runs (session_id)
+    WHERE status IN ('queued','running','awaiting_approval');
+CREATE INDEX IF NOT EXISTS claim_queue ON runs (created_at)
+    WHERE status IN ('queued','running');
+
+CREATE TABLE IF NOT EXISTS events (
+    id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    run_id text NOT NULL,
+    seq bigint NOT NULL,
+    kind text NOT NULL,
+    data jsonb NOT NULL,
+    generation bigint NOT NULL,
+    actor text NOT NULL,
+    policy_version text NOT NULL,
+    schema_version integer NOT NULL DEFAULT 1 CHECK (schema_version = 1),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (session_id, seq),
+    FOREIGN KEY (run_id, session_id, tenant_id, user_id)
+        REFERENCES runs(id, session_id, tenant_id, user_id)
+);
+-- One read-only tool in this protocol. Its completion event is the receipt.
+CREATE UNIQUE INDEX IF NOT EXISTS one_per_run ON events (run_id, kind)
+    WHERE kind <> 'run.claimed';
+CREATE INDEX IF NOT EXISTS event_order ON events (run_id, seq);
+
+-- Immutable expiry and digest. The request and decision events hold the
+-- proposed arguments and record who approved, rejected or cancelled them.
+CREATE TABLE IF NOT EXISTS approvals (
+    id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    run_id text NOT NULL UNIQUE,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    digest text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    FOREIGN KEY (run_id, session_id, tenant_id, user_id)
+        REFERENCES runs(id, session_id, tenant_id, user_id)
+);
+
+-- A direct user upload creates a new, independently addressable revision.
+CREATE TABLE IF NOT EXISTS memories (
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    path text NOT NULL CHECK (path ~ '^/memories/[a-zA-Z0-9_-]{1,64}\.txt$'),
+    version bigint NOT NULL CHECK (version > 0),
+    content text NOT NULL CHECK (length(content) <= 8192),
+    content_hash text NOT NULL,
+    source_id text NOT NULL DEFAULT gen_random_uuid()::text,
+    policy_version text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, user_id, path, version)
+);
+
+DO $$
+DECLARE
+    t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories']
+    LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+        EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+        BEGIN
+            EXECUTE format($policy$
+                CREATE POLICY own_rows ON %I USING (
+                    tenant_id = current_setting('app.tenant_id', true)
+                    AND user_id = current_setting('app.user_id', true))
+            $policy$, t);
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END;
+    END LOOP;
+    -- A trusted worker discovers tenant/user via the queue, then binds the
+    -- transaction to that owner before accessing any session data.
+    BEGIN
+        CREATE POLICY queue_access ON runs TO polyagent_worker USING (true);
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+        CREATE POLICY approval_view ON events AS RESTRICTIVE FOR SELECT TO polyagent_approver
+            USING (kind IN ('approval.requested','approval.granted','approval.rejected','approval.expired'));
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+        CREATE POLICY queue_insert ON runs AS RESTRICTIVE FOR INSERT TO polyagent_api
+            WITH CHECK (status = 'queued' AND generation = 0);
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+        CREATE POLICY state_update ON runs AS RESTRICTIVE FOR UPDATE WITH CHECK (
+            CASE current_user
+                WHEN 'polyagent_api' THEN status = 'cancelled'
+                WHEN 'polyagent_approver' THEN status IN ('queued','cancelled')
+                WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
+                ELSE false
+            END);
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+        CREATE POLICY event_writer ON events AS RESTRICTIVE FOR INSERT WITH CHECK (
+            CASE current_user
+                WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled')
+                WHEN 'polyagent_approver' THEN kind IN (
+                    'approval.granted', 'approval.rejected', 'approval.expired')
+                WHEN 'polyagent_worker' THEN kind IN (
+                    'run.claimed', 'approval.requested', 'tool.completed', 'run.succeeded', 'run.failed')
+                ELSE false
+            END);
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+END $$;
+
+GRANT USAGE ON SCHEMA polyagent TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT UPDATE(seq) ON sessions TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT INSERT ON sessions, runs, memories TO polyagent_api;
+GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
+GRANT UPDATE(status) ON runs TO polyagent_approver;
+GRANT UPDATE(generation) ON runs TO polyagent_worker;
+GRANT INSERT ON approvals TO polyagent_worker;
+GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
+GRANT SELECT(path, version, tenant_id, user_id) ON memories TO polyagent_approver;

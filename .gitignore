@@ -1,0 +1,64 @@
+# =============================================================================
+# Polyagent Runtime - Git Ignore
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Environment configuration (sensitive)
+# -----------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# -----------------------------------------------------------------------------
+# Node.js
+# -----------------------------------------------------------------------------
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# -----------------------------------------------------------------------------
+# VS Code
+# -----------------------------------------------------------------------------
+.vscode/settings.local.json
+*.code-workspace
+
+# -----------------------------------------------------------------------------
+# Claude Code (local files — never committed)
+# -----------------------------------------------------------------------------
+.claude/settings.local.json
+.claude/worktrees/
+.mcp.json
+
+# -----------------------------------------------------------------------------
+# Misc
+# -----------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.temp
+*.bak
+*~
+
+# Serena MCP — per-project state (auto-generated, do not track)
+.serena/
+
+# Session state belongs to the local workspace, never the template history.
+/wip/
+
+# Local inputs, environments and generated output
+*.zip
+*.pdf
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.pem
+*.key
+*.log
+.pytest_cache/
+.ruff_cache/
+.coverage
