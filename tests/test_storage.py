@@ -51,28 +51,35 @@ def pending_read(store, owner, ttl=60):
     return run, store.get_run(owner, run)["approval"]
 
 
-def test_readiness_requires_embedded_worker_role(store, monkeypatch):
+def test_readiness_checks_only_the_roles_a_command_uses(store, monkeypatch):
     # Use a transaction-local test identity, without changing the bootstrap login.
     connect = psycopg.connect
     with connect(store.dsn) as db:
         if db.execute("SHOW is_superuser").fetchone()[0] != "on":
             pytest.skip("SET SESSION AUTHORIZATION requires a test superuser")
+    granted = []
 
     @contextmanager
-    def api_login(dsn, **kwargs):
+    def login(dsn, **kwargs):
         with connect(dsn, **kwargs) as db, db.transaction(force_rollback=True):
-            login = psycopg.sql.Identifier("test_" + uuid4().hex)
-            db.execute(psycopg.sql.SQL("CREATE ROLE {} NOLOGIN").format(login))
-            db.execute(
-                psycopg.sql.SQL("GRANT polyagent_api, polyagent_approver TO {}").format(login)
-            )
-            db.execute(psycopg.sql.SQL("SET SESSION AUTHORIZATION {}").format(login))
+            name = psycopg.sql.Identifier("test_" + uuid4().hex)
+            db.execute(psycopg.sql.SQL("CREATE ROLE {} NOLOGIN").format(name))
+            roles = psycopg.sql.SQL(", ").join(map(psycopg.sql.Identifier, granted))
+            db.execute(psycopg.sql.SQL("GRANT {} TO {}").format(roles, name))
+            db.execute(psycopg.sql.SQL("SET SESSION AUTHORIZATION {}").format(name))
             yield db
 
-    monkeypatch.setattr(psycopg, "connect", api_login)
+    monkeypatch.setattr(psycopg, "connect", login)
+    # serve --external-worker
+    granted[:] = ["polyagent_api", "polyagent_approver"]
     store.check()
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         store.check(worker=True)
+    # work
+    granted[:] = ["polyagent_worker"]
+    store.check(worker=True, api=False)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        store.check()
 
 
 def test_owner_and_database_roles(store, owner):

@@ -153,8 +153,9 @@ class Store:
                 _scope(db, owner)
             yield db
 
-    def check(self, *, worker: bool = False) -> None:
-        roles = ("api", "approver", "worker") if worker else ("api", "approver")
+    def check(self, *, worker: bool = False, api: bool = True) -> None:
+        """Check the roles a command uses: the API's two, the worker's, or all three."""
+        roles = (("api", "approver") if api else ()) + (("worker",) if worker else ())
         for role in roles:
             with self._transaction(role) as db:
                 db.execute(
