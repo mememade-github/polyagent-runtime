@@ -65,6 +65,8 @@ class Principal(Input):
     tenant: str = Field(pattern=r"^[\w.-]{1,64}$")
     user: str = Field(pattern=r"^[\w.-]{1,64}$")
     approve: bool = False
+    # A configured name for the credential, recorded with decisions. Never the token.
+    id: str = Field(pattern=r"^[\w.-]{1,64}$")
 
     @property
     def owner(self):
@@ -97,6 +99,8 @@ def create_app(
     if (
         not credentials
         or len(credentials) != len(principals)
+        or len({(p.owner, p.id) for p in principals}) != len(principals)
+        or any(p.id in credentials for p in principals)
         or any(not (key.isascii() and key.isprintable()) or " " in key for key in credentials)
     ):
         raise ValueError("Invalid or duplicate runtime credential")
@@ -220,6 +224,6 @@ def create_app(
     def decide(approval_id: UUID, body: Decision, caller: Caller):
         if not caller.approve:
             raise HTTPException(403, "approval_forbidden")
-        store.decide(caller.owner, str(approval_id), body.digest, body.approve)
+        store.decide(caller.owner, str(approval_id), body.digest, body.approve, caller.id)
 
     return app

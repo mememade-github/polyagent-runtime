@@ -117,9 +117,9 @@ def _expired(db, approval):
 def _approved(db, run):
     approval = _approval(db, run)
     if approval:
+        granted = _event(db, run, "approval.granted")
         _require(
-            _event(db, run, "approval.granted")
-            == {"id": approval["id"], "digest": approval["digest"]},
+            granted and (granted["id"], granted["digest"]) == (approval["id"], approval["digest"]),
             "conflict",
         )
     return approval
@@ -401,8 +401,9 @@ class Store:
             self._append(db, run, "approval.requested", {**row, "call": call})
             _release(db, run, "awaiting_approval")
 
-    def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool) -> None:
-        _require(type(approve) is bool)
+    def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool, by: str) -> None:
+        """Record the decision, the deciding credential and the permission it relied on."""
+        _require(type(approve) is bool and _text(by) and re.fullmatch(r"[\w.-]{1,64}", by))
         with self._transaction("approver", owner) as db:
             row = db.execute("SELECT run_id FROM approvals WHERE id=%s", (approval_id,)).fetchone()
             _require(row, "not_found")
@@ -420,7 +421,8 @@ class Store:
                 decision = "approval.granted"
             else:
                 decision = "approval.rejected"
-            self._append(db, run, decision, {"id": approval_id, "digest": digest})
+            data = {"id": approval_id, "digest": digest, "by": by, "basis": "approve_flag"}
+            self._append(db, run, decision, data)
             db.execute(
                 "UPDATE runs SET status=%s WHERE id=%s",
                 ("queued" if decision == "approval.granted" else "cancelled", run["id"]),

@@ -19,7 +19,7 @@ from polyagent_runtime.storage import Store
 def demo(db):
     db.migrate()
     key = secrets.token_urlsafe(32)
-    owner = Principal(token=key, tenant="example", user="reader", approve=True)
+    owner = Principal(token=key, tenant="example", user="reader", approve=True, id="demo-reader")
     app = create_app(db, [owner], embedded_worker=False)
     with TestClient(app, headers={"Authorization": "Bearer " + key}) as api:
         sid = api.post("/sessions").raise_for_status().json()["id"]

@@ -80,7 +80,7 @@ def test_owner_and_database_roles(store, owner):
         with pytest.raises(StorageError, match="not_found"):
             store.events(other, run)
         with pytest.raises(StorageError, match="not_found"):
-            store.decide(other, approval["id"], approval["digest"], True)
+            store.decide(other, approval["id"], approval["digest"], True, by="reader")
         with pytest.raises(StorageError, match="not_found"):
             store.read_memory(other, PATH)
         with store._transaction("api", other) as db:
@@ -184,12 +184,12 @@ def test_bound_approval_and_receipt_replay(store, owner):
     run, approval = pending_read(store, owner)
     changed = Store(store.dsn, policy="read-v2")
     with pytest.raises(StorageError, match="conflict"):
-        store.decide(owner, approval["id"], "wrong", True)
+        store.decide(owner, approval["id"], "wrong", True, by="reader")
     with pytest.raises(StorageError, match="conflict"):
-        changed.decide(owner, approval["id"], approval["digest"], True)
-    store.decide(owner, approval["id"], approval["digest"], True)
+        changed.decide(owner, approval["id"], approval["digest"], True, by="reader")
+    store.decide(owner, approval["id"], approval["digest"], True, by="reader")
     with pytest.raises(StorageError, match="conflict"):
-        store.decide(owner, approval["id"], approval["digest"], False)
+        store.decide(owner, approval["id"], approval["digest"], False, by="reader")
 
     worker = Store(store.dsn)
     job = worker.claim("replacement", 60)
@@ -239,7 +239,7 @@ def test_expiry_before_decision_or_before_read(store, owner, approve_first):
     run, approval = pending_read(store, owner, ttl=1)
     args = (owner, approval["id"], approval["digest"], True)
     if approve_first:
-        store.decide(*args)
+        store.decide(*args, by="reader")
         job = store.claim("late", 60)
     time.sleep(1.05)
     if approve_first:
@@ -249,7 +249,7 @@ def test_expiry_before_decision_or_before_read(store, owner, approve_first):
         assert store.get_run(owner, run)["error"] == "expired"
     else:
         with pytest.raises(StorageError, match="expired"):
-            store.decide(*args)
+            store.decide(*args, by="reader")
         assert store.get_run(owner, run)["status"] == "cancelled"
         assert store.events(owner, run)[-1]["kind"] == "approval.expired"
     assert all(event["kind"] != "tool.completed" for event in store.events(owner, run))
@@ -260,7 +260,7 @@ def test_target_version_is_checked_again(store, owner, approve_first):
     run, approval = pending_read(store, owner)
     args = (owner, approval["id"], approval["digest"])
     if approve_first:
-        store.decide(*args, True)
+        store.decide(*args, True, by="reader")
     store.put_memory(owner, PATH, "new", 1)
     if approve_first:
         job = store.claim("second", 60)
@@ -268,8 +268,8 @@ def test_target_version_is_checked_again(store, owner, approve_first):
             store.execute_read(run, job["generation"], CALL)
     else:
         with pytest.raises(StorageError, match="conflict"):
-            store.decide(*args, True)
-        store.decide(*args, False)
+            store.decide(*args, True, by="reader")
+        store.decide(*args, False, by="reader")
         assert store.get_run(owner, run)["status"] == "cancelled"
         assert not store.claim("second", 60)
 

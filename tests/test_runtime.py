@@ -18,8 +18,14 @@ from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import Store
 
 
-def person(tenant, user="alex", *, approve=False):
-    return Principal(tenant=tenant, user=user, token=token_urlsafe(), approve=approve)
+def person(tenant, user="alex", *, approve=False, id=None):
+    return Principal(
+        tenant=tenant,
+        user=user,
+        token=token_urlsafe(),
+        approve=approve,
+        id=id if id is not None else uuid4().hex,
+    )
 
 
 def auth(p):
@@ -42,6 +48,13 @@ def test_credentials():
         create_app(None, [p, p])
     with pytest.raises(ValueError):
         create_app(None, [])
+    with pytest.raises(ValueError):
+        create_app(None, [p, person("one", id=p.id)])
+    with pytest.raises(ValueError):
+        Principal(tenant="one", user="alex", token=token_urlsafe())
+    with pytest.raises(ValueError):
+        create_app(None, [p, person("one", id=p.token.get_secret_value())])
+    create_app(None, [p, person("another", id=p.id)])
 
 
 def test_disabled_tools():

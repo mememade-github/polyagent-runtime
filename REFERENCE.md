@@ -37,11 +37,11 @@ The command creates missing objects and can run again against the same schema. I
 
 ### Identities and startup
 
-The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user and an optional boolean `approve` flag. An approval-enabled identity can decide requests in its own tenant and user scope. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
+The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user, a required `id` and an optional boolean `approve` flag. Use a distinct ID for each credential of the same tenant and user. The server rejects missing or duplicate IDs within that scope and IDs equal to configured tokens. Tenant, user and `id` take 1–64 letters, digits, underscores, dots or hyphens. An approval-enabled identity can decide requests in its own tenant and user scope, and the decision event records its `id`, never the token. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
 
 ```sh
 export RUNTIME_TOKEN="$(openssl rand -hex 32)"
-export RUNTIME_IDENTITIES="$(printf '[{"tenant":"demo","user":"reader","approve":true,"token":"%s"}]' "$RUNTIME_TOKEN")"
+export RUNTIME_IDENTITIES="$(printf '[{"tenant":"demo","user":"reader","approve":true,"id":"reader-cli","token":"%s"}]' "$RUNTIME_TOKEN")"
 export RUNTIME_MODE=demo
 uv run --locked polyagent-runtime serve --port 8787
 ```
