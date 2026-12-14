@@ -8,7 +8,7 @@ from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
 from .gateway import Gateway, GatewayError
-from .harness import invoke
+from .harness import Usage, invoke
 from .storage import MODES, StorageError, Store
 from .telemetry import span
 
@@ -29,6 +29,7 @@ class Worker:
         if not job:
             return False
         run, generation = job["id"], job["generation"]
+        usage = Usage()
 
         def read(call):
             return self.store.execute_read(run, generation, call)
@@ -48,13 +49,21 @@ class Worker:
             ):
                 history = self.store.history(job["owner"], job["session_id"], self.mode)
                 renew()
-                response, usage, attempts = invoke(job, history, self.gateway, read, renew)
+                response, _, attempts = invoke(job, history, self.gateway, read, renew, usage=usage)
                 if isinstance(response, dict):
                     self.store.request_approval(
-                        run, generation, response, 300, usage=usage, attempts=attempts
+                        run,
+                        generation,
+                        response,
+                        300,
+                        usage=usage.total,
+                        usage_partial=usage.partial,
+                        attempts=attempts,
                     )
                 else:
-                    self.store.finish(run, generation, response, usage)
+                    self.store.finish(
+                        run, generation, response, usage.total, usage_partial=usage.partial
+                    )
         except DatabaseError:
             # A lost acknowledgement may follow a commit. Reclaim via the log.
             raise
@@ -67,7 +76,7 @@ class Worker:
                 logger.error("Agent failed (%s)", type(exc).__name__)
                 code = "agent_failure"
             try:
-                self.store.fail(run, generation, code, getattr(exc, "usage", None))
+                self.store.fail(run, generation, code, usage.total, usage_partial=usage.partial)
             except StorageError as stale:
                 if str(stale) != "conflict":
                     raise

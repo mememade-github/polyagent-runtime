@@ -97,7 +97,8 @@ def _events(body: str) -> Iterator[str]:
     """Require a complete SSE event, even for the terminal marker."""
     body = body.replace("\r\n", "\n")
     data = []
-    for line in body.split("\n"):
+    # The field after the last newline has no terminator. It cannot close an event.
+    for line in body.split("\n")[:-1]:
         if line.startswith(":") or line == "event: message":
             continue
         if line.startswith("data:"):
@@ -206,10 +207,10 @@ def _completion(body: str, *, tools: bool, max_tokens: int) -> Completion:
         raise
 
 
-def _accumulate(body: str, tools: bool, max_tokens: int, seen: dict) -> Completion:
+def _accumulate(body: str, tools: bool, max_tokens: int | None, seen: dict) -> Completion:
     parts = []
     stopped = reported = done = False
-    usage = call = finish = None
+    usage = call = finish = rejected = None
     stream_id = None
     events = _events(body)
     for payload in events:
@@ -236,8 +237,13 @@ def _accumulate(body: str, tools: bool, max_tokens: int, seen: dict) -> Completi
         if choices:
             if stopped or len(choices) != 1 or not isinstance(choices[0], dict):
                 raise GatewayError("invalid_choice")
-            text, call = _delta(choices[0], call, tools)
-            parts.append(text)
+            # A rejected choice can still have a metering record in this or a later event.
+            if rejected is None:
+                try:
+                    text, call = _delta(choices[0], call, tools)
+                    parts.append(text)
+                except GatewayError as exc:
+                    rejected = exc
             finish = choices[0].get("finish_reason")
             stopped = finish is not None
         elif not stopped:
@@ -249,6 +255,7 @@ def _accumulate(body: str, tools: bool, max_tokens: int, seen: dict) -> Completi
             reported = True
         if chunk.get("usage") is not None:
             if usage is not None or not stopped or not isinstance(chunk["usage"], dict):
+                seen.clear()
                 raise GatewayError("invalid_usage")
             usage = chunk["usage"]
             for field in ("total_tokens", "completion_tokens"):
@@ -257,10 +264,12 @@ def _accumulate(body: str, tools: bool, max_tokens: int, seen: dict) -> Completi
                     raise GatewayError("invalid_usage")
             seen["total"] = usage.get("total_tokens")
 
+    if rejected is not None:
+        raise rejected
     if not done or not stopped:
         raise GatewayError("incomplete_stream")
     # An engine can close a call cut at the token limit as a complete-looking object.
-    if usage and (usage.get("completion_tokens") or 0) >= max_tokens:
+    if max_tokens is not None and usage and (usage.get("completion_tokens") or 0) >= max_tokens:
         raise GatewayError("truncated")
     if call is not None:
         if call["id"] is None or call["name"] is None or call["type"] != "function":
@@ -272,6 +281,23 @@ def _accumulate(body: str, tools: bool, max_tokens: int, seen: dict) -> Completi
     if call is None and not text.strip():
         raise GatewayError("text_required")
     return Completion(text, call, seen.get("total"), finish)
+
+
+def _received_usage(data: bytearray) -> int | None:
+    """Keep a validated usage event even if the transport subsequently fails."""
+    if not data:
+        return None
+    try:
+        prefix = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        prefix = data[: exc.start].decode("utf-8")
+    seen = {}
+    try:
+        _accumulate(prefix, tools=True, max_tokens=None, seen=seen)
+    except GatewayError:
+        # The request still fails. Only metering from complete events survives.
+        pass
+    return seen.get("total")
 
 
 def _bad_request(response: httpx.Response) -> str:
@@ -360,6 +386,7 @@ class Gateway:
         if body is not None:
             headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
         deadline = monotonic() + _DEADLINE_SECONDS
+        result = bytearray()
         try:
             with httpx.Client(
                 base_url=self._url,
@@ -378,7 +405,6 @@ class Gateway:
                     media = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     if body is not None and media != "text/event-stream":
                         raise GatewayError("stream_required")
-                    result = bytearray()
                     for block in response.iter_bytes():
                         if monotonic() > deadline:
                             raise GatewayError("timeout")
@@ -386,10 +412,13 @@ class Gateway:
                             raise GatewayError("response_too_large")
                         result.extend(block)
                     return result.decode("utf-8")
+        except GatewayError as exc:
+            code = str(exc)
         except httpx.TimeoutException:
-            raise GatewayError("timeout") from None
+            code = "timeout"
         except (httpx.HTTPError, httpx.InvalidURL, OSError, UnicodeError):
-            raise GatewayError("transport_error") from None
+            code = "transport_error"
+        raise GatewayError(code, _received_usage(result) if body is not None else None)
 
     def check(self) -> None:
         """Verify the alias is listed and that the endpoint refuses a request without the key.

@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, get_args
 from uuid import uuid4
 
@@ -120,6 +121,24 @@ def _size(wire: list[dict]) -> int:
     )
 
 
+@dataclass
+class Usage:
+    """One claim, including all proposal attempts and any response rejected by the worker."""
+
+    total: int | None = None
+    missing: bool = False
+
+    def add(self, value: int | None) -> None:
+        if value is None:
+            self.missing = True
+        else:
+            self.total = (self.total or 0) + value
+
+    @property
+    def partial(self) -> bool:
+        return self.missing and self.total is not None
+
+
 class SessionModel(BaseChatModel):
     """No generic tool parser. Real-model calls are validated here before any interrupt."""
 
@@ -129,7 +148,7 @@ class SessionModel(BaseChatModel):
     _renew: Callable[[], None] | None = PrivateAttr(default=None)
     _read: dict | None = PrivateAttr(default=None)
     _turns: int = PrivateAttr(default=0)
-    _usage: int | None = PrivateAttr(default=None)
+    _usage: Usage = PrivateAttr(default_factory=Usage)
     _attempts: int = PrivateAttr(default=0)
     _finishes: list = PrivateAttr(default_factory=list)
     _call: dict | None = PrivateAttr(default=None)
@@ -157,9 +176,10 @@ class SessionModel(BaseChatModel):
             usage = exc.usage
             raise
         finally:
-            if usage is not None:
-                self._usage = (self._usage or 0) + usage
-                current.set_attribute("runtime.total_tokens", self._usage)
+            self._usage.add(usage)
+            if self._usage.total is not None:
+                current.set_attribute("runtime.total_tokens", self._usage.total)
+                current.set_attribute("runtime.usage_partial", self._usage.partial)
             current.set_attribute("gen_ai.response.finish_reasons", self._finishes)
         if len(reply.text) > 8192 or (usage is not None and usage > 8192):
             raise GatewayError("response_limit")
@@ -244,11 +264,15 @@ def invoke(
     gateway: Gateway | None,
     read: Callable[[dict], dict],
     renew: Callable[[], None] | None = None,
+    *,
+    usage: Usage | None = None,
 ) -> tuple[str | dict, int | None, int]:
     """Return a final text or the exact call that must be approved first, the usage
     reported so far and the number of proposal requests."""
     model = SessionModel()
     model._renew = renew
+    if usage is not None:
+        model._usage = usage
     approved = job["approved"]
     proposal = None
     if job["mode"] in ("local", "agent"):
@@ -303,7 +327,7 @@ def invoke(
                 config={"recursion_limit": 20},
             )
     except GatewayError as exc:
-        exc.usage = model._usage
+        exc.usage = model._usage.total
         raise
     if model._call:
         args = model._call["args"]
@@ -318,8 +342,8 @@ def invoke(
             or request[0]["args"] != args
         ):
             raise GatewayError("approval_mismatch")
-        return proposal, model._usage, model._attempts
+        return proposal, model._usage.total, model._attempts
     final = result["messages"][-1]
     if result.get("__interrupt__") or not isinstance(final, AIMessage) or final.tool_calls:
-        raise GatewayError("incomplete_response", model._usage)
-    return final.text, model._usage, model._attempts
+        raise GatewayError("incomplete_response", model._usage.total)
+    return final.text, model._usage.total, model._attempts

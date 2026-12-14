@@ -106,6 +106,19 @@ def test_usage_is_optional(stream, total):
     assert complete(stream) == ("Hello", None, total, "stop")
 
 
+@pytest.mark.parametrize(
+    "end",
+    [
+        event(choices=[choice({}, "length")], usage={"total_tokens": 7}),
+        event(choices=[choice({}, "length")]) + USAGE,
+    ],
+)
+def test_truncation_keeps_reported_usage(end):
+    with pytest.raises(GatewayError, match="truncated") as caught:
+        complete(TEXT + end + DONE)
+    assert caught.value.usage == 7
+
+
 @pytest.mark.parametrize("tokens", [float("nan"), float("inf"), float("-inf")])
 def test_nonstandard_json_in_usage_fails_the_completion(tokens):
     stop = event(choices=[choice({}, "stop")], usage={"prompt_tokens": tokens})
@@ -237,14 +250,16 @@ def test_http_errors_do_not_redirect_retry_or_expose_content(status):
 
 
 @pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.RemoteProtocolError])
-def test_transport_break_after_stop_is_a_sanitized_failure(error):
+@pytest.mark.parametrize("metering,expected", [("", None), (USAGE, 7), (USAGE[:-1], None)])
+def test_transport_break_after_stop_is_a_sanitized_failure(error, metering, expected):
     def events():
-        yield (TEXT + STOP).encode()
+        yield (TEXT + STOP + metering).encode()
         raise error(KEY + MESSAGES[0]["content"])
 
     endpoint = client(lambda request: httpx.Response(200, headers=HEADERS, content=events()))
     with pytest.raises(GatewayError) as caught:
         endpoint.complete(MESSAGES, max_tokens=8)
+    assert caught.value.usage == expected
     trace = "".join(traceback.format_exception(caught.value))
     assert KEY not in trace
     assert MESSAGES[0]["content"] not in trace

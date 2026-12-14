@@ -464,6 +464,46 @@ def test_usage_of_failed_proposals_is_recorded(store):
     assert store.events(owner, rid)[-1]["data"] == {"error": "invalid_arguments", "usage": 105}
 
 
+@pytest.mark.parametrize(
+    "reply,error",
+    [
+        (tool_call(NOTE, finish="length", usage=USAGE), "truncated"),
+        (tool_call(NOTE, usage=USAGE), "not_found"),
+        (tool_call(NOTE.replace("1", "2"), usage=USAGE), "conflict"),
+    ],
+)
+def test_failed_proposal_keeps_reported_total(store, reply, error):
+    owner = (uuid4().hex, "sam")
+    if error == "conflict":
+        store.put_memory(owner, "/memories/note.txt", DOC, 0)
+    run = store.enqueue(owner, store.create_session(owner), "fail", "Read", "agent")
+    with FakeInference(KEY, MODEL, [reply]) as fake:
+        assert Worker(store, Gateway(fake.url, MODEL, KEY), "agent").once()
+    assert store.events(owner, run)[-1]["data"] == {"error": error, "usage": 35}
+
+
+@pytest.mark.parametrize(
+    "more,kind",
+    [
+        ([tool_call("{}"), tool_call("{}")], "run.failed"),
+        ([STRICT_REJECTED], "run.failed"),
+        ([text("No read needed")], "run.succeeded"),
+        ([tool_call(NOTE)], "approval.requested"),
+    ],
+)
+def test_partial_usage_survives_retries(store, more, kind):
+    owner = (uuid4().hex, "sam")
+    store.put_memory(owner, "/memories/note.txt", DOC, 0)
+    run = store.enqueue(owner, store.create_session(owner), "mixed", "Read", "agent")
+    with FakeInference(KEY, MODEL, [tool_call("{}", usage=USAGE), *more]) as fake:
+        assert Worker(store, Gateway(fake.url, MODEL, KEY), "agent").once()
+    event = store.events(owner, run)[-1]
+    assert event["kind"] == kind
+    assert event["data"]["usage"] == 35 and event["data"]["usage_partial"] is True
+    if kind == "approval.requested":
+        store.cancel(owner, run)
+
+
 def test_follow_up_cannot_propose_another_read(store):
     owner = (uuid4().hex, "sam")
     store.put_memory(owner, "/memories/note.txt", DOC, 0)
