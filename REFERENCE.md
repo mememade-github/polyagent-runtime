@@ -62,17 +62,19 @@ runtime_request() {
 base=http://127.0.0.1:8787
 sid=$(runtime_request -X POST "$base/sessions" | jq -er .id)
 name="$(openssl rand -hex 8).txt"
-runtime_request -X PUT "$base/memories/$name" --json '{"content":"Meeting at 10:30.","if_version":0}'
+runtime_request -X PUT "$base/memories/$name" -H 'Content-Type: application/json' \
+  -d '{"content":"Meeting at 10:30.","if_version":0}'
 rid=$(runtime_request "$base/sessions/$sid/runs" -H 'Idempotency-Key: read-1' \
-  --json "$(jq -nc --arg p "read /memories/$name@1" '{prompt:$p}')" | jq -er .id)
+  -H 'Content-Type: application/json' \
+  -d "$(jq -nc --arg p "read /memories/$name@1" '{prompt:$p}')" | jq -er .id)
 runtime_request "$base/runs/$rid" | jq .
 ```
 
 Poll until `awaiting_approval`. Inspect the path, version and policy. If you approve, assign the inspected values of `approval.id` and `approval.digest` to `approval_id` and `digest` in the shell. To reject, change `true` to `false` before sending.
 
 ```sh
-runtime_request "$base/approvals/${approval_id:?}/decision" \
-  --json "$(jq -nc --arg digest "${digest:?}" '{digest:$digest,approve:true}')"
+runtime_request "$base/approvals/${approval_id:?}/decision" -H 'Content-Type: application/json' \
+  -d "$(jq -nc --arg digest "${digest:?}" '{digest:$digest,approve:true}')"
 runtime_request "$base/runs/$rid/events"
 ```
 
