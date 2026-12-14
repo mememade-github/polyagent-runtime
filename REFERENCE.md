@@ -142,6 +142,8 @@ The process receives OTLP on `127.0.0.1:4317` and `127.0.0.1:4318`, serves queri
 
 The [`Dockerfile`](Dockerfile) builds the CLI image, and [`deploy/compose.yaml`](deploy/compose.yaml) runs a single-host trial stack: `db`, `migrate`, `api`, `worker`, `litellm` and, under the `traces` profile, `jaeger`. Every service joins the internal network `app`. Only the API also joins `edge`, which publishes it on the host's `127.0.0.1`. Only `litellm` joins the existing network that reaches the inference service, so the worker, which runs the harness, reaches the model only through the gateway. Services have resource limits and do not restart by themselves. When the database volume is created, a bootstrap script makes a schema owner for `migrate` and one login each for the API and the worker with the roles in the [table above](#persistent-database). It runs only then, so keep the passwords.
 
+The default Compose project is `polyagent-runtime`. For parallel stacks on the same host, pass a distinct `-p NAME` to every Compose command for each stack and choose a separate `RUNTIME_API_PORT`. Keep the project name stable to reuse the database volume.
+
 The build creates one runtime image for `migrate`, `api` and `worker`, plus a separate proxy image. On the Docker host, write an environment file outside Git and start the stack. Replace the last three values with the inference service's base URL on its Docker network, its profile name and the name of that network.
 
 ```sh

@@ -13,6 +13,8 @@
 # Restart policy: none. A trial stack should not come back by itself after a failure or a
 # daemon restart. Operators who adopt it set their own policy.
 
+name: polyagent-runtime
+
 x-runtime-env: &runtime-env
   RUNTIME_MODE: ${RUNTIME_MODE:-agent}
   RUNTIME_BASE_URL: http://litellm:4000/v1
