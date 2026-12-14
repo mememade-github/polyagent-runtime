@@ -78,6 +78,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_per_run ON events (run_id, kind)
     WHERE kind <> 'run.claimed';
 CREATE INDEX IF NOT EXISTS event_order ON events (run_id, seq);
 
+-- A worker claims only runs of its own mode. Earlier runs take the mode of their
+-- queued event. The owner is subject to row security, so lift it for this
+-- transaction only; the loop below forces it again before commit.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS mode text CHECK (mode IN ('demo','local','agent'));
+ALTER TABLE runs NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE events NO FORCE ROW LEVEL SECURITY;
+UPDATE runs r SET mode = e.data->>'mode' FROM events e
+    WHERE r.mode IS NULL AND e.run_id = r.id AND e.kind = 'run.queued';
+ALTER TABLE runs ALTER COLUMN mode SET NOT NULL;
+
 -- Immutable expiry and digest. The request and decision events hold the
 -- proposed arguments and record who approved, rejected or cancelled them.
 CREATE TABLE IF NOT EXISTS approvals (

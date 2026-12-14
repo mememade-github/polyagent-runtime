@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
+MODES = ("demo", "local", "agent")
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_)[\w-]{20,}|"
     r"""\b(?:api[_-]?key|access[_-]?token|password)["']?\s*[:=]\s*\S+|\bBearer\s+\S+""",
@@ -241,7 +242,7 @@ class Store:
         )
 
     def enqueue(self, owner: Owner, session_id: str, key: str, prompt: str, mode: str) -> str:
-        _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in ("demo", "local"))
+        _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
         digest = _digest(request)
         with self._transaction("api", owner) as db:
@@ -263,9 +264,9 @@ class Store:
             ).fetchone()
             _require(not busy, "conflict")
             run = db.execute(
-                """INSERT INTO runs(session_id, tenant_id, user_id, request_key, request_digest)
-                   VALUES (%s,%s,%s,%s,%s) RETURNING *""",
-                (session_id, *owner, key, digest),
+                """INSERT INTO runs(session_id, tenant_id, user_id, request_key, request_digest, mode)
+                   VALUES (%s,%s,%s,%s,%s,%s) RETURNING *""",
+                (session_id, *owner, key, digest, mode),
             ).fetchone()
             self._append(db, run, "run.queued", request)
             return run["id"]
@@ -296,7 +297,7 @@ class Store:
             ).fetchall()
 
     def history(self, owner: Owner, session_id: str, mode: str) -> list[dict]:
-        _require(mode in ("demo", "local"))
+        _require(mode in MODES)
         with self._transaction("worker", owner) as db:
             session = db.execute("SELECT id FROM sessions WHERE id=%s", (session_id,)).fetchone()
             _require(session, "not_found")
@@ -321,20 +322,21 @@ class Store:
             _release(db, run, "cancelled")
             self._append(db, {**run, "worker": None}, "run.cancelled", {})
 
-    def claim(self, worker: str, lease_seconds: int) -> dict | None:
+    def claim(self, worker: str, lease_seconds: int, mode: str) -> dict | None:
+        """Claim only runs submitted in this worker's mode. Others stay queued."""
         _duration(lease_seconds)
-        _require(_text(worker))
+        _require(_text(worker) and mode in MODES)
         with self._transaction("worker") as db:
             run = db.execute(
                 """WITH picked AS (
-                        SELECT id FROM runs WHERE status='queued'
-                           OR (status='running' AND lease_until <= clock_timestamp())
+                        SELECT id FROM runs WHERE mode=%s AND (status='queued'
+                           OR (status='running' AND lease_until <= clock_timestamp()))
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
                    )
                    UPDATE runs SET status='running', worker=%s, generation=generation+1,
                        lease_until=clock_timestamp()+%s * interval '1 second'
                    FROM picked WHERE runs.id=picked.id RETURNING runs.*""",
-                (worker, lease_seconds),
+                (mode, worker, lease_seconds),
             ).fetchone()
             if not run:
                 return None
@@ -342,6 +344,7 @@ class Store:
             _scope(db, owner)
             request = _event(db, run, "run.queued")
             _require(request and _digest(request) == run["request_digest"], "conflict")
+            _require(request["mode"] == run["mode"], "conflict")
             approved = _approved(db, run)
             self._append(db, run, "run.claimed", {})
             return {

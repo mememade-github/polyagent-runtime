@@ -20,7 +20,9 @@ export PGPASSWORD="$POSTGRES_PASSWORD"
 export DATABASE_URL='host=127.0.0.1 port=55432 dbname=runtime user=postgres'
 ```
 
-Initialize the schema using the owner connection.
+For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event. Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
+
+Initialize or migrate the schema using the owner connection.
 
 ```sh
 uv sync --locked --python 3.11

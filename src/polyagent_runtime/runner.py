@@ -22,7 +22,8 @@ class Worker:
         self.identity = str(uuid4())
 
     def once(self) -> bool:
-        job = self.store.claim(self.identity, 120)
+        mode = "local" if self.gateway else "demo"
+        job = self.store.claim(self.identity, 120, mode)
         if not job:
             return False
         run, generation = job["id"], job["generation"]
@@ -40,9 +41,6 @@ class Worker:
                     "runtime.mode": job["mode"],
                 },
             ):
-                mode = "local" if self.gateway else "demo"
-                if mode != job["mode"]:
-                    raise GatewayError("route_changed")
                 history = self.store.history(job["owner"], job["session_id"], mode)
                 self.store.renew(run, generation, 120)
                 response, usage = invoke(job, history, self.gateway, read)

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg.conninfo import make_conninfo
 
 from polyagent_runtime.storage import StorageError, Store
 
@@ -44,7 +45,7 @@ def pending_read(store, owner, ttl=60):
     store.put_memory(owner, PATH, "private", 0)
     session = store.create_session(owner)
     run = store.enqueue(owner, session, "key", f"read {PATH}@1", "demo")
-    job = store.claim("first", 60)
+    job = store.claim("first", 60, "demo")
     assert job["id"] == run and job["owner"] == owner and job["approved"] is None
     store.request_approval(run, job["generation"], CALL, ttl)
     return run, store.get_run(owner, run)["approval"]
@@ -161,13 +162,13 @@ def test_queue_races_fencing_and_cancellation(store, owner):
         ):
             with pytest.raises(StorageError, match="conflict"):
                 store.enqueue(owner, session, *args)
-        claims = list(pool.map(lambda worker: store.claim(worker, 1), ("a", "b")))
+        claims = list(pool.map(lambda worker: store.claim(worker, 1, "demo"), ("a", "b")))
     (first,) = [job for job in claims if job]
     assert first["id"] == run
     time.sleep(1.05)
     with pytest.raises(StorageError, match="conflict"):
         store.renew(run, first["generation"], 60)
-    next_job = store.claim("replacement", 60)
+    next_job = store.claim("replacement", 60, "demo")
     assert next_job["generation"] == first["generation"] + 1
     with pytest.raises(StorageError, match="conflict"):
         store.fail(run, first["generation"], "stale")
@@ -177,7 +178,7 @@ def test_queue_races_fencing_and_cancellation(store, owner):
         store.finish(run, next_job["generation"], "late", 1)
     assert store.get_run(owner, run)["status"] == "cancelled"
     assert store.enqueue(owner, session, "key", "hello", "demo") == run
-    assert not store.claim("other", 60)
+    assert not store.claim("other", 60, "demo")
 
 
 def test_bound_approval_and_receipt_replay(store, owner):
@@ -192,7 +193,7 @@ def test_bound_approval_and_receipt_replay(store, owner):
         store.decide(owner, approval["id"], approval["digest"], False, by="reader")
 
     worker = Store(store.dsn)
-    job = worker.claim("replacement", 60)
+    job = worker.claim("replacement", 60, "demo")
     assert job["id"] == run and job["approved"] == CALL
     generation = job["generation"]
     with pytest.raises(StorageError, match="conflict"):
@@ -216,7 +217,7 @@ def test_bound_approval_and_receipt_replay(store, owner):
     store.put_memory(owner, PATH, "updated", 1)
     time.sleep(1.05)
     replay = Store(store.dsn)
-    retry = replay.claim("resumed", 60)
+    retry = replay.claim("resumed", 60, "demo")
     with pytest.raises(StorageError, match="conflict"):
         worker.execute_read(run, generation, CALL)
     assert replay.execute_read(run, retry["generation"], retry["approved"]) == original
@@ -240,7 +241,7 @@ def test_expiry_before_decision_or_before_read(store, owner, approve_first):
     args = (owner, approval["id"], approval["digest"], True)
     if approve_first:
         store.decide(*args, by="reader")
-        job = store.claim("late", 60)
+        job = store.claim("late", 60, "demo")
     time.sleep(1.05)
     if approve_first:
         with pytest.raises(StorageError, match="expired"):
@@ -263,7 +264,7 @@ def test_target_version_is_checked_again(store, owner, approve_first):
         store.decide(*args, True, by="reader")
     store.put_memory(owner, PATH, "new", 1)
     if approve_first:
-        job = store.claim("second", 60)
+        job = store.claim("second", 60, "demo")
         with pytest.raises(StorageError, match="conflict"):
             store.execute_read(run, job["generation"], CALL)
     else:
@@ -271,14 +272,14 @@ def test_target_version_is_checked_again(store, owner, approve_first):
             store.decide(*args, True, by="reader")
         store.decide(*args, False, by="reader")
         assert store.get_run(owner, run)["status"] == "cancelled"
-        assert not store.claim("second", 60)
+        assert not store.claim("second", 60, "demo")
 
 
 def test_history_is_bounded_and_separates_modes(store, owner):
     session = store.create_session(owner)
     for index, mode in enumerate(["local", "local", "demo", "local", "local"]):
         run = store.enqueue(owner, session, str(index), f"q{index}", mode)
-        worker = store.claim("worker", 60)
+        worker = store.claim("worker", 60, mode)
         store.finish(run, worker["generation"], f"a{index}", 3)
     assert store.history(owner, session, "local") == [
         {"role": role, "content": prefix + str(index)}
@@ -286,3 +287,66 @@ def test_history_is_bounded_and_separates_modes(store, owner):
         for role, prefix in (("user", "q"), ("assistant", "a"))
     ]
     assert [m["content"] for m in store.history(owner, session, "demo")] == ["q2", "a2"]
+
+
+def test_mode_is_backfilled_when_the_migration_reruns(store, owner):
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "legacy", "hello", "local")
+    with psycopg.connect(store.dsn) as db:
+        if db.execute("SHOW is_superuser").fetchone()[0] != "on":
+            pytest.skip("Simulating a run queued before the mode column needs a test superuser")
+        # A run queued before the column existed has no mode on its row.
+        db.execute("SET search_path TO polyagent")
+        db.execute("ALTER TABLE runs ALTER COLUMN mode DROP NOT NULL")
+        db.execute("UPDATE runs SET mode=NULL WHERE id=%s", (run,))
+    store.migrate()
+    store.migrate()
+    store.check(worker=True)
+    assert not store.claim("demo-worker", 60, "demo")
+    assert store.claim("local-worker", 60, "local")["id"] == run
+    with psycopg.connect(store.dsn) as db, pytest.raises(psycopg.errors.CheckViolation):
+        db.execute("UPDATE polyagent.runs SET mode='other' WHERE id=%s", (run,))
+
+
+def test_owner_without_superuser_migrates_and_fills_mode(store):
+    with psycopg.connect(store.dsn) as db:
+        if db.execute("SHOW is_superuser").fetchone()[0] != "on":
+            pytest.skip("Creating a database and its owner needs a test superuser")
+    role = "owner_" + uuid4().hex[:16]
+    name = psycopg.sql.Identifier(role)
+    login = make_conninfo(store.dsn, dbname=role, user=role)
+    with psycopg.connect(store.dsn, autocommit=True) as db:
+        db.execute(psycopg.sql.SQL("CREATE ROLE {} LOGIN CREATEROLE").format(name))
+        db.execute(psycopg.sql.SQL("CREATE DATABASE {} OWNER {}").format(name, name))
+        # The runtime roles are cluster-wide and exist already, as in the Compose stack.
+        db.execute(
+            psycopg.sql.SQL(
+                "GRANT polyagent_api, polyagent_approver, polyagent_worker TO {} "
+                "WITH INHERIT FALSE, SET TRUE"
+            ).format(name)
+        )
+    try:
+        owner = Store(login)
+        owner.migrate()
+        with psycopg.connect(login) as db:
+            assert db.execute(
+                "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+            ).fetchone() == (False, False)
+        who = (uuid4().hex, "sam")
+        run = owner.enqueue(who, owner.create_session(who), "legacy", "hello", "local")
+        with psycopg.connect(login) as db:
+            # A run queued before the mode column existed.
+            db.execute("ALTER TABLE polyagent.runs DROP COLUMN mode")
+        owner.migrate()
+        owner.migrate()
+        owner.check(worker=True)
+        assert not owner.claim("demo-worker", 60, "demo")
+        assert owner.claim("local-worker", 60, "local")["id"] == run
+        with psycopg.connect(login) as db:
+            # Row security binds the owner again after the fill.
+            assert db.execute("SELECT count(*) FROM polyagent.runs").fetchone() == (0,)
+    finally:
+        # Only the database and login this test created.
+        with psycopg.connect(store.dsn, autocommit=True) as db:
+            db.execute(psycopg.sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(name))
+            db.execute(psycopg.sql.SQL("DROP ROLE IF EXISTS {}").format(name))
