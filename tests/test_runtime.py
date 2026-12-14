@@ -541,3 +541,47 @@ def test_wrong_mode_worker_leaves_run_queued(store):
     for mode, endpoint in (("agent", None), ("demo", gateway), ("other", gateway)):
         with pytest.raises(ValueError):
             Worker(store, endpoint, mode)
+
+
+def test_otlp_endpoint_follows_the_model_address_rule(monkeypatch):
+    from polyagent_runtime import telemetry
+
+    monkeypatch.setattr(telemetry, "_tracer", telemetry._tracer)
+    monkeypatch.setenv("RUNTIME_TRACE", "otlp")
+    for url in (
+        "http://127.0.0.1:4318/v1/traces",
+        "http://[::1]:4318/v1/traces",
+        "http://jaeger:4318/v1/traces",
+        "https://collector.example/v1/traces",
+    ):
+        monkeypatch.setenv("RUNTIME_OTLP_ENDPOINT", url)
+        telemetry.configure_tracing().shutdown()
+    for url in (
+        "http://collector.example:4318/v1/traces",
+        "http://192.0.2.1:4318/v1/traces",
+        "https://reader@collector.example/v1/traces",
+        "https://collector.example/v1/traces?tenant=1",
+        "ftp://jaeger/v1/traces",
+        "",
+    ):
+        monkeypatch.setenv("RUNTIME_OTLP_ENDPOINT", url)
+        with pytest.raises(ValueError, match="invalid_otlp_endpoint"):
+            telemetry.configure_tracing()
+    # The CLI stops before it serves or claims anything and does not echo the address.
+    refused = "http://collector.example:4318/v1/traces"
+    stopped = subprocess.run(
+        [sys.executable, "-c", "from polyagent_runtime.cli import main; main()", "once"],
+        env={
+            **os.environ,
+            "DATABASE_URL": "host=/nonexistent dbname=unused",
+            "RUNTIME_MODE": "demo",
+            "RUNTIME_TRACE": "otlp",
+            "RUNTIME_OTLP_ENDPOINT": refused,
+        },
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert stopped.returncode == 1 and not stopped.stdout
+    assert stopped.stderr.strip() == "Tracing setup failed (invalid_otlp_endpoint)"

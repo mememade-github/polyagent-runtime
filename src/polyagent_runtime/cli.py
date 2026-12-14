@@ -63,9 +63,12 @@ def main():
                 gateway.check()
             except GatewayError as exc:
                 raise SystemExit(f"Model gateway check failed ({exc})") from None
-        if os.getenv("RUNTIME_TRACE", "off") not in {"off", "loopback"}:
-            raise SystemExit("RUNTIME_TRACE must be off or loopback")
-        tracing = configure_tracing()
+        if os.getenv("RUNTIME_TRACE", "off") not in {"off", "loopback", "otlp"}:
+            raise SystemExit("RUNTIME_TRACE must be off, loopback or otlp")
+        try:
+            tracing = configure_tracing()
+        except ValueError as exc:
+            raise SystemExit(f"Tracing setup failed ({exc})") from None
         try:
             if args.action == "once":
                 print("processed" if Worker(store, gateway, mode).once() else "idle")

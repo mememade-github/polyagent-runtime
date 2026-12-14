@@ -18,6 +18,8 @@ x-runtime-env: &runtime-env
   RUNTIME_BASE_URL: http://litellm:4000/v1
   RUNTIME_MODEL: local-model
   RUNTIME_GATEWAY_KEY: ${LITELLM_MASTER_KEY:?Generate a LiteLLM master key}
+  RUNTIME_TRACE: ${RUNTIME_TRACE:-off}
+  RUNTIME_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
 
 x-runtime-image: &runtime-image "${COMPOSE_PROJECT_NAME}-runtime:local"
 
@@ -145,6 +147,21 @@ services:
       resources:
         limits: {cpus: "1", memory: 1536M}
 
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    profiles: [traces]
+    command: ["--config", "/etc/jaeger/config.yaml"]
+    restart: "no"
+    configs:
+      - source: jaeger
+        target: /etc/jaeger/config.yaml
+    # The image declares a /tmp volume. tmpfs keeps Compose from adding an anonymous one.
+    tmpfs: [/tmp]
+    networks: [app]
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 512M}
+
 configs:
   roles:
     # Run once by the database image, as the bootstrap superuser, on an empty volume.
@@ -168,6 +185,37 @@ configs:
       GRANT polyagent_api, polyagent_approver TO runtime_api;
       GRANT polyagent_worker TO runtime_worker;
       SQL
+  jaeger:
+    # Spans stay in memory and disappear when the container stops.
+    content: |
+      extensions:
+        jaeger_storage:
+          backends:
+            traces:
+              memory:
+                max_traces: 10000
+        jaeger_query:
+          storage:
+            traces: traces
+          http:
+            endpoint: 0.0.0.0:16686
+      receivers:
+        otlp:
+          protocols:
+            # Jaeger exports its own query traces to localhost over gRPC.
+            grpc:
+              endpoint: 127.0.0.1:4317
+            http:
+              endpoint: 0.0.0.0:4318
+      exporters:
+        jaeger_storage_exporter:
+          trace_storage: traces
+      service:
+        extensions: [jaeger_storage, jaeger_query]
+        pipelines:
+          traces:
+            receivers: [otlp]
+            exporters: [jaeger_storage_exporter]
 
 networks:
   app:

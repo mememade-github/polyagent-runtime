@@ -119,7 +119,9 @@ Use `RUNTIME_BASE_URL=http://127.0.0.1:4000/v1`, `RUNTIME_MODEL=local-text` and 
 
 ## Local traces
 
-Tracing is off by default. Unpack [Jaeger 2.23.0](https://github.com/jaegertracing/jaeger/releases/tag/v2.23.0), verify the binary against the published digest and place `jaeger` on PATH. From the repository root run the following on a private single-user machine.
+Tracing is off by default. `RUNTIME_TRACE=loopback` sends OTLP/HTTP to `127.0.0.1:4318`. `RUNTIME_TRACE=otlp` sends it to the traces URL in `RUNTIME_OTLP_ENDPOINT`, which follows the rule for the model base URL; a refused value stops the process at startup. Set the variable for each process that runs a worker.
+
+For a viewer, unpack [Jaeger 2.23.0](https://github.com/jaegertracing/jaeger/releases/tag/v2.23.0), verify the binary against the published digest and place `jaeger` on PATH. From the repository root run the following on a private single-user machine.
 
 ```sh
 config="$PWD/deploy/jaeger.yaml"
@@ -127,7 +129,7 @@ mkdir -p -m 700 "$HOME/.local/state/polyagent-traces"
 (cd "$HOME/.local/state/polyagent-traces" && jaeger --config "$config")
 ```
 
-Set `RUNTIME_TRACE=loopback` for the worker before startup. It sends OTLP/HTTP to `127.0.0.1:4318`. Open the Jaeger UI on `127.0.0.1:16686` and search for `polyagent-runtime`. The example uses Badger with a 24-hour span lifetime. Reuse the working directory on restart. Trace IDs cover individual claims. Use `runtime.run_id` across approval boundaries.
+The process receives OTLP on `127.0.0.1:4317` and `127.0.0.1:4318`, serves queries on `127.0.0.1:16685` and `127.0.0.1:16686`, and reports its own metrics on `127.0.0.1:8888`. Open the Jaeger UI on `127.0.0.1:16686` and search for `polyagent-runtime`. The example uses Badger with a 24-hour span lifetime. Reuse the working directory on restart. Trace IDs cover individual claims. Use `runtime.run_id` across approval boundaries. The query API takes it as `GET /api/v3/traces` with `query.service_name=polyagent-runtime`, `query.start_time_min`, `query.start_time_max` and `query.attributes` set to the URL-encoded JSON object `{"runtime.run_id":"<run ID>"}`. Jaeger 2.23 ignores the form `query.attributes[runtime.run_id]` and returns every trace in the time range.
 
 ## Development container
 
