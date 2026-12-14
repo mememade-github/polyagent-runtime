@@ -6,18 +6,21 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 
 | Component | Current boundary |
 | --- | --- |
-| [API](src/polyagent_runtime/api.py) | Loopback HTTP, server-configured identities, session creation, document versions, run submission, status, cancellation, approval and bounded event replay |
-| [Worker](src/polyagent_runtime/runner.py) | Database claims, lease checks, dispatch and terminal results |
-| [Harness](src/polyagent_runtime/harness.py) | Deep Agents with a restricted tool surface. One scripted read can be interrupted and resumed. |
-| [Gateway](src/polyagent_runtime/gateway.py) | One configured text model, streaming Chat Completions, response validation and usage accounting |
+| [API](src/polyagent_runtime/api.py) | HTTP on loopback unless configured otherwise, server-configured identities, session creation, document versions, run submission, status, cancellation, approval and bounded event replay |
+| [Worker](src/polyagent_runtime/runner.py) | Claims of runs in its own mode, lease checks, dispatch and terminal results |
+| [Harness](src/polyagent_runtime/harness.py) | Deep Agents with a restricted tool surface. A versioned read waits for approval and can resume on another worker. The pinned inference service rejects the tool definition in `agent` mode. |
+| [Gateway](src/polyagent_runtime/gateway.py) | One model alias behind a keyed LiteLLM proxy, streaming Chat Completions with at most one strict tool call, response validation and the token totals each response reports |
 | [Storage](src/polyagent_runtime/storage.py) | PostgreSQL session events, queues, approvals and owner-scoped documents in [one schema](src/polyagent_runtime/schema.sql) |
 | [Tracing](src/polyagent_runtime/telemetry.py) | Optional OpenTelemetry spans at worker, model and tool boundaries |
+| [Image and stack](deploy/compose.yaml) | One CLI image and a single-host Compose stack with the database, migration, API, worker, proxy and optional Jaeger |
 | [Polyagent Inference](https://github.com/mememade-github/polyagent-inference) | Model downloads, profiles, engine lifecycle, inference optimizations and the local model HTTP service |
 
 ## Development scope
 
 Start with the [demo and tests](README.md#try-an-approval). The [runtime guide](REFERENCE.md#run-the-api) describes the persistent service. [Architecture](ARCHITECTURE.md) records the decisions that constrain additions.
 
-Hosted inference needs an approved provider, data classification and independently enforced egress policy. Real model tools need verified generation constraints. Command execution needs a separately provisioned per-session sandbox. These capabilities have no active route in this release. There is no production identity service, external MCP integration, project-wide shared memory, long-context compaction, distributed deployment or certified offline installation.
+Hosted inference needs an approved provider, data classification and independently enforced egress policy. Command execution needs a separately provisioned per-session sandbox. Neither has an active route in this release. The one model-proposed tool needs generation guarantees that the pinned inference service does not provide yet ([tool generation](ARCHITECTURE.md#tool-generation-decision)). There is no production identity service, external MCP integration, project-wide shared memory, long-context compaction, distributed deployment or certified offline installation.
+
+The [container stack](REFERENCE.md#container-stack) gives the runtime the proxy's master key, because a key limited to one model needs the proxy's own database. Its API container sits on a network with outbound access; the worker container does not. Do not run the proxy at debug log level in operation: it then prints message bodies.
 
 The public repository is [mememade-github/polyagent-runtime](https://github.com/mememade-github/polyagent-runtime). Its [development container](REFERENCE.md#development-container) uses the [base upgrade procedure](UPGRADING.md).

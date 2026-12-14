@@ -2,12 +2,13 @@
 
 A worker asks to read a document. The user checks the path and version, then approves the request. A different worker can pick up that decision and finish the read. PostgreSQL keeps the request, decision and result together in the session history.
 
-Polyagent Runtime runs the agent and owns that history. [Polyagent Inference](https://github.com/mememade-github/polyagent-inference) serves local models. Both paths below use one Deep Agents harness.
+Polyagent Runtime runs the agent and owns that history. [Polyagent Inference](https://github.com/mememade-github/polyagent-inference) serves local models. The three modes below use one Deep Agents harness.
 
 | Mode | What runs | What can leave the process |
 | --- | --- | --- |
 | `demo` | A scripted model proposes one versioned read. The SDK pauses for approval. Other messages are echoed. | State goes to PostgreSQL. No model endpoint is called. |
-| `local` | A text model answers through a loopback Chat Completions endpoint, directly or through LiteLLM. | The system prompt, current question and recent successful local turns go to the configured endpoint. No tools are offered. |
+| `local` | A text model answers through a keyed LiteLLM proxy in front of the inference service. | The system prompt, current question and recent successful local turns go to the proxy. No tools are offered. |
+| `agent` | The model may propose one versioned read. It runs after approval, and the model then answers once more with the document. With the pinned inference service these runs end with `strict_unsupported`, because it refuses the required [generation guarantee](ARCHITECTURE.md#tool-generation-decision). | The system prompt, current question, recent successful agent turns and the tool definition go to the proxy. After approval the call and the document content go there too. |
 
 This is an initial single-host implementation. Keep the API on loopback and use synthetic data. Shell access, workspace file operations, external actions and cloud model routes are disabled. The optional development container has access to the host Docker daemon.
 
@@ -23,7 +24,7 @@ uv run --locked --python 3.11 --group demo python scripts/demo.py
 
 The example stores a synthetic note, starts a run through the in-process HTTP client and prints the proposed call. Type `approve` to read it with a new worker. You should see `succeeded Meeting at 10:30.` Press Enter to reject it and see `cancelled`. The database lives in a private temporary directory for this run.
 
-To exercise the HTTP interface, start a persistent database or connect a local model, follow the [runtime guide](REFERENCE.md#run-the-api).
+To run the HTTP service with a persistent database, a model or the container stack, follow the [runtime guide](REFERENCE.md#run-the-api).
 
 ## Verify a change
 
@@ -31,13 +32,13 @@ To exercise the HTTP interface, start a persistent database or connect a local m
 uv run --locked --python 3.11 --group demo python scripts/demo.py --test
 ```
 
-The suite uses a new PostgreSQL cluster. It exercises separate worker processes, access control, cancellation, competing writers, approval replay, malformed streams and trace content. It uses synthetic model responses. [How to check a live model](REFERENCE.md#local-inference) describes the separate inference path.
+The suite uses a new PostgreSQL cluster and a scripted model service behind a key. It exercises model-proposed reads with argument checks, approval and resumption by a separate worker process, workers killed before approval and after the read, competing workers and writers, access control, cancellation, malformed streams, refused tool fields, migration by an owner without superuser rights and trace content. No real model or proxy runs. The [verification guide](REFERENCE.md#verification) adds the opt-in proxy test and a live check.
 
 ## Read the implementation
 
-- [Project scope](PROJECT.md) describes the implemented features and open decisions.
-- [Architecture](ARCHITECTURE.md) follows a request through the session log, model and tool boundaries.
-- [API and operations](REFERENCE.md) covers startup, credentials, tracing, tests and the [development container](REFERENCE.md#development-container).
+- [Project scope](PROJECT.md) describes the implemented features and the limits of this release.
+- [Architecture](ARCHITECTURE.md) follows a request through the session log, model and tool boundaries, and records the open decisions.
+- [API and operations](REFERENCE.md) covers startup, credentials, the model gateway, the container stack, tracing, tests and the [development container](REFERENCE.md#development-container).
 - [Contributor instructions](AGENTS.md) describe the shared agent workflow.
 
 ## License and attribution

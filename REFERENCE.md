@@ -5,11 +5,13 @@
 
 ## Run the API
 
-Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. The CLI binds to loopback. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
+Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
+
+The CLI has four commands. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` processes at most one claim and prints `processed` or `idle`.
 
 ### Persistent database
 
-For an empty database, set `DATABASE_URL` to a libpq connection string for the database owner. Bootstrap needs permission to create roles and a schema. The role names are cluster-wide. Use a dedicated cluster to avoid conflicting grants.
+For an empty database, set `DATABASE_URL` to a libpq connection string for the database owner. Bootstrap needs permission to create roles and a schema. The owner need not be a superuser. If the runtime roles already exist, the owner still needs permission to create roles and SET membership in each runtime role. The role names are cluster-wide. Use a dedicated cluster to avoid conflicting grants.
 
 Alternatively, start [PostgreSQL for local development](deploy/postgres.yaml) on the Docker host. Run clients on the same host because the port is published on its loopback interface. Generate the password once and retain it privately. The named volume keeps the initial password across restarts.
 
@@ -29,13 +31,13 @@ uv sync --locked --python 3.11
 uv run --locked polyagent-runtime migrate
 ```
 
-The command creates missing objects and can run again against the same schema. It does not upgrade conflicting definitions. Use the bootstrap login only in disposable trials. For separate service logins, switch the database configuration to a non-owner without superuser, role creation or row security bypass privileges. Grant it permission to set just the roles it needs.
+The command creates missing objects and can run again against the same schema. It does not upgrade conflicting definitions. Use the bootstrap login only in disposable trials. For separate service logins, switch the database configuration to a non-owner without superuser, role creation or row security bypass privileges. Grant it permission to set just the roles it needs. The [container stack](#container-stack) creates such logins.
 
 | Command | Database roles |
 | --- | --- |
 | `serve` | `polyagent_api`, `polyagent_approver`, `polyagent_worker` |
 | `serve --external-worker` | `polyagent_api`, `polyagent_approver` |
-| `once` | `polyagent_worker` |
+| `work`, `once` | `polyagent_worker` |
 
 ### Identities and startup
 
@@ -48,7 +50,7 @@ export RUNTIME_MODE=demo
 uv run --locked polyagent-runtime serve --port 8787
 ```
 
-Keep credentials outside Git. The default server embeds one worker. For restart tests, use `serve --external-worker` and run `uv run --locked polyagent-runtime once` separately for each claim. Use the same mode and model configuration for all workers sharing a database. A worker refuses a run submitted in another mode.
+Keep credentials outside Git. The default server embeds one worker. For restart tests, use `serve --external-worker` and run `uv run --locked polyagent-runtime once` separately for each claim, or `work` for a worker loop. A worker claims only runs submitted in its own mode. Without a matching worker a run stays queued and occupies the only active slot in its session. Start a matching worker or cancel the run to free the slot. Use the same model configuration for all workers of one mode that share a database.
 
 ### HTTP example
 
@@ -70,7 +72,7 @@ rid=$(runtime_request "$base/sessions/$sid/runs" -H 'Idempotency-Key: read-1' \
 runtime_request "$base/runs/$rid" | jq .
 ```
 
-Poll until `awaiting_approval`. Inspect the path, version and policy. If you approve, assign the inspected values of `approval.id` and `approval.digest` to `approval_id` and `digest` in the shell. To reject, change `true` to `false` before sending.
+In `demo` mode, poll the run until it leaves `queued` and `running`. Stop on any terminal status. Continue only if the status is `awaiting_approval`. Inspect the path, version and policy. If you approve, assign the inspected values of `approval.id` and `approval.digest` to `approval_id` and `digest` in the shell. To reject, change `true` to `false` before sending.
 
 ```sh
 runtime_request "$base/approvals/${approval_id:?}/decision" -H 'Content-Type: application/json' \
@@ -80,7 +82,7 @@ runtime_request "$base/runs/$rid/events"
 
 | Endpoint | Contract |
 | --- | --- |
-| `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the configured model listing. Readiness does not send a prompt or probe external workers. |
+| `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the [model gateway](#model-gateway). Readiness does not send a prompt or probe external workers. |
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. Returns 202 and an ID. |
@@ -91,33 +93,36 @@ runtime_request "$base/runs/$rid/events"
 
 Errors include 401 for missing or invalid authentication, 403 for insufficient approval permission, 404 for invisible rows, 409 for conflicts, 410 for a late decision, 422 for invalid fields and 503 for unavailable dependencies. See [execution semantics](ARCHITECTURE.md) for limits on cancellation and recovery.
 
-## Local inference
+## Model gateway
 
-Start the [inference service](https://github.com/mememade-github/polyagent-inference/tree/d944578a7465524eb61074b809f7feec0462e4d1) with a text profile such as `example-chat`. Its model listing must contain the exact name. With inference listening on port 8000, keep the database and identity settings and restart the runtime.
+The `local` and `agent` modes reach a model only through a keyed LiteLLM proxy in front of the [inference service](https://github.com/mememade-github/polyagent-inference/tree/d944578a7465524eb61074b809f7feec0462e4d1). Start the inference service with a text profile such as `example-chat` and note its base URL, which ends in `/v1`. Its model listing must contain the profile name.
 
-```sh
-export RUNTIME_MODE=local
-export RUNTIME_BASE_URL=http://127.0.0.1:8000/v1
-export RUNTIME_MODEL=example-chat
-unset RUNTIME_GATEWAY_KEY
-uv run --locked polyagent-runtime serve
-```
-
-Submit a plain question in `prompt`. This path never requests or executes tools. Direct inference has no authentication. Keep it on a trusted loopback interface. The CLI accepts only `127.0.0.1` or `::1` as the model host.
-
-### Optional LiteLLM proxy
-
-For a local role alias, use the [proxy configuration](deploy/litellm.yaml) in a separate environment without database or user credentials. Review the proxy distribution and terms, including enterprise extras, before using it. The example has a single local destination.
+Run the proxy with the [proxy configuration](deploy/litellm.yaml) in a separate environment without database or user credentials. Review the proxy distribution and terms, including enterprise extras, before using it. The example has a single local destination.
 
 ```sh
-export INFERENCE_BASE_URL=http://127.0.0.1:8000/v1
+export INFERENCE_BASE_URL=http://127.0.0.1:8100/v1
+export INFERENCE_MODEL=example-chat
+export INFERENCE_API_KEY=unused-placeholder
 export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 32)"
 export LITELLM_OFFLINE_MODE=true LITELLM_LOCAL_MODEL_COST_MAP=True
 export DO_NOT_TRACK=1 LITELLM_TELEMETRY=false
 uvx --from 'litellm[proxy]==1.113.3' litellm --config deploy/litellm.yaml --host 127.0.0.1 --port 4000
 ```
 
-Use `RUNTIME_BASE_URL=http://127.0.0.1:4000/v1`, `RUNTIME_MODEL=local-text` and the corresponding key in `RUNTIME_GATEWAY_KEY` for this disposable trial. A shared service needs a separate model-scoped credential. The [offline setting](https://docs.litellm.ai/docs/proxy/outbound_requests) cannot enforce network isolation.
+The configuration serves the alias `local-model` through LiteLLM's generic OpenAI provider. That provider refuses to call without a key, and the inference service has no authentication, so `INFERENCE_API_KEY` is a placeholder sent upstream. Do not switch to LiteLLM's vLLM provider: version 1.113.3 removes `strict` and `additionalProperties` from tool definitions without an error. The [offline setting](https://docs.litellm.ai/docs/proxy/outbound_requests) cannot enforce network isolation.
+
+Keep the database and identity settings, set `RUNTIME_GATEWAY_KEY` to the proxy's master key and restart the runtime.
+
+```sh
+export RUNTIME_MODE=local
+export RUNTIME_BASE_URL=http://127.0.0.1:4000/v1
+export RUNTIME_MODEL=local-model
+uv run --locked polyagent-runtime serve
+```
+
+In `local` mode, submit a plain question in `prompt`. This path never requests or executes tools. In `agent` mode the model may propose a read that waits for approval as in the [HTTP example](#http-example). With the pinned inference commit such a run fails with `strict_unsupported` ([tool generation](ARCHITECTURE.md#tool-generation-decision)).
+
+`RUNTIME_GATEWAY_KEY` is always required. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. At worker startup and on each readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
 
 ## Local traces
 
@@ -132,6 +137,48 @@ mkdir -p -m 700 "$HOME/.local/state/polyagent-traces"
 ```
 
 The process receives OTLP on `127.0.0.1:4317` and `127.0.0.1:4318`, serves queries on `127.0.0.1:16685` and `127.0.0.1:16686`, and reports its own metrics on `127.0.0.1:8888`. Open the Jaeger UI on `127.0.0.1:16686` and search for `polyagent-runtime`. The example uses Badger with a 24-hour span lifetime. Reuse the working directory on restart. Trace IDs cover individual claims. Use `runtime.run_id` across approval boundaries. The query API takes it as `GET /api/v3/traces` with `query.service_name=polyagent-runtime`, `query.start_time_min`, `query.start_time_max` and `query.attributes` set to the URL-encoded JSON object `{"runtime.run_id":"<run ID>"}`. Jaeger 2.23 ignores the form `query.attributes[runtime.run_id]` and returns every trace in the time range.
+
+## Container stack
+
+The [`Dockerfile`](Dockerfile) builds the CLI image, and [`deploy/compose.yaml`](deploy/compose.yaml) runs a single-host trial stack: `db`, `migrate`, `api`, `worker`, `litellm` and, under the `traces` profile, `jaeger`. Every service joins the internal network `app`. Only the API also joins `edge`, which publishes it on the host's `127.0.0.1`. Only `litellm` joins the existing network that reaches the inference service, so the worker, which runs the harness, reaches the model only through the gateway. Services have resource limits and do not restart by themselves. When the database volume is created, a bootstrap script makes a schema owner for `migrate` and one login each for the API and the worker with the roles in the [table above](#persistent-database). It runs only then, so keep the passwords.
+
+The build creates one runtime image for `migrate`, `api` and `worker`, plus a separate proxy image. On the Docker host, write an environment file outside Git and start the stack. Replace the last three values with the inference service's base URL on its Docker network, its profile name and the name of that network.
+
+```sh
+env_file="$HOME/polyagent-runtime.env"
+export RUNTIME_TOKEN="$(openssl rand -hex 32)"
+(umask 077; {
+  for name in POSTGRES_PASSWORD DB_OWNER_PASSWORD DB_API_PASSWORD DB_WORKER_PASSWORD; do
+    echo "$name=$(openssl rand -hex 32)"
+  done
+  echo "LITELLM_MASTER_KEY=sk-$(openssl rand -hex 32)"
+  printf "RUNTIME_IDENTITIES='%s'\n" \
+    "$(printf '[{"tenant":"demo","user":"reader","approve":true,"id":"reader-cli","token":"%s"}]' "$RUNTIME_TOKEN")"
+  echo "INFERENCE_BASE_URL=http://inference:8100/v1"
+  echo "INFERENCE_MODEL=example-chat"
+  echo "MODEL_NETWORK=inference-net"
+} > "$env_file")
+docker compose -f deploy/compose.yaml --env-file "$env_file" build
+docker compose -f deploy/compose.yaml --env-file "$env_file" up -d --no-build --wait
+docker compose -f deploy/compose.yaml --env-file "$env_file" ps
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `POSTGRES_PASSWORD` | Required. The bootstrap superuser, used only inside the database container. |
+| `DB_OWNER_PASSWORD`, `DB_API_PASSWORD`, `DB_WORKER_PASSWORD` | Required. The logins of `migrate`, the API and the worker. |
+| `LITELLM_MASTER_KEY` | Required. The proxy's master key, which is also the runtime's gateway key. |
+| `RUNTIME_IDENTITIES` | Required. The [identities](#identities-and-startup) as JSON in single quotes, with an `id` on every entry. |
+| `INFERENCE_BASE_URL`, `INFERENCE_MODEL` | Required. The inference service as the proxy sees it and its profile name. |
+| `MODEL_NETWORK` | Required. An existing Docker network that reaches the inference service. |
+| `RUNTIME_API_PORT` | Optional, 8787. The API's port on the host's `127.0.0.1`. |
+| `RUNTIME_MODE` | Optional, `agent`. |
+| `RUNTIME_TRACE` | Optional, `off`. Set `otlp` with `--profile traces`. |
+| `INFERENCE_API_KEY` | Optional. The placeholder the proxy sends upstream. |
+
+The worker has no health check. It checks its roles and the gateway at startup and exits if either fails, which `--wait` does not catch, so confirm in `ps` that it is still running. Use the [HTTP example](#http-example) on the Docker host with the port above. The default `agent` mode against [inference d944578](ARCHITECTURE.md#tool-generation-decision) ends with `failed` and `strict_unsupported` after one request. Do not wait for approval. Set `RUNTIME_MODE=demo` before startup to exercise approval with a scripted read, or `local` for a text request. With a compatible `agent` service, inspect a proposed call only if the model actually makes one.
+
+With `--profile traces` before `up` and `RUNTIME_TRACE=otlp` in the environment file, Jaeger joins the stack. It keeps spans in memory until the container stops, and its UI is not published. Query `http://jaeger:16686/api/v3/traces` with the [parameters above](#local-traces) from a container on the stack's `app` network. `docker compose -f deploy/compose.yaml --env-file "$env_file" down` stops the stack and keeps the database volume.
 
 ## Development container
 
@@ -618,9 +665,11 @@ for API and SDK usage, so this file carries no request shapes or SDK commands.
 
 ## Verification
 
-For the application run `uv run --locked --python 3.11 --group demo python scripts/demo.py --test` on Linux. The suite runs in a private PostgreSQL cluster that is removed afterwards. If running pytest directly, set `TEST_DATABASE_URL` only to a dedicated, idle test database. Tests create roles and rows and can claim any queued job. PostgreSQL tests skip when no test database is supplied. Run `uv run --locked ruff check src tests scripts/demo.py` for lint and `uv run --locked ruff format --check src tests scripts/demo.py` for formatting.
+For the application run `uv run --locked --python 3.11 --group demo python scripts/demo.py --test` on Linux. The suite runs in a private PostgreSQL cluster that is removed afterwards. It starts the API and `once` workers as separate processes against a scripted model service. If running pytest directly, set `TEST_DATABASE_URL` only to a dedicated, idle test database. Tests create roles, databases and rows and can claim any queued job. PostgreSQL tests skip when no test database is supplied, and tests that create roles or databases skip without a superuser. With `RUNTIME_LITELLM_TEST=1` the suite adds the proxy contract test, which starts `litellm[proxy]==1.113.3` with uvx on loopback in front of the scripted service; the first run downloads the proxy. Run `uv run --locked ruff check src tests scripts/demo.py` for lint and `uv run --locked ruff format --check src tests scripts/demo.py` for formatting.
 
-For a live test, follow [local inference](#local-inference) and observe the final run and usage event. Run a synthetic approval and a separate text request with [tracing](#local-traces) enabled. Verify that the IDs survive a Jaeger restart and that test prompts, document paths, content and credentials do not appear in the retrieved spans. These observations cover the tested deployment only.
+For a live test, follow the [model gateway](#model-gateway). With the pinned inference service, check a `local` text answer and its usage event. In `agent`, expect one refusal with `strict_unsupported` and no approval or read. Use `demo` for a separate synthetic approval. To establish a real tool run, observe a compatible model propose the exact read through the proxy, an explicit grant, one read receipt and an answer using that document. Preserve the strict definition on both requests.
+
+With [local tracing](#local-traces) enabled, look up each claim by run ID. Check that the prompts, document paths, content and credentials are absent from the retrieved spans. Verify persistence across a Jaeger restart only with the local Badger configuration. Compose keeps traces in memory.
 
 ### Development environment verification
 
