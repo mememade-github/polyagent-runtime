@@ -1,5 +1,6 @@
 """Deep Agents owns the turn loop. The worker can replay one approved read."""
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any, get_args
@@ -12,14 +13,15 @@ from deepagents import (
     create_deep_agent,
     register_harness_profile,
 )
+from jsonschema import Draft202012Validator
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage, convert_to_openai_messages
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
-from .gateway import Gateway, GatewayError
+from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
 from .telemetry import span
 
 PATH = r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$"
@@ -41,45 +43,196 @@ class Read(BaseModel):
     version: int = Field(ge=1, le=2147483647)
 
 
+TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "pattern": PATH},
+        "version": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    },
+    "required": ["path", "version"],
+    "additionalProperties": False,
+}
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_document",
+        "description": "Read a single owner-scoped memory document at its approved version.",
+        "parameters": TOOL_SCHEMA,
+        "strict": True,
+    },
+}
+_SCHEMA = Draft202012Validator(TOOL_SCHEMA)
+# Pydantic error types reported as the JSON Schema keyword they enforce.
+_KEYWORDS = {"int_type": "type", "string_type": "type", "string_pattern_mismatch": "pattern"}
+CEILING = 16384
+# Agent history leaves room for the follow-up: a maximal document and its call arguments.
+FOLLOW_UP = 8192 + 128
+
+
+def _pointer(path) -> str:
+    return "#" + "".join(f"/{part}" for part in path)
+
+
+def _check(call: dict) -> tuple[dict | None, str, list[str]]:
+    """Return valid arguments, a JSON object string to echo and runtime-authored codes."""
+    try:
+        args = json.loads(
+            call["arguments"], object_pairs_hook=_unique_object, parse_constant=_reject_constant
+        )
+    except (ValueError, RecursionError):
+        args = None
+    if not isinstance(args, dict):
+        return None, "{}", ["not_object"]
+    echo = json.dumps(args)
+    if call["name"] != "read_document":
+        return None, echo, ["unknown_tool"]
+    # JSON Schema accepts 1.0 as an integer and lets `$` match before a final newline.
+    codes = sorted(
+        {f"{e.validator}:{_pointer(e.absolute_path)}" for e in _SCHEMA.iter_errors(args)}
+    )
+    if not codes:
+        try:
+            Read.model_validate(args)
+        except ValidationError as exc:
+            codes = sorted(
+                {
+                    f"{_KEYWORDS.get(e['type'], e['type'])}:{_pointer(e['loc'])}"
+                    for e in exc.errors()
+                }
+            )
+    return (None if codes else args), echo, codes
+
+
+def _retry(codes: list[str]) -> str:
+    shown = " The arguments were not a JSON object, so they are shown as {}." * (
+        "not_object" in codes
+    )
+    return (
+        f"The runtime did not run this call. Failed checks: {', '.join(codes)}.{shown}"
+        " Send one corrected read_document call with only path and version."
+    )
+
+
+def _size(wire: list[dict]) -> int:
+    return sum(
+        len(m["content"]) + sum(len(c["function"]["arguments"]) for c in m.get("tool_calls", ()))
+        for m in wire
+    )
+
+
 class SessionModel(BaseChatModel):
-    """No generic tool parser. Local completions are always plain text."""
+    """No generic tool parser. Real-model calls are validated here before any interrupt."""
 
     model_name: str = MODEL_ID
     _gateway: Gateway | None = PrivateAttr(default=None)
+    _agent: bool = PrivateAttr(default=False)
+    _renew: Callable[[], None] | None = PrivateAttr(default=None)
     _read: dict | None = PrivateAttr(default=None)
     _turns: int = PrivateAttr(default=0)
     _usage: int | None = PrivateAttr(default=None)
+    _attempts: int = PrivateAttr(default=0)
+    _finishes: list = PrivateAttr(default_factory=list)
+    _call: dict | None = PrivateAttr(default=None)
 
     @property
     def _llm_type(self):
         return "polyagent"
 
     def bind_tools(self, tools, **kwargs):
-        if [t.name for t in tools] != ["read_document"] or self._gateway is not None:
+        if [t.name for t in tools] != ["read_document"] or (self._gateway and not self._agent):
             raise GatewayError("unexpected_tools")
         return self
 
+    def _request(self, wire: list[dict], current, **tools) -> Completion:
+        if _size(wire) > CEILING:
+            raise GatewayError("context_limit")
+        if self._renew:
+            self._renew()
+        usage = None
+        try:
+            reply = self._gateway.complete(wire, max_tokens=1024 if self._agent else 512, **tools)
+            usage = reply.usage_total
+            self._finishes.append(reply.finish_reason)
+        except GatewayError as exc:
+            usage = exc.usage
+            raise
+        finally:
+            if usage is not None:
+                self._usage = (self._usage or 0) + usage
+                current.set_attribute("runtime.total_tokens", self._usage)
+            current.set_attribute("gen_ai.response.finish_reasons", self._finishes)
+        if len(reply.text) > 8192 or (usage is not None and usage > 8192):
+            raise GatewayError("response_limit")
+        return reply
+
+    def _propose(self, messages, current) -> AIMessage:
+        wire = convert_to_openai_messages(messages)
+        codes = []
+        while self._attempts < 3:
+            self._attempts += 1
+            current.set_attribute("runtime.attempts", self._attempts)
+            reply = self._request(wire, current, tools=[TOOL], tool_choice="auto")
+            if reply.call is None:
+                return AIMessage(content=reply.text)
+            args, echo, problems = _check(reply.call)
+            if args is not None:
+                # The runtime names the call. Text beside it is not kept.
+                self._call = {"id": str(uuid4()), "name": "read_document", "args": args}
+                return AIMessage(content="", tool_calls=[self._call])
+            codes += problems
+            current.set_attribute("runtime.validation_codes", codes)
+            call_id = reply.call["id"]
+            function = {"name": reply.call["name"], "arguments": echo}
+            wire = [
+                *wire,
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": call_id, "type": "function", "function": function}],
+                },
+                {"role": "tool", "tool_call_id": call_id, "content": _retry(problems)},
+            ]
+        raise GatewayError("invalid_arguments")
+
+    def _answer(self, messages, current) -> AIMessage:
+        call, result = self._read, messages[-1]
+        if result.tool_call_id != call["id"] or not isinstance(result.content, str):
+            raise GatewayError("approval_mismatch")
+        function = {"name": call["name"], "arguments": json.dumps(call["args"])}
+        wire = [
+            *convert_to_openai_messages(messages[:-2]),
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": call["id"], "type": "function", "function": function}],
+            },
+            {"role": "tool", "tool_call_id": call["id"], "content": result.content},
+        ]
+        reply = self._request(wire, current, tools=[TOOL], tool_choice="none")
+        if reply.call is not None:
+            raise GatewayError("unexpected_tool_call")
+        return AIMessage(content=reply.text)
+
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         self._turns += 1
-        if self._turns > (1 if self._gateway else 2):
+        if self._turns > (1 if self._gateway and not self._agent else 2):
             raise GatewayError("turn_limit")
         with span("chat", **{"gen_ai.operation.name": "chat"}) as current:
-            if self._gateway:
-                payload = convert_to_openai_messages(messages)
-                if sum(len(m["content"]) for m in payload) > 16384:
-                    raise GatewayError("context_limit")
-                text, self._usage = self._gateway.complete(payload, max_tokens=512)
-                if len(text) > 8192 or (self._usage is not None and self._usage > 8192):
-                    raise GatewayError("response_limit")
-                if self._usage is not None:
-                    current.set_attribute("runtime.total_tokens", self._usage)
-                reply = AIMessage(content=text)
-            elif isinstance(messages[-1], ToolMessage):
+            if isinstance(messages[-1], ToolMessage):
                 if messages[-1].status != "success":
                     raise GatewayError("read_failed")
-                reply = AIMessage(content=messages[-1].content)
+                if self._agent:
+                    reply = self._answer(messages, current)
+                else:
+                    reply = AIMessage(content=messages[-1].content)
             elif self._read:
+                # A recorded call is replayed without asking the model again.
                 reply = AIMessage(content="", tool_calls=[self._read])
+            elif self._agent:
+                reply = self._propose(messages, current)
+            elif self._gateway:
+                payload = convert_to_openai_messages(messages)
+                reply = AIMessage(content=self._request(payload, current).text)
             else:
                 reply = AIMessage(content="Demo echo: " + messages[-1].text)
         return ChatResult(generations=[ChatGeneration(message=reply)])
@@ -90,15 +243,22 @@ def invoke(
     history: list[dict],
     gateway: Gateway | None,
     read: Callable[[dict], dict],
-) -> tuple[str | dict, int | None]:
-    """Return a final text or the exact call that must be approved first."""
+    renew: Callable[[], None] | None = None,
+) -> tuple[str | dict, int | None, int]:
+    """Return a final text or the exact call that must be approved first, the usage
+    reported so far and the number of proposal requests."""
     model = SessionModel()
+    model._renew = renew
     approved = job["approved"]
     proposal = None
-    if job["mode"] == "local":
-        if gateway is None or approved:
+    if job["mode"] in ("local", "agent"):
+        if gateway is None or (approved and job["mode"] == "local"):
             raise GatewayError("invalid_route")
-        model._gateway = gateway
+        model._gateway, model._agent = gateway, job["mode"] == "agent"
+        if approved:
+            args = Read(path=approved["path"], version=approved["version"]).model_dump()
+            proposal = {"id": approved["id"], "name": "read_document", **args, "policy": POLICY}
+            model._read = {"id": approved["id"], "name": "read_document", "args": args}
     elif job["mode"] == "demo":
         match = re.fullmatch(r"read (\S+)@([1-9][0-9]{0,9})", job["prompt"])
         if match:
@@ -108,10 +268,10 @@ def invoke(
             model._read = {"id": call_id, "name": "read_document", "args": args}
         elif job["prompt"].startswith("read "):
             raise GatewayError("invalid_read")
-        if approved and proposal != approved:
-            raise GatewayError("approval_mismatch")
     else:
         raise GatewayError("invalid_route")
+    if approved and proposal != approved:
+        raise GatewayError("approval_mismatch")
 
     @tool(args_schema=Read)
     def read_document(path: str, version: int) -> str:
@@ -126,19 +286,28 @@ def invoke(
             return read(approved)["content"]
 
     # Trim whole pairs before entering the graph. Keep the current prompt intact.
-    while history and sum(len(row["content"]) for row in history) + len(job["prompt"]) > 16000:
+    limit = 16000 - (FOLLOW_UP if model._agent else 0)
+    while history and sum(len(row["content"]) for row in history) + len(job["prompt"]) > limit:
         history = history[2:]
-    with tracing_context(enabled=False):
-        agent = create_deep_agent(
-            model=model,
-            tools=[read_document] if proposal else [],
-            interrupt_on={"read_document": True} if proposal and not approved else None,
-            checkpointer=False,
-        )
-        result = agent.invoke(
-            {"messages": [*history, {"role": "user", "content": job["prompt"]}]},
-            config={"recursion_limit": 20},
-        )
+    tools = [read_document] if proposal or model._agent else []
+    try:
+        with tracing_context(enabled=False):
+            agent = create_deep_agent(
+                model=model,
+                tools=tools,
+                interrupt_on={"read_document": True} if tools and not approved else None,
+                checkpointer=False,
+            )
+            result = agent.invoke(
+                {"messages": [*history, {"role": "user", "content": job["prompt"]}]},
+                config={"recursion_limit": 20},
+            )
+    except GatewayError as exc:
+        exc.usage = model._usage
+        raise
+    if model._call:
+        args = model._call["args"]
+        proposal = {"id": model._call["id"], "name": "read_document", **args, "policy": POLICY}
     if proposal and not approved:
         if not result.get("__interrupt__"):
             raise GatewayError("approval_missing")
@@ -149,8 +318,8 @@ def invoke(
             or request[0]["args"] != args
         ):
             raise GatewayError("approval_mismatch")
-        return proposal, None
+        return proposal, model._usage, model._attempts
     final = result["messages"][-1]
     if result.get("__interrupt__") or not isinstance(final, AIMessage) or final.tool_calls:
-        raise GatewayError("incomplete_response")
-    return final.text, model._usage
+        raise GatewayError("incomplete_response", model._usage)
+    return final.text, model._usage, model._attempts

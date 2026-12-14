@@ -1,15 +1,17 @@
-"""Start the local API, bootstrap a database or process a single claim."""
+"""Start the API or a worker, bootstrap a database or process a single claim."""
 
 import argparse
 import json
 import os
+import signal
+from threading import Event
 
 import psycopg
 import uvicorn
 from pydantic import TypeAdapter
 
 from .api import Principal, create_app, unique_fields
-from .gateway import Gateway
+from .gateway import Gateway, GatewayError
 from .runner import Worker
 from .storage import StorageError, Store
 from .telemetry import configure_tracing
@@ -22,18 +24,17 @@ def required(name: str) -> str:
     return value
 
 
-def route() -> Gateway | None:
+def route() -> tuple[str, Gateway | None]:
     mode = required("RUNTIME_MODE")
     if mode == "demo":
-        return None
-    if mode != "local":
-        raise SystemExit("RUNTIME_MODE must be demo or local")
-    return Gateway(
-        required("RUNTIME_BASE_URL"),
-        required("RUNTIME_MODEL"),
-        os.environ.get("RUNTIME_GATEWAY_KEY"),
-        loopback_only=True,
+        return mode, None
+    if mode not in ("local", "agent"):
+        raise SystemExit("RUNTIME_MODE must be demo, local or agent")
+    # Only a keyed model gateway. The readiness check refuses an unauthenticated endpoint.
+    gateway = Gateway(
+        required("RUNTIME_BASE_URL"), required("RUNTIME_MODEL"), required("RUNTIME_GATEWAY_KEY")
     )
+    return mode, gateway
 
 
 def main():
@@ -41,7 +42,9 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("migrate")
     commands.add_parser("once")
+    commands.add_parser("work")
     serving = commands.add_parser("serve")
+    serving.add_argument("--host", default="127.0.0.1")
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
@@ -51,15 +54,27 @@ def main():
         if args.action == "migrate":
             store.migrate()
             return
-        gateway = route()
-        if args.action == "serve":
-            store.check(worker=not args.external_worker)
+        mode, gateway = route()
+        embedded = args.action == "serve" and not args.external_worker
+        if args.action in ("serve", "work"):
+            store.check(worker=args.action == "work" or embedded, api=args.action == "serve")
+        if gateway and (args.action in ("once", "work") or embedded):
+            try:
+                gateway.check()
+            except GatewayError as exc:
+                raise SystemExit(f"Model gateway check failed ({exc})") from None
         if os.getenv("RUNTIME_TRACE", "off") not in {"off", "loopback"}:
             raise SystemExit("RUNTIME_TRACE must be off or loopback")
         tracing = configure_tracing()
         try:
             if args.action == "once":
-                print("processed" if Worker(store, gateway).once() else "idle")
+                print("processed" if Worker(store, gateway, mode).once() else "idle")
+                return
+            if args.action == "work":
+                stop = Event()
+                for number in (signal.SIGINT, signal.SIGTERM):
+                    signal.signal(number, lambda *_: stop.set())
+                Worker(store, gateway, mode).serve(stop)
                 return
             principals = TypeAdapter(list[Principal]).validate_python(
                 json.loads(required("RUNTIME_IDENTITIES"), object_pairs_hook=unique_fields)
@@ -68,10 +83,11 @@ def main():
                 store,
                 principals,
                 gateway,
+                mode=mode,
                 embedded_worker=not args.external_worker,
                 tracing=tracing,
             )
-            uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
+            uvicorn.run(app, host=args.host, port=args.port, access_log=False)
         finally:
             tracing.shutdown()
     except (ValueError, StorageError, psycopg.Error) as exc:

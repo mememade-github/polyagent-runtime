@@ -1,9 +1,11 @@
-"""One text choice from a configured Chat Completions endpoint."""
+"""One choice from a keyed Chat Completions gateway: text, or at most one strict tool call."""
 
 import json
+import re
 from collections.abc import Iterator
 from ipaddress import ip_address
 from time import monotonic
+from typing import NamedTuple
 
 import httpx
 
@@ -11,35 +13,55 @@ import httpx
 class GatewayError(ValueError):
     """A stable failure code safe to record without the prompt or upstream error."""
 
+    def __init__(self, code: str, usage: int | None = None):
+        super().__init__(code)
+        self.usage = usage
+
+
+class Completion(NamedTuple):
+    text: str
+    call: dict | None
+    usage_total: int | None
+    finish_reason: str
+
 
 _MAX_BYTES = 8 << 20
 _TIMEOUT = httpx.Timeout(30, connect=5)
 _DEADLINE_SECONDS = 60
 
 
-def _loopback(host: str) -> bool:
+def _internal(host: str) -> bool:
+    """A loopback address or a single-label service name on an internal network."""
     try:
         return ip_address(host).is_loopback
     except ValueError:
-        return host == "localhost"
+        return re.fullmatch(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?", host) is not None
 
 
-def _endpoint(base_url: str) -> httpx.URL:
-    if not isinstance(base_url, str):
-        raise GatewayError("invalid_gateway_url")
+def _service_url(value: str) -> httpx.URL | None:
+    """https, or http only to a loopback address or a single-label host name.
+    No credentials, query or fragment. Also applied to the trace endpoint."""
+    if not isinstance(value, str):
+        return None
     try:
-        url = httpx.URL(base_url)
+        url = httpx.URL(value)
     except (httpx.InvalidURL, TypeError, ValueError):
-        raise GatewayError("invalid_gateway_url") from None
+        return None
     if (
         not url.host
         or url.userinfo
         or (url.port is not None and not 0 < url.port <= 65535)
-        or "?" in base_url
-        or "#" in base_url
-        or not url.path.endswith("/v1")
-        or not (url.scheme == "https" or (url.scheme == "http" and _loopback(url.host)))
+        or "?" in value
+        or "#" in value
+        or not (url.scheme == "https" or (url.scheme == "http" and _internal(url.host)))
     ):
+        return None
+    return url
+
+
+def _endpoint(base_url: str) -> httpx.URL:
+    url = _service_url(base_url)
+    if url is None or not url.path.endswith("/v1"):
         raise GatewayError("invalid_gateway_url")
     return url
 
@@ -91,29 +113,65 @@ def _events(body: str) -> Iterator[str]:
         raise GatewayError("incomplete_stream")
 
 
-def _text(choice: dict) -> str:
+def _call_part(part, call: dict | None) -> dict:
+    """Accumulate tool call 0. A proxy may repeat id, type and name as null, and
+    LiteLLM 1.113.3 repeats `type: function` on every continuation chunk."""
+    if not isinstance(part, dict) or not part.keys() <= {"index", "id", "type", "function"}:
+        raise GatewayError("invalid_tool_call")
+    if type(part.get("index")) is not int:
+        raise GatewayError("invalid_tool_call")
+    if part["index"] != 0:
+        raise GatewayError("parallel_calls")
+    function = part.get("function")
+    if function is None:
+        function = {}
+    if not isinstance(function, dict) or not function.keys() <= {"name", "arguments"}:
+        raise GatewayError("invalid_tool_call")
+    call = call or {"id": None, "type": None, "name": None, "arguments": ""}
+    for key, value in zip(
+        ("id", "type", "name"), (part.get("id"), part.get("type"), function.get("name"))
+    ):
+        if value is not None:
+            repeated = key == "type" and call[key] == value
+            if not isinstance(value, str) or (call[key] is not None and not repeated):
+                raise GatewayError("invalid_tool_call")
+            call[key] = value
+    fragment = function.get("arguments")
+    if fragment is not None:
+        if not isinstance(fragment, str):
+            raise GatewayError("invalid_tool_call")
+        call["arguments"] += fragment
+    return call
+
+
+def _delta(choice: dict, call: dict | None, tools: bool) -> tuple[str, dict | None]:
     if type(choice.get("index")) is not int or choice["index"] != 0:
         raise GatewayError("invalid_choice")
     delta = choice.get("delta")
     if not isinstance(delta, dict) or delta.get("role", "assistant") != "assistant":
         raise GatewayError("invalid_delta")
-    if (
-        "tool_calls" in choice
-        or "function_call" in choice
-        or delta.get("tool_calls") not in (None, [])
-        or delta.get("function_call") is not None
-    ):
-        raise GatewayError("tools_unsupported")
+    if "function_call" in choice or delta.get("function_call") is not None:
+        raise GatewayError("legacy_function_call" if tools else "tools_unsupported")
+    parts = delta.get("tool_calls")
+    if "tool_calls" in choice or parts not in (None, []):
+        if not tools:
+            raise GatewayError("tools_unsupported")
+        if not isinstance(parts, list) or "tool_calls" in choice:
+            raise GatewayError("invalid_tool_call")
+        for part in parts:
+            call = _call_part(part, call)
     if delta.get("audio") is not None or delta.get("refusal") is not None:
         raise GatewayError("text_required")
-    if choice.get("finish_reason") not in (None, "stop"):
+    if choice.get("finish_reason") == "length":
+        raise GatewayError("truncated")
+    if choice.get("finish_reason") not in (None, "stop", *(("tool_calls",) if tools else ())):
         raise GatewayError("incomplete_choice")
     content = delta.get("content")
     if content is not None and not isinstance(content, str):
         raise GatewayError("text_required")
     if content and ("\x00" in content or any("\ud800" <= c <= "\udfff" for c in content)):
         raise GatewayError("invalid_text")
-    return content or ""
+    return content or "", call
 
 
 def _proxy_usage(report: dict, events: Iterator[str], stream_id: str | None) -> dict:
@@ -139,10 +197,19 @@ def _proxy_usage(report: dict, events: Iterator[str], stream_id: str | None) -> 
     return chunk
 
 
-def _completion(body: str) -> tuple[str, int | None]:
+def _completion(body: str, *, tools: bool, max_tokens: int) -> Completion:
+    seen = {}
+    try:
+        return _accumulate(body, tools, max_tokens, seen)
+    except GatewayError as exc:
+        exc.usage = seen.get("total")
+        raise
+
+
+def _accumulate(body: str, tools: bool, max_tokens: int, seen: dict) -> Completion:
     parts = []
     stopped = reported = done = False
-    usage = None
+    usage = call = finish = None
     stream_id = None
     events = _events(body)
     for payload in events:
@@ -153,7 +220,7 @@ def _completion(body: str) -> tuple[str, int | None]:
             continue
         chunk = _object(payload)
         if "tool_calls" in chunk or "function_call" in chunk:
-            raise GatewayError("tools_unsupported")
+            raise GatewayError("invalid_tool_call" if tools else "tools_unsupported")
         choices = chunk.get("choices")
         if reported or not isinstance(choices, list):
             raise GatewayError("invalid_stream")
@@ -169,8 +236,10 @@ def _completion(body: str) -> tuple[str, int | None]:
         if choices:
             if stopped or len(choices) != 1 or not isinstance(choices[0], dict):
                 raise GatewayError("invalid_choice")
-            parts.append(_text(choices[0]))
-            stopped = choices[0].get("finish_reason") == "stop"
+            text, call = _delta(choices[0], call, tools)
+            parts.append(text)
+            finish = choices[0].get("finish_reason")
+            stopped = finish is not None
         elif not stopped:
             raise GatewayError("invalid_stream")
 
@@ -182,49 +251,112 @@ def _completion(body: str) -> tuple[str, int | None]:
             if usage is not None or not stopped or not isinstance(chunk["usage"], dict):
                 raise GatewayError("invalid_usage")
             usage = chunk["usage"]
-            total = usage.get("total_tokens")
-            if total is not None and (type(total) is not int or total < 0):
-                raise GatewayError("invalid_usage")
+            for field in ("total_tokens", "completion_tokens"):
+                count = usage.get(field)
+                if count is not None and (type(count) is not int or count < 0):
+                    raise GatewayError("invalid_usage")
+            seen["total"] = usage.get("total_tokens")
 
     if not done or not stopped:
         raise GatewayError("incomplete_stream")
+    # An engine can close a call cut at the token limit as a complete-looking object.
+    if usage and (usage.get("completion_tokens") or 0) >= max_tokens:
+        raise GatewayError("truncated")
+    if call is not None:
+        if call["id"] is None or call["name"] is None or call["type"] != "function":
+            raise GatewayError("invalid_tool_call")
+        call = {"id": call["id"], "name": call["name"], "arguments": call["arguments"]}
+    elif finish == "tool_calls":
+        raise GatewayError("invalid_tool_call")
     text = "".join(parts)
-    if not text.strip():
+    if call is None and not text.strip():
         raise GatewayError("text_required")
-    return text, usage.get("total_tokens") if usage else None
+    return Completion(text, call, seen.get("total"), finish)
+
+
+def _bad_request(response: httpx.Response) -> str:
+    """Name a refused strict field or a refused `parallel_tool_calls: false`.
+    Never record or log the body."""
+    data = bytearray()
+    for block in response.iter_bytes():
+        data.extend(block[: 8192 - len(data)])
+        if len(data) >= 8192:
+            break
+    try:
+        error = json.loads(data.decode("utf-8"))["error"]
+        param, message = error.get("param"), error.get("message")
+    except (ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return "http_400"
+    if (isinstance(param, str) and param.endswith(".function.strict")) or (
+        isinstance(message, str) and re.search(r"tools\[\d+\]\.function\.strict", message)
+    ):
+        return "strict_unsupported"
+    # The runtime always sends false, so a refusal naming the field refuses that value.
+    if param == "parallel_tool_calls" or (
+        isinstance(message, str) and re.search(r"\bparallel_tool_calls\b", message)
+    ):
+        return "parallel_tool_calls_unsupported"
+    return "http_400"
+
+
+def _wire_call(call) -> bool:
+    return (
+        isinstance(call, dict)
+        and call.keys() == {"id", "type", "function"}
+        and isinstance(call["id"], str)
+        and call["type"] == "function"
+        and isinstance(call["function"], dict)
+        and call["function"].keys() == {"name", "arguments"}
+        and all(isinstance(v, str) for v in call["function"].values())
+    )
+
+
+def _message(message, tools: bool) -> bool:
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        return False
+    role = message.get("role")
+    if role in ("system", "developer", "user"):
+        return message.keys() == {"role", "content"}
+    if role == "assistant":
+        calls = message.get("tool_calls")
+        return message.keys() == {"role", "content"} or (
+            tools
+            and message.keys() == {"role", "content", "tool_calls"}
+            and isinstance(calls, list)
+            and calls
+            and all(_wire_call(c) for c in calls)
+        )
+    # No name: the inference service rejects it on tool messages.
+    return (
+        tools
+        and role == "tool"
+        and message.keys() == {"role", "content", "tool_call_id"}
+        and isinstance(message["tool_call_id"], str)
+    )
 
 
 class Gateway:
-    """The server selects the endpoint and model. No retries, tools or fallback."""
+    """The server selects the keyed endpoint and model. No retries or fallback."""
 
     def __init__(
         self,
         base_url: str,
         model: str,
-        api_key: str | None,
+        api_key: str,
         *,
-        loopback_only: bool = False,
         transport: httpx.BaseTransport | None = None,
     ):
         self._url = _endpoint(base_url)
-        direct = self._url.host in ("127.0.0.1", "::1")
-        if loopback_only and not direct:
-            raise GatewayError("invalid_gateway_url")
         if not isinstance(model, str) or not model.strip():
             raise GatewayError("invalid_model")
-        if api_key is None:
-            if not direct:
-                raise GatewayError("invalid_api_key")
-        elif (
-            not isinstance(api_key, str) or not api_key or not all("!" <= c <= "~" for c in api_key)
-        ):
+        if not isinstance(api_key, str) or not api_key or not all("!" <= c <= "~" for c in api_key):
             raise GatewayError("invalid_api_key")
         self.model = model
         self._key = api_key
         self._transport = transport
 
-    def _request(self, path: str, body: bytes | None = None) -> str:
-        headers = {} if self._key is None else {"Authorization": f"Bearer {self._key}"}
+    def _request(self, path: str, body: bytes | None = None, *, auth: bool = True) -> str:
+        headers = {"Authorization": f"Bearer {self._key}"} if auth else {}
         if body is not None:
             headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
         deadline = monotonic() + _DEADLINE_SECONDS
@@ -239,6 +371,8 @@ class Gateway:
             ) as client:
                 method = "GET" if body is None else "POST"
                 with client.stream(method, path, content=body) as response:
+                    if response.status_code == 400 and body is not None:
+                        raise GatewayError(_bad_request(response))
                     if response.status_code != 200:
                         raise GatewayError(f"http_{response.status_code}")
                     media = response.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -258,27 +392,41 @@ class Gateway:
             raise GatewayError("transport_error") from None
 
     def check(self) -> None:
-        """Verify the configured alias is listed. This does not probe the engine."""
+        """Verify the alias is listed and that the endpoint refuses a request without the key.
+
+        An inference server has no authentication, so a direct address fails here.
+        This does not probe the engine.
+        """
+        try:
+            self._request("models", auth=False)
+        except GatewayError as exc:
+            if not str(exc).startswith("http_"):
+                raise
+            if str(exc) != "http_401":
+                raise GatewayError("gateway_unauthenticated") from None
+        else:
+            raise GatewayError("gateway_unauthenticated")
         models = _object(self._request("models")).get("data")
         if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
             raise GatewayError("invalid_models")
         if not any(m.get("id") == self.model for m in models):
             raise GatewayError("model_unavailable")
 
-    def complete(self, messages: list[dict], *, max_tokens: int) -> tuple[str, int | None]:
-        """Return only completed text and the reported total, if supplied."""
+    def complete(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int,
+        tools: list[dict] | None = None,
+        tool_choice: str | None = None,
+    ) -> Completion:
+        """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
             raise GatewayError("invalid_max_tokens")
         if not isinstance(messages, list) or not messages:
             raise GatewayError("invalid_messages")
-        for message in messages:
-            if (
-                not isinstance(message, dict)
-                or message.keys() != {"role", "content"}
-                or message["role"] not in ("system", "developer", "user", "assistant")
-                or not isinstance(message["content"], str)
-            ):
-                raise GatewayError("text_messages_only")
+        if not all(_message(m, tools is not None) for m in messages):
+            raise GatewayError("invalid_messages")
         request = {
             "messages": messages,
             "model": self.model,
@@ -286,10 +434,30 @@ class Gateway:
             "stream_options": {"include_usage": True},
             "max_tokens": max_tokens,
         }
+        if tools is not None:
+            # Every definition is strict. There is no switch and no retry without it.
+            if not isinstance(tools, list) or not tools:
+                raise GatewayError("invalid_tools")
+            for definition in tools:
+                if (
+                    not isinstance(definition, dict)
+                    or definition.get("type") != "function"
+                    or not isinstance(definition.get("function"), dict)
+                    or definition["function"].get("strict") is not True
+                ):
+                    raise GatewayError("strict_required")
+            if tool_choice not in (None, "auto", "none"):
+                raise GatewayError("invalid_tool_choice")
+            request.update(tools=tools, parallel_tool_calls=False)
+            if tool_choice is not None:
+                request["tool_choice"] = tool_choice
+        elif tool_choice is not None:
+            raise GatewayError("invalid_tool_choice")
         try:
             body = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
         except ValueError:
             raise GatewayError("invalid_request") from None
         if len(body) > _MAX_BYTES:
             raise GatewayError("request_too_large")
-        return _completion(self._request("chat/completions", body))
+        stream = self._request("chat/completions", body)
+        return _completion(stream, tools=tools is not None, max_tokens=max_tokens)

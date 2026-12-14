@@ -92,6 +92,7 @@ def create_app(
     principals: list[Principal],
     gateway: Gateway | None = None,
     *,
+    mode: str = "demo",
     embedded_worker: bool = True,
     tracing=None,
 ) -> FastAPI:
@@ -104,9 +105,8 @@ def create_app(
         or any(not (key.isascii() and key.isprintable()) or " " in key for key in credentials)
     ):
         raise ValueError("Invalid or duplicate runtime credential")
-    mode = "local" if gateway else "demo"
     stop = Event()
-    worker = Thread(target=Worker(store, gateway).serve, args=(stop,), daemon=True)
+    worker = Thread(target=Worker(store, gateway, mode).serve, args=(stop,), daemon=True)
 
     @asynccontextmanager
     async def lifespan(app):

@@ -1,9 +1,16 @@
-# Optional host-local proxy. Inference serves its example-chat profile on port 8000.
+# The keyed proxy in front of the inference service: the runtime's only route to a model.
+# Use the generic OpenAI-compatible provider. LiteLLM's hosted_vllm provider removes
+# `strict` and `additionalProperties` from tool definitions without an error.
+# INFERENCE_MODEL is the served profile name. The provider stays openai whatever it holds.
+# The inference service has no authentication, but the provider refuses an empty key,
+# so INFERENCE_API_KEY is a placeholder that is sent upstream.
 model_list:
-  - model_name: local-text
+  - model_name: local-model
     litellm_params:
-      model: hosted_vllm/example-chat
+      custom_llm_provider: openai
+      model: os.environ/INFERENCE_MODEL
       api_base: os.environ/INFERENCE_BASE_URL
+      api_key: os.environ/INFERENCE_API_KEY
       timeout: 55
       num_retries: 0
 general_settings:

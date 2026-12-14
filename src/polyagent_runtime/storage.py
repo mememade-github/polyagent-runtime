@@ -42,6 +42,10 @@ def _duration(value):
     _require(type(value) is int and 0 < value <= 2**31 - 1)
 
 
+def _usage(value):
+    _require(value is None or (type(value) is int and value >= 0))
+
+
 def _digest(value):
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode()).hexdigest()
@@ -376,8 +380,19 @@ class Store:
                 (lease_seconds, run_id),
             )
 
-    def request_approval(self, run_id: str, generation: int, call: dict, ttl_seconds: int) -> None:
+    def request_approval(
+        self,
+        run_id: str,
+        generation: int,
+        call: dict,
+        ttl_seconds: int,
+        *,
+        usage: int | None = None,
+        attempts: int = 0,
+    ) -> None:
         _duration(ttl_seconds)
+        _usage(usage)
+        _require(type(attempts) is int and 0 <= attempts <= 3)
         _require(
             isinstance(call, dict) and set(call) == {"id", "name", "path", "version", "policy"}
         )
@@ -385,7 +400,7 @@ class Store:
         _require(type(call["version"]) is int and call["version"] > 0)
         _require(call["policy"] == self.policy, "conflict")
         with self._leased(run_id, generation) as (db, run):
-            _require(_event(db, run, "run.queued")["mode"] == "demo", "conflict")
+            _require(_event(db, run, "run.queued")["mode"] in ("demo", "agent"), "conflict")
             _require(not _approval(db, run), "conflict")
             _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             row = db.execute(
@@ -402,7 +417,9 @@ class Store:
                 ),
             ).fetchone()
             row["expires_at"] = row["expires_at"].isoformat()
-            self._append(db, run, "approval.requested", {**row, "call": call})
+            # Usage and attempts sit outside the call, so the digest does not cover them.
+            data = {**row, "call": call, "usage": usage, "attempts": attempts}
+            self._append(db, run, "approval.requested", data)
             _release(db, run, "awaiting_approval")
 
     def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool, by: str) -> None:
@@ -470,15 +487,16 @@ class Store:
 
     def finish(self, run_id: str, generation: int, result: str, usage: int | None) -> None:
         _require(isinstance(result, str) and "\x00" not in result)
-        _require(usage is None or (type(usage) is int and usage >= 0))
+        _usage(usage)
         with self._leased(run_id, generation) as (db, run):
             if _approved(db, run):
                 _require(_event(db, run, "tool.completed"), "conflict")
             self._append(db, run, "run.succeeded", {"result": result, "usage": usage})
             _release(db, run, "succeeded")
 
-    def fail(self, run_id: str, generation: int, error: str) -> None:
+    def fail(self, run_id: str, generation: int, error: str, usage: int | None = None) -> None:
         _require(_text(error))
+        _usage(usage)
         with self._leased(run_id, generation) as (db, run):
-            self._append(db, run, "run.failed", {"error": error})
+            self._append(db, run, "run.failed", {"error": error, "usage": usage})
             _release(db, run, "failed")

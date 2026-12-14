@@ -9,27 +9,32 @@ from pydantic import ValidationError
 
 from .gateway import Gateway, GatewayError
 from .harness import invoke
-from .storage import StorageError, Store
+from .storage import MODES, StorageError, Store
 from .telemetry import span
 
 logger = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, store: Store, gateway: Gateway | None):
+    def __init__(self, store: Store, gateway: Gateway | None, mode: str = "demo"):
+        if mode not in MODES or (gateway is None) != (mode == "demo"):
+            raise ValueError("Mode and model gateway disagree")
         self.store = store
         self.gateway = gateway
+        self.mode = mode
         self.identity = str(uuid4())
 
     def once(self) -> bool:
-        mode = "local" if self.gateway else "demo"
-        job = self.store.claim(self.identity, 120, mode)
+        job = self.store.claim(self.identity, 120, self.mode)
         if not job:
             return False
         run, generation = job["id"], job["generation"]
 
         def read(call):
             return self.store.execute_read(run, generation, call)
+
+        def renew():
+            self.store.renew(run, generation, 120)
 
         try:
             with span(
@@ -41,11 +46,13 @@ class Worker:
                     "runtime.mode": job["mode"],
                 },
             ):
-                history = self.store.history(job["owner"], job["session_id"], mode)
-                self.store.renew(run, generation, 120)
-                response, usage = invoke(job, history, self.gateway, read)
+                history = self.store.history(job["owner"], job["session_id"], self.mode)
+                renew()
+                response, usage, attempts = invoke(job, history, self.gateway, read, renew)
                 if isinstance(response, dict):
-                    self.store.request_approval(run, generation, response, 300)
+                    self.store.request_approval(
+                        run, generation, response, 300, usage=usage, attempts=attempts
+                    )
                 else:
                     self.store.finish(run, generation, response, usage)
         except DatabaseError:
@@ -60,7 +67,7 @@ class Worker:
                 logger.error("Agent failed (%s)", type(exc).__name__)
                 code = "agent_failure"
             try:
-                self.store.fail(run, generation, code)
+                self.store.fail(run, generation, code, getattr(exc, "usage", None))
             except StorageError as stale:
                 if str(stale) != "conflict":
                     raise

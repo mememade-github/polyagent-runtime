@@ -10,7 +10,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from polyagent_runtime.storage import StorageError, Store
+from polyagent_runtime.storage import StorageError, Store, _binding
 
 PATH = "/memories/note.txt"
 CALL = {"id": "call", "name": "read_document", "path": PATH, "version": 1, "policy": "read-v1"}
@@ -357,3 +357,41 @@ def test_owner_without_superuser_migrates_and_fills_mode(store):
         with psycopg.connect(store.dsn, autocommit=True) as db:
             db.execute(psycopg.sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(name))
             db.execute(psycopg.sql.SQL("DROP ROLE IF EXISTS {}").format(name))
+
+
+def test_usage_of_a_failed_run_is_recorded(store, owner):
+    session = store.create_session(owner)
+    for key, usage in (("counted", 12), ("unknown", None)):
+        run = store.enqueue(owner, session, key, "hello", "agent")
+        job = store.claim("worker", 60, "agent")
+        with pytest.raises(StorageError, match="invalid"):
+            store.fail(run, job["generation"], "invalid_arguments", -1)
+        store.fail(run, job["generation"], "invalid_arguments", usage)
+        assert store.events(owner, run)[-1]["data"] == {
+            "error": "invalid_arguments",
+            "usage": usage,
+        }
+        assert store.get_run(owner, run)["error"] == "invalid_arguments"
+
+
+def test_agent_approval_records_usage_outside_the_digest_and_who_decided(store, owner):
+    store.put_memory(owner, PATH, "private", 0)
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "key", "Please read my note", "agent")
+    job = store.claim("worker", 60, "agent")
+    store.request_approval(run, job["generation"], CALL, 60, usage=40, attempts=2)
+    requested = store.events(owner, run)[-1]["data"]
+    assert requested["call"] == CALL and (requested["usage"], requested["attempts"]) == (40, 2)
+    with store._transaction("api", owner) as db:
+        row = db.execute("SELECT * FROM runs WHERE id=%s", (run,)).fetchone()
+    assert requested["digest"] == _binding(row, CALL)
+    store.decide(owner, requested["id"], requested["digest"], True, by="reader-laptop")
+    granted = store.events(owner, run)[-1]
+    assert granted["kind"] == "approval.granted"
+    assert granted["data"] == {
+        "id": requested["id"],
+        "digest": requested["digest"],
+        "by": "reader-laptop",
+        "basis": "approve_flag",
+    }
+    assert store.claim("worker", 60, "agent")["approved"] == CALL

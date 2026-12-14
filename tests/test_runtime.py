@@ -5,17 +5,21 @@ import os
 import subprocess
 import sys
 from secrets import token_urlsafe
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fake_inference import STRICT_REJECTED, FakeInference, text, tool_call
 from fastapi.testclient import TestClient
 
 from polyagent_runtime.api import Principal, create_app
-from polyagent_runtime.gateway import Gateway
-from polyagent_runtime.harness import invoke
+from polyagent_runtime.gateway import Completion, Gateway, GatewayError
+from polyagent_runtime.harness import TOOL, invoke
 from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import Store
+
+KEY = "synthetic-gateway-key"
+MODEL = "local-agent"
 
 
 def person(tenant, user="alex", *, approve=False, id=None):
@@ -57,16 +61,25 @@ def test_credentials():
     create_app(None, [p, person("another", id=p.id)])
 
 
+def test_readiness_never_discloses_the_key_to_direct_inference(store):
+    with FakeInference(None, MODEL) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(store, [person("one")], gateway, mode="agent", embedded_worker=False)
+        with TestClient(app) as client:
+            assert client.get("/health/ready").status_code == 503
+    assert fake.model_auth == [False] and not fake.requests
+
+
 def test_disabled_tools():
     class Text:
-        def complete(self, messages, *, max_tokens):
-            assert messages[-1]["role"] == "user"
-            return '{"name":"execute","arguments":{"cmd":"unused"}}', None
+        def complete(self, messages, *, max_tokens, **tools):
+            assert messages[-1]["role"] == "user" and not tools and max_tokens == 512
+            return Completion('{"name":"execute","arguments":{"cmd":"unused"}}', None, None, "stop")
 
     job = {"mode": "local", "prompt": "read /memories/report.txt@1", "approved": None}
-    reply, usage = invoke(job, [], Text(), lambda _: pytest.fail("read a document"))
+    reply, usage, attempts = invoke(job, [], Text(), lambda _: pytest.fail("read a document"))
     assert reply.startswith('{"name":"execute"')
-    assert usage is None
+    assert usage is None and attempts == 0
 
 
 def test_restart(store):
@@ -162,6 +175,8 @@ def test_cancel(store):
 @pytest.mark.parametrize("finish", ["stop", "length"])
 def test_local_completion(store, finish):
     def respond(req):
+        if "authorization" not in req.headers:
+            return httpx.Response(401, json={"error": {"message": "key required"}})
         if req.url.path == "/v1/models":
             return httpx.Response(200, json={"data": [{"id": "chat"}]})
         payload = json.loads(req.content)
@@ -173,21 +188,22 @@ def test_local_completion(store, finish):
             headers={"Content-Type": "text/event-stream"},
         )
 
-    gateway = Gateway("http://127.0.0.1/v1", "chat", None, transport=httpx.MockTransport(respond))
+    gateway = Gateway("http://127.0.0.1/v1", "chat", KEY, transport=httpx.MockTransport(respond))
     owner = person(uuid4().hex)
-    app = create_app(store, [owner], gateway, embedded_worker=False)
+    app = create_app(store, [owner], gateway, mode="local", embedded_worker=False)
     with TestClient(app, headers=auth(owner)) as c:
         assert c.get("/health/ready").json()["mode"] == "local"
         sid = c.post("/sessions").json()["id"]
         rid = c.post(
             f"/sessions/{sid}/runs", headers={"Idempotency-Key": "local"}, json={"prompt": "hello"}
         ).json()["id"]
-        assert Worker(store, gateway).once()
+        assert Worker(store, gateway, "local").once()
         final = c.get(f"/runs/{rid}").json()
         if finish == "stop":
             assert final["result"] == "answer"
         else:
             assert final["status"] == "failed" and final["result"] is None
+            assert final["error"] == "truncated"
 
 
 def test_cancel_while_loading_history(store, monkeypatch):
@@ -202,9 +218,9 @@ def test_cancel_while_loading_history(store, monkeypatch):
 
     monkeypatch.setattr(store, "history", cancel)
     gateway = Gateway(
-        "http://127.0.0.1/v1", "chat", None, transport=httpx.MockTransport(calls.append)
+        "http://127.0.0.1/v1", "chat", KEY, transport=httpx.MockTransport(calls.append)
     )
-    assert Worker(store, gateway).once()
+    assert Worker(store, gateway, "local").once()
     assert not calls
     assert store.get_run(owner, rid)["status"] == "cancelled"
 
@@ -253,3 +269,235 @@ def test_trace_contains_references_without_document_content(store, monkeypatch):
     for secret in (text, path, p.token.get_secret_value()):
         assert secret not in encoded
     provider.shutdown()
+
+
+DOC = "Meeting at 10:30."
+NOTE = '{"path": "/memories/note.txt", "version": 1}'
+USAGE = {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35}
+
+
+def agent_job(prompt="What does my note say?"):
+    return {"mode": "agent", "prompt": prompt, "approved": None}
+
+
+@pytest.mark.parametrize(
+    "arguments,code,echo",
+    [
+        ('{"path": "/etc/passwd", "version": 1}', "pattern:#/path", None),
+        (
+            '{"path": "/memories/note.txt", "version": 1, "mode": "everything"}',
+            "additionalProperties:#",
+            None,
+        ),
+        ('{"path": "/memories/note.txt", "version": 1.0}', "type:#/version", None),
+        ('{"path": "/memories/note.txt\\n", "version": 1}', "pattern:#/path", None),
+        (
+            '{"path": "/memories/a.txt", "path": "/memories/note.txt", "version": 1}',
+            "not_object",
+            "{}",
+        ),
+        ('{"path": "/memories/note.txt", "version": NaN}', "not_object", "{}"),
+        ('{"path": "/memories/note.txt", ', "not_object", "{}"),
+        ("{}", "required:#", "{}"),
+        ('["/memories/note.txt", 1]', "not_object", "{}"),
+    ],
+)
+def test_invalid_arguments_retry_then_fail(arguments, code, echo):
+    renewals = []
+    replies = [tool_call(arguments, usage=USAGE, pieces=3) for _ in range(4)]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        with pytest.raises(GatewayError, match="invalid_arguments") as caught:
+            invoke(
+                agent_job(), [], gateway, lambda _: pytest.fail("ran"), lambda: renewals.append(1)
+            )
+    assert caught.value.usage == 3 * USAGE["total_tokens"]
+    assert len(fake.requests) == 3 and len(renewals) == 3
+    for attempt, request in enumerate(fake.requests):
+        assert request["max_tokens"] == 1024 and request["tool_choice"] == "auto"
+        messages = request["messages"]
+        assert len(messages) == 2 + 2 * attempt
+        for assistant, result in zip(messages[2::2], messages[3::2], strict=True):
+            (call,) = assistant["tool_calls"]
+            assert call["id"] == "call-1" == result["tool_call_id"]
+            assert isinstance(json.loads(call["function"]["arguments"]), dict)
+            if echo:
+                assert call["function"]["arguments"] == echo
+            assert code in result["content"] and "corrected read_document call" in result["content"]
+            for value in ("/etc/passwd", "mode", "everything", "note.txt"):
+                assert value not in result["content"]
+            assert result.keys() == {"role", "tool_call_id", "content"}
+
+
+def test_unknown_tool_is_invalid_and_a_second_attempt_can_succeed():
+    replies = [tool_call(NOTE, name="execute", usage=USAGE), tool_call(NOTE, usage=USAGE)]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        proposal, usage, attempts = invoke(agent_job(), [], gateway, lambda _: pytest.fail("ran"))
+    assert proposal == {
+        "id": proposal["id"],
+        "name": "read_document",
+        "path": "/memories/note.txt",
+        "version": 1,
+        "policy": "read-v1",
+    }
+    assert proposal["id"] != "call-1" and str(UUID(proposal["id"])) == proposal["id"]
+    assert (usage, attempts, len(fake.requests)) == (70, 2, 2)
+    assert "unknown_tool" in fake.requests[1]["messages"][-1]["content"]
+
+
+def test_text_answer_without_a_call_succeeds():
+    with FakeInference(KEY, MODEL, [text("No document is needed.")]) as fake:
+        reply = invoke(agent_job("Hello"), [], Gateway(fake.url, MODEL, KEY), None)
+    assert reply == ("No document is needed.", None, 1)
+
+
+def test_agent_run_is_approved_and_resumed_by_a_new_worker(store, monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from polyagent_runtime import telemetry
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(telemetry, "_tracer", provider.get_tracer("test"))
+    name = uuid4().hex
+    path = f"/memories/{name}.txt"
+    arguments = json.dumps({"path": path, "version": 1})
+    prompt = "Summarise note " + name
+    answer = "Your note says: " + DOC
+    p = person(uuid4().hex, approve=True, id="reader-laptop")
+    replies = [tool_call(arguments, content="", usage=USAGE, pieces=4), text(answer, usage=USAGE)]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(store, [p], gateway, mode="agent", embedded_worker=False)
+        with TestClient(app, headers=auth(p)) as c:
+            assert c.get("/health/ready").json()["mode"] == "agent"
+            sid = c.post("/sessions").json()["id"]
+            c.put(path, json={"content": DOC, "if_version": 0}).raise_for_status()
+            rid = c.post(
+                f"/sessions/{sid}/runs", json={"prompt": prompt}, headers={"Idempotency-Key": "a"}
+            ).json()["id"]
+            assert Worker(store, gateway, "agent").once()
+            waiting = c.get(f"/runs/{rid}").json()
+            assert waiting["status"] == "awaiting_approval"
+            approval = waiting["approval"]
+            assert {k: approval["call"][k] for k in ("name", "path", "version")} == {
+                "name": "read_document",
+                "path": path,
+                "version": 1,
+            }
+            assert approval["call"]["id"] != "call-1"
+            assert len(fake.requests) == 1
+            c.post(
+                f"/approvals/{approval['id']}/decision",
+                json={"digest": approval["digest"], "approve": True},
+            ).raise_for_status()
+            # A different worker process would hold only the database and its own gateway.
+            assert Worker(Store(store.dsn), Gateway(fake.url, MODEL, KEY), "agent").once()
+            final = c.get(f"/runs/{rid}").json()
+            events = {e["kind"]: e["data"] for e in store.events(p.owner, rid)}
+    assert final["status"] == "succeeded" and DOC in final["result"]
+    assert len(fake.requests) == 2
+    first, follow_up = fake.requests
+    for request in fake.requests:
+        assert request["tools"] == [TOOL] and request["parallel_tool_calls"] is False
+    assert first["tool_choice"] == "auto" and follow_up["tool_choice"] == "none"
+    call_id = approval["call"]["id"]
+    assert follow_up["messages"][:2] == first["messages"]
+    assert follow_up["messages"][2:] == [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "read_document", "arguments": arguments},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": call_id, "content": DOC},
+    ]
+    assert events["approval.requested"]["usage"] == 35
+    assert events["approval.requested"]["attempts"] == 1
+    assert events["approval.granted"]["by"] == "reader-laptop"
+    assert events["approval.granted"]["basis"] == "approve_flag"
+    assert events["tool.completed"]["call_id"] == call_id
+    assert events["run.succeeded"] == {"result": answer, "usage": 35}
+    spans = exporter.get_finished_spans()
+    chats = [s for s in spans if s.name == "chat"]
+    assert any(s.attributes.get("runtime.attempts") == 1 for s in chats)
+    assert {tuple(s.attributes.get("gen_ai.response.finish_reasons", ())) for s in chats} >= {
+        ("tool_calls",),
+        ("stop",),
+    }
+    encoded = "".join(s.to_json() for s in spans)
+    for private in (DOC, path, name, arguments, prompt, KEY, p.token.get_secret_value()):
+        assert private not in encoded
+    provider.shutdown()
+
+
+def test_strict_rejected_fails_visibly(store):
+    owner = (uuid4().hex, "sam")
+    sid = store.create_session(owner)
+    rid = store.enqueue(owner, sid, "strict", "What does my note say?", "agent")
+    with FakeInference(KEY, MODEL, [STRICT_REJECTED, text("fallback")]) as fake:
+        worker = Worker(store, Gateway(fake.url, MODEL, KEY), "agent")
+        assert worker.once()
+        assert not worker.once()
+    assert store.get_run(owner, rid)["status"] == "failed"
+    assert store.events(owner, rid)[-1]["data"] == {"error": "strict_unsupported", "usage": None}
+    (request,) = fake.requests
+    assert request["tools"][0]["function"]["strict"] is True
+
+
+def test_usage_of_failed_proposals_is_recorded(store):
+    owner = (uuid4().hex, "sam")
+    sid = store.create_session(owner)
+    rid = store.enqueue(owner, sid, "usage", "Read it", "agent")
+    replies = [tool_call("{}", usage=USAGE) for _ in range(3)]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        assert Worker(store, Gateway(fake.url, MODEL, KEY), "agent").once()
+    assert store.events(owner, rid)[-1]["data"] == {"error": "invalid_arguments", "usage": 105}
+
+
+def test_follow_up_cannot_propose_another_read(store):
+    owner = (uuid4().hex, "sam")
+    store.put_memory(owner, "/memories/note.txt", DOC, 0)
+    run = store.enqueue(owner, store.create_session(owner), "second", "Read", "agent")
+    with FakeInference(KEY, MODEL, [tool_call(NOTE, usage=USAGE)] * 2) as fake:
+        worker = Worker(store, Gateway(fake.url, MODEL, KEY), "agent")
+        assert worker.once()
+        approval = store.get_run(owner, run)["approval"]
+        store.decide(owner, approval["id"], approval["digest"], True, by="reader")
+        assert worker.once()
+        assert not worker.once()
+    assert [r["tool_choice"] for r in fake.requests] == ["auto", "none"]
+    events = store.events(owner, run)
+    assert [e["kind"] for e in events].count("tool.completed") == 1
+    assert events[-1]["kind"] == "run.failed"
+    assert events[-1]["data"] == {"error": "unexpected_tool_call", "usage": 35}
+
+
+def test_wrong_mode_worker_leaves_run_queued(store):
+    owner = (uuid4().hex, "sam")
+    sid = store.create_session(owner)
+    rid = store.enqueue(owner, sid, "mode", "hello", "agent")
+    calls = []
+    try:
+        gateway = Gateway(
+            "http://127.0.0.1/v1", "chat", KEY, transport=httpx.MockTransport(calls.append)
+        )
+        for worker in (Worker(store, None), Worker(store, gateway, "local")):
+            assert not worker.once()
+        assert not calls
+        assert store.get_run(owner, rid)["status"] == "queued"
+        assert [e["kind"] for e in store.events(owner, rid)] == ["run.queued"]
+    finally:
+        store.cancel(owner, rid)
+    for mode, endpoint in (("agent", None), ("demo", gateway), ("other", gateway)):
+        with pytest.raises(ValueError):
+            Worker(store, endpoint, mode)
