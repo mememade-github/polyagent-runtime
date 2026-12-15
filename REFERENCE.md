@@ -250,6 +250,32 @@ The signing input is the ASCII serialization of `["polyagent.channel.v1", tenant
 
 A retry of the same message with the same contents returns the run and file digests. Different contents conflict. Poll the signed query again after disconnection. Stop when `acknowledged` is true. A terminal response carries a stable event ID, status and the answer if successful. Store it once at the destination before acknowledging that exact event. A lost acknowledgement response permits a retry. Access removal blocks the next operation. Remove the policy subject before retiring the bearer on each API replica. Cancel active work separately and reconcile any dispatched effects. A restored enrollment can recover an unacknowledged result when its current permissions allow it.
 
+### Admit signed events and schedules
+
+Run `migrate` before enabling automation. Give the [channel device](#receive-a-request-from-a-channel-device) a dedicated service identity. Include the same stable `service` name in the channel on the credential and on the policy subject. Restrict its purpose, allowed classes, tools and model destinations. A service signs events and schedules. An ordinary device signs direct requests. Neither can approve a tool.
+
+Use the signed exchange above. For a service notification, send `Event(kind="event", message=external_id, issued=start, expires=end, prompt=instruction, files=files)`. Use integer Unix seconds and a stable ID outside the reserved `s.` prefix. The database admits a new event from `issued` inclusive until `expires` exclusive. A retry with identical contents retrieves the admitted run even after that window. Use the original message ID for polling and receipts.
+
+Each service credential has one current calendar. Sign revision 1, then consecutive replacements. The server stores the signed text and optional files in PostgreSQL. Protect this database as session content. An example using the same client follows.
+
+```python
+from time import time
+from polyagent_runtime.channels import Event, History, Resolve, Retire, Schedule
+
+plan = Schedule(kind="schedule", revision=1, zone="Asia/Seoul",
+                start=int(time()) + 60, interval=3600, count=24,
+                grace=30, ttl=1800, missed="hold",
+                prompt="Read note.txt", files={"note.txt": "81530"})
+accepted = exchange(plan)
+slots = exchange(History(kind="history", revision=1))
+```
+
+Run `polyagent-runtime tick` periodically on the server with `RUNTIME_MODE=agent`, an API role database connection, and the approved workspace image for file requests. The timer does not need a bearer, signing key or model connection. One pass handles at most 16 new decisions per service. An error count and nonzero exit signal a failed pass. Reconcile with signed history and repeat after recovery. A separate agent worker processes admitted runs under current policy and independent approval.
+
+Times are absolute seconds. The IANA zone renders local times with offsets, including both occurrences of a repeated hour. Intervals measure elapsed seconds across clock changes. A schedule covers 1 to 256 occurrences. Within `grace` the timer queues a due occurrence. Later it applies `catch_up`, `hold` or `skip`. At the due time plus `ttl`, a still pending or held slot expires. This deadline governs admission. Run limits and approval expiry govern work after admission.
+
+Use the slot's `message` from history with the signed query and receipt methods. Deduplicate terminal delivery by event ID. Resolve a held occurrence with `Resolve(kind="release", revision=1, slot=0)` or use `skip`. Slots start at zero. A replacement or `Retire(kind="retire", revision=2)` supersedes remaining pending and held occurrences. Cancel already admitted runs separately. Remove the service subject from policy to revoke its enrollment. Restoring an enrollment cannot reactivate pending or held slots across that gap. Inspect the signed history for `revoked` and sign a new revision if work should resume. A policy edit that leaves the enrollment in place still rechecks the current purpose and clearance at admission.
+
 ### Request a read-only plan
 
 Stop old services before using this feature. An older worker does not understand the planning restriction. Start the matching API and workers in `agent` mode. Send a fresh idempotency key and a request such as the following to `POST /sessions/{id}/runs`.

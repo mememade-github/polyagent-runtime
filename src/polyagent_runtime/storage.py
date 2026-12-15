@@ -1383,6 +1383,8 @@ class Store:
         *,
         recipient: str | None = None,
         channel: dict | None = None,
+        admission=None,
+        scheduled_labels: tuple[str, ...] = (),
         arrival: dict | None = None,
         arrival_sources: set[str] | None = None,
         workstation: dict | None = None,
@@ -1408,7 +1410,12 @@ class Store:
         opening = session_id is None
         if channel is not None:
             _require(
-                opening and mode == "agent" and access.active.get() and access.active.get().channel,
+                opening
+                and mode == "agent"
+                and (
+                    (access.active.get() and access.active.get().channel)
+                    or (admission is not None and scheduled_labels and "schedule" in channel)
+                ),
                 "policy_access",
             )
             request["channel"] = channel
@@ -1519,7 +1526,11 @@ class Store:
         _require(isinstance(limits, Limits))
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
-        with self._transaction("api", owner) as db:
+        with (
+            nullcontext(admission)
+            if admission is not None
+            else self._transaction("api", owner) as db
+        ):
             if arrival is not None:
                 version, rules = authorization.current(db)
                 target = arrival.get("target", {})
@@ -1586,6 +1597,12 @@ class Store:
                 _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
             _require(not opening or created, "conflict")
+            if channel and "event" in channel:
+                event = channel["event"]
+                now = db.execute("SELECT extract(epoch FROM clock_timestamp()) AS now").fetchone()[
+                    "now"
+                ]
+                _require(event["issued"] <= now < event["expires"], "expired")
             if task:
                 board = _tasks(db, session_id, task.plan_id)
                 entry = board["tasks"].get(task.id)
@@ -1666,6 +1683,8 @@ class Store:
             ).fetchone()
             _, rules = authorization.current(db)
             if rules:
+                if scheduled_labels:
+                    authorization.remember(db, session_id, set(scheduled_labels))
                 if arrival is not None:
                     authorization.remember(db, session_id, inherited, arrival_sources or set())
                 if parent:

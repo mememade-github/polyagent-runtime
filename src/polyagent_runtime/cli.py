@@ -15,6 +15,7 @@ import psycopg
 import uvicorn
 from pydantic import TypeAdapter
 
+from . import channels
 from .api import Principal, Submission, create_app, unique_fields
 from .authorization import Rules
 from .desktop import Device
@@ -75,6 +76,7 @@ def main():
         "--summary", action="store_true", help="Read only status and the link for a transferred run"
     )
     commands.add_parser("migrate")
+    commands.add_parser("tick", help="Admit due service schedules and report missed occurrences")
     commands.add_parser("inspect-deployment")
     policy = commands.add_parser("install-policy")
     policy.add_argument("file", type=Path)
@@ -444,6 +446,14 @@ def main():
         )
         if args.action == "migrate":
             store.migrate()
+            return
+        if args.action == "tick":
+            if required("RUNTIME_MODE") != "agent":
+                raise SystemExit("Schedules require agent mode")
+            report = channels.tick(store)
+            print(json.dumps(report))
+            if report["errors"]:
+                raise SystemExit(1)
             return
         if args.action == "install-policy":
             try:

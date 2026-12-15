@@ -532,6 +532,36 @@ CREATE TABLE IF NOT EXISTS result_shares (
         REFERENCES runs(id,session_id,tenant_id,user_id)
 );
 
+CREATE TABLE IF NOT EXISTS schedules (
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    actor text NOT NULL,
+    revision bigint NOT NULL,
+    envelope jsonb NOT NULL,
+    source jsonb NOT NULL,
+    labels text[] NOT NULL,
+    policy_version bigint NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id,user_id,actor,revision)
+);
+
+CREATE TABLE IF NOT EXISTS occurrences (
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    actor text NOT NULL,
+    revision bigint NOT NULL,
+    slot integer NOT NULL,
+    due bigint NOT NULL,
+    decision text NOT NULL CHECK (decision IN ('held','skipped','expired','queued')),
+    held boolean GENERATED ALWAYS AS (decision='held') STORED,
+    run_id text REFERENCES runs(id),
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK ((decision='queued') = (run_id IS NOT NULL)),
+    PRIMARY KEY (tenant_id,user_id,actor,revision,slot,held),
+    FOREIGN KEY (tenant_id,user_id,actor,revision)
+        REFERENCES schedules(tenant_id,user_id,actor,revision)
+);
+
 CREATE TABLE IF NOT EXISTS station_transfers (
     session_id text PRIMARY KEY,
     run_id text NOT NULL UNIQUE,
@@ -550,7 +580,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -674,7 +704,7 @@ GRANT UPDATE(body,retired_at) ON artifacts TO polyagent_worker,polyagent_approve
 GRANT SELECT,INSERT,UPDATE(revoked_by,revoked_at) ON artifact_grants TO polyagent_approver;
 GRANT SELECT, INSERT, UPDATE(status,decided_by,decided_at,receipt,settled_at) ON submissions
     TO polyagent_approver;
-GRANT SELECT, INSERT ON delivery_receipts, workspace_branches TO polyagent_api;
+GRANT SELECT, INSERT ON delivery_receipts, workspace_branches, schedules, occurrences TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(background_approval) ON runs TO polyagent_approver, polyagent_worker;

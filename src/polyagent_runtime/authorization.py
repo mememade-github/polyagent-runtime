@@ -27,6 +27,7 @@ class Target(Record):
 
 
 class Channel(Record):
+    service: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     provider: Name
     account: Name
     room: Name
