@@ -15,7 +15,17 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import access, artifacts, authorization, collection, desktop, guidance, retrieval, uploads
+from . import (
+    access,
+    artifacts,
+    authorization,
+    collection,
+    continuity,
+    desktop,
+    guidance,
+    retrieval,
+    uploads,
+)
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -161,6 +171,58 @@ def _history_pairs(db, session_id, mode, workspace_image, after):
     ).fetchall()
 
 
+def _checkpoint_text(db, run, request, boundary):
+    spec = continuity.Continuity.model_validate(request["context_plan"])
+    version, rules = authorization.current(db)
+    _require(rules and request["continuity_version"] == version, "policy_changed")
+    after = db.execute(
+        "SELECT history_after FROM sessions WHERE id=%s", (run["session_id"],)
+    ).fetchone()["history_after"]
+
+    # Only the same requester, mode and workspace may supply conversation
+    # data. Terminal outcomes have one sequence number per run.
+    def verified(turns):
+        for t in turns:
+            _require(not t["obsolete"], "policy_changed")
+            rid = t["run_id"]
+            _require(not _outstanding(db, rid), "unresolved_effect")
+            calls = _completed(db, {**run, "id": rid}) if t["completed"] else []
+            _require(len(calls) == t["completed"], "context_changed")
+            yield t, calls
+
+    with db.cursor(name="checkpoint_turns") as turns:
+        turns.itersize = 128
+        turns.execute(
+            """SELECT q.seq AS first, q.run_id, q.data->>'prompt' AS prompt,
+                  a.id AS event,a.seq AS last,a.kind,a.data->>'result' AS answer,
+                  a.data->>'error' AS error,
+                  (SELECT count(*) FROM events t WHERE t.run_id=q.run_id AND t.kind='tool.completed') AS completed,
+                  (SELECT count(*) FROM events p WHERE p.run_id=q.run_id AND p.kind='policy.model' AND
+                    (p.data->>'version')::bigint IS DISTINCT FROM %s) AS obsolete
+             FROM events q JOIN events a USING (run_id)
+            WHERE q.session_id=%s AND q.kind='run.queued' AND q.seq>%s AND a.seq<%s
+              AND a.kind IN ('run.succeeded','run.failed','run.cancelled','approval.rejected','approval.expired')
+              AND q.data->>'mode'='agent' AND q.data->>'recipient'=%s
+              AND q.data->>'workspace_image' IS NOT DISTINCT FROM %s
+              AND NOT (q.data ?| ARRAY['planning','task','desktop','channel'])
+            ORDER BY a.seq""",
+            (
+                version,
+                run["session_id"],
+                after,
+                boundary,
+                request["recipient"],
+                run["workspace_image"],
+            ),
+        )
+        try:
+            return continuity.extract(spec, verified(turns), version, after)
+        except StorageError:
+            raise
+        except ValueError:
+            raise StorageError("context_changed") from None
+
+
 def _sent_history(db, run, messages):
     # The harness drops oldest pairs first. Tool proposals have tool_calls,
     # whereas completed turns have a plain assistant message.
@@ -183,9 +245,11 @@ def _sent_history(db, run, messages):
     return [p["id"] for p in pairs]
 
 
-def _check_guide_version(request, version):
+def _check_context_version(request, version):
     if guide := request.get("workspace_guide"):
         _require(guide["policy"] == version, "policy_changed")
+    if "continuity_version" in request:
+        _require(request["continuity_version"] == version, "policy_changed")
 
 
 def _changed_guidance(db, session, request):
@@ -206,7 +270,8 @@ def _changed_guidance(db, session, request):
 def _stale_history(db, session):
     # Later answers can repeat an indexed version or an approved read even
     # after the original successful turn falls out of the context window.
-    unavailable = authorization.unavailable(db, authorization.current(db)[1])
+    version, rules = authorization.current(db)
+    unavailable = authorization.unavailable(db, rules)
     return db.execute(
         """WITH refs AS (
                SELECT p.run_id,p.data->'call' AS doc
@@ -221,15 +286,20 @@ def _stale_history(db, session):
                  CROSS JOIN LATERAL jsonb_array_elements(q.data#>'{memory_index,items}') AS i(doc)
                 WHERE s.id=%s AND q.kind='run.queued' AND q.data ? 'memory_index'
            )
-           SELECT 1 FROM refs r JOIN events a ON a.run_id=r.run_id AND a.kind='run.succeeded'
+           SELECT 1 FROM refs r JOIN events a ON a.run_id=r.run_id AND
+             a.kind IN ('run.succeeded','run.failed','run.cancelled','approval.rejected','approval.expired')
             WHERE r.doc->>'path'=ANY(%s) OR (r.doc->>'version')::bigint IS DISTINCT FROM
                   (SELECT max(m.version) FROM memories m WHERE m.path=r.doc->>'path')
            UNION ALL
            SELECT 1 FROM sessions s JOIN events e ON s.id=e.session_id
                 JOIN memory_decisions d ON d.withdrawn=e.id
              WHERE s.id=%s AND e.seq>s.history_after
+           UNION ALL
+           SELECT 1 FROM sessions s JOIN events q ON s.id=q.session_id JOIN events a ON a.run_id=q.run_id
+            WHERE s.id=%s AND q.seq>s.history_after AND q.kind='run.queued' AND a.kind='run.succeeded'
+              AND q.data ? 'context_plan' AND (q.data->>'continuity_version')::bigint IS DISTINCT FROM %s
             LIMIT 1""",
-        (session, session, list(unavailable), session),
+        (session, session, list(unavailable), session, session, version),
     ).fetchone()
 
 
@@ -267,7 +337,7 @@ def _check_summaries(db, request):
                         and _latest_version(db, call["path"]) == call["version"],
                         "memory_changed",
                     )
-            _check_guide_version(row["data"], version)
+            _check_context_version(row["data"], version)
             pending.append(row["data"])
 
 
@@ -464,7 +534,7 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         actor = evidence["subject"]
     else:
         request = _event(db, run, "run.queued")
-        _check_guide_version(request, version)
+        _check_context_version(request, version)
         actor = request.get("recipient")
     subject, labels, _, permissions = authorization.context(db, rules, run, actor, call)
     if not prior:
@@ -1746,6 +1816,7 @@ class Store:
         git_source: GitSource | None = None,
         partial_output: bool = False,
         memory: MemoryPage | None = None,
+        checkpoint: continuity.Continuity | None = None,
         planning: bool = False,
         task: Assignment | None = None,
         eligible: frozenset[str] = frozenset(),
@@ -1791,6 +1862,16 @@ class Store:
             )
         else:
             _require(initial_files is None and git_source is None)
+        if checkpoint is not None:
+            _require(
+                mode == "agent"
+                and recipient
+                and isinstance(checkpoint, continuity.Continuity)
+                and not (
+                    opening or task or planning or channel or desktop_name or arrival or workstation
+                )
+            )
+            request["continuity"] = checkpoint.model_dump()
         if memory is not None:
             _require(
                 mode == "agent"
@@ -1977,6 +2058,9 @@ class Store:
                     "summaries",
                     "memory_index",
                     "workspace_guide",
+                    "continuity_version",
+                    "context_plan",
+                    "context_summary",
                 ):
                     if field in before:
                         request[field] = before[field]
@@ -2106,6 +2190,49 @@ class Store:
                 request["memory_index"] = {"policy": version, **page}
                 authorization.remember(
                     db, session_id, labels, {item["path"] for item in page["items"]}
+                )
+            summary_plan = request.get("continuity")
+            if (
+                not opening
+                and mode == "agent"
+                and recipient
+                and not (planning or task or desktop_name or channel)
+            ):
+                row = db.execute(
+                    """SELECT q.data->'context_plan' AS plan FROM sessions s
+                       JOIN events q ON s.id=q.session_id JOIN events a ON q.run_id=a.run_id
+                      WHERE s.id=%s AND q.seq>s.history_after AND q.kind='run.queued'
+                        AND q.data ? 'context_plan' AND q.data->>'recipient'=%s
+                        AND q.data->>'workspace_image' IS NOT DISTINCT FROM %s
+                        AND a.kind='run.succeeded' ORDER BY a.seq DESC LIMIT 1""",
+                    (session_id, recipient, request.get("workspace_image")),
+                ).fetchone()
+                if summary_plan or row:
+                    _memory_lock(db, owner)
+                    if _stale_history(db, session_id) or _changed_guidance(db, session_id, request):
+                        _require(not summary_plan, "context_changed")
+                    elif row:
+                        if summary_plan:
+                            # Preserve earlier pins on an extended checkpoint.
+                            _require(
+                                all(p in summary_plan["retain"] for p in row["plan"]["retain"]),
+                                "context_changed",
+                            )
+                        else:
+                            summary_plan = row["plan"]
+            if summary_plan:
+                request["context_plan"] = summary_plan
+                request["continuity_version"] = authorization.current(db)[0]
+                request["context_summary"] = _checkpoint_text(
+                    db,
+                    {
+                        "session_id": session_id,
+                        "user_id": owner[1],
+                        "tenant_id": owner[0],
+                        "workspace_image": request.get("workspace_image"),
+                    },
+                    request,
+                    2**63 - 1,
                 )
             digest = _digest(request)
             if workspace:
@@ -2895,6 +3022,8 @@ class Store:
                 "memory_index": request.get("memory_index"),
                 "workspace_guide": request.get("workspace_guide"),
                 "policy_tools": policy_tools,
+                "context_summary": request.get("context_summary"),
+                "context_chars": request.get("context_plan", {}).get("max_chars"),
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -3040,9 +3169,34 @@ class Store:
             if run["plan_id"]:
                 _check_summaries(db, _event(db, run, "run.queued"))
             reason = None
+            summary = None
             visual = None
             if rules:
                 request = _event(db, run, "run.queued")
+                if request.get("context_plan"):
+                    boundary = db.execute(
+                        "SELECT seq FROM events WHERE run_id=%s AND kind='run.queued'", (run_id,)
+                    ).fetchone()["seq"]
+                    summary = _checkpoint_text(db, run, request, boundary)
+                    _require(summary == request.get("context_summary"), "context_changed")
+                    offset = 1
+                    if bundle := request.get("workspace_guide"):
+                        offset += bool(bundle["references"]) + bool(bundle["skills"])
+                    offset += bool(request.get("memory_index"))
+                    expected = [
+                        {"role": "user", "content": summary["text"]},
+                        *summary["recent"],
+                        {"role": "user", "content": request["prompt"]},
+                    ]
+                    _require(
+                        len(messages) >= offset + len(expected)
+                        and messages[offset : offset + len(expected) - 1] == expected[:-1]
+                        and messages[offset + len(expected) - 1]["role"] == "user"
+                        and messages[offset + len(expected) - 1]["content"].startswith(
+                            request["prompt"]
+                        ),
+                        "context_changed",
+                    )
                 frame = request.get("channel", {}).get("frame")
                 speech = request.get("channel", {}).get("speech")
                 actor = request.get("recipient")
@@ -3178,7 +3332,24 @@ class Store:
                 )
                 names = permitted
             if not reason:
-                ordinal = self._reserve(db, run, _sent_history(db, run, messages))
+                if summary:
+                    # A failed turn can quote a document in a question or
+                    # command. Follow those sources during memory review too.
+                    history_ids = [item["outcome"] for item in summary["sources"]]
+                    self._append(
+                        db,
+                        run,
+                        "context.compacted",
+                        {
+                            key: value
+                            for key, value in summary.items()
+                            if key not in ("recent", "text")
+                        }
+                        | {"messages": _digest(messages), "summary": _digest(summary["text"])},
+                    )
+                else:
+                    history_ids = _sent_history(db, run, messages)
+                ordinal = self._reserve(db, run, history_ids)
                 self._dispatch(db, run, ordinal)
                 return ordinal, version, names, visual
         raise StorageError(reason)
@@ -4739,8 +4910,8 @@ class Store:
                     return
             answer = {"result": result, **tokens}
             request = _event(db, run, "run.queued")
-            if "workspace_guide" in request:
-                _check_guide_version(request, authorization.current(db)[0])
+            if "workspace_guide" in request or "continuity_version" in request:
+                _check_context_version(request, authorization.current(db)[0])
             if request.get("planning"):
                 try:
                     draft = Draft.parse_answer(result)

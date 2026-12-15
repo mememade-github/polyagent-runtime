@@ -139,6 +139,33 @@ runtime_request "$base/runs/$rid/events"
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
+### Keep an earlier decision
+
+Run the migration and upgrade workers and API together. In an agent session under an installed policy, read the earlier `run.succeeded` events. Choose the last answer to compact and the exact passages that must stay visible. Only the client selects positions. For example, given an event named `answer` and its exact phrase `phrase`, build the following body for `POST /sessions/{id}/runs` with a fresh idempotency key. Include `"workspace":true` for workspace history.
+
+```python
+start = answer["data"]["result"].index(phrase)
+body = {
+    "prompt": "Which build did we decide to keep?",
+    "continuity": {
+        "through": answer["id"],
+        "retain": [{
+            "event": answer["id"], "purpose": "decision",
+            "start": start, "end": start + len(phrase)
+        }],
+        "max_chars": 8192
+    }
+}
+```
+
+Use 1–32 non-overlapping half-open Unicode code point ranges from successful answers up to and including `through`. The supported labels are `prohibition`, `correction`, `decision`, `open` and `implementation`. Include every essential answer passage. The server copies exact text and cannot determine whether the selection conveys the intended meaning. The server checks eligible terminal turns after the history boundary in batches. The whole selection must shorten the earlier exchange. Use the same requester and workspace image.
+
+After success, the next ordinary agent turn in this scope automatically uses the latest selection and all subsequent successful pairs. To extend it supply a later boundary, retain the earlier pins and include any new ones. Review the original turns before doing this. A change of policy or invalidation of the session history retires automatic use. A conflicting selection, an unverifiable event range or a summary with no reduction returns `context_changed`. Reconcile outstanding commands before continuing. A pending approval still requires its own decision.
+
+The optional `max_chars` from 256 to 16,384 limits the message contents and function arguments on every request in that turn. The default is 16,384. A request over the limit stops with `context_limit`. Inspect the latest successful selection and revise the cut or use a larger permitted window. Provider token and run limits still apply independently. A tool result can arrive before a follow-up exceeds the limit. Check the original receipt before resubmission.
+
+In the event stream, compare `run.queued.context_summary` with each `context.compacted` record. Use each source run ID and session sequence range to open its original `GET /runs/{id}/events`. Compare the UTF-8 SHA-256 of original prompt and answer text to their recorded hashes. Match a completed operation to its approval digest and receipt sequence. Output bodies stay in the original journal. An exit code alone cannot establish correctness. An omission from model input leaves the authorized journal and its retention obligations intact.
+
 ### Pin workspace guidance
 
 Upgrade the API and workers together. To configure a requester, add an optional `workspace_guide` to that subject in the installed policy. It applies to every workspace run for that credential, including independent tasks. Use a different credential for a different project. Use only material cleared for the whole session and its authorized readers. The private journal includes the full guide, including metadata for unadvertised skills.

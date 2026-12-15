@@ -20,6 +20,7 @@ from starlette.requests import ClientDisconnect
 from . import access, channels, memory, sharing
 from .artifacts import Grant
 from .authorization import Channel
+from .continuity import Continuity
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
@@ -136,6 +137,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    continuity: Continuity | None = None
     partial_output: bool = False
     memory: MemoryPage | None = None
     task: Assignment | None = None
@@ -347,6 +349,7 @@ def create_app(
             "policy_changed": 409,
             "memory_changed": 409,
             "context_changed": 409,
+            "unresolved_effect": 409,
             "time_limit": 410,
             "expired": 410,
         }.get(str(exc), 422)
@@ -565,6 +568,7 @@ def create_app(
             git_source=initial.git_source if initial else None,
             partial_output=body.partial_output,
             memory=body.memory,
+            checkpoint=body.continuity,
             planning=body.planning,
             task=body.task,
             eligible=reviewers(caller) if body.task else frozenset(),

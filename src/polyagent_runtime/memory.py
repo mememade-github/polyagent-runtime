@@ -10,7 +10,7 @@ from pydantic import Field, model_validator
 from . import access, authorization
 from . import workspace as ws
 from .storage import (
-    _check_guide_version,
+    _check_context_version,
     _completed,
     _digest,
     _memory_lock,
@@ -78,9 +78,10 @@ def _dependencies(db, rules, version, event_id, labels, proposed):
             continue
         visited.add(entry)
         run = db.execute(
-            """SELECT q.run_id AS id,q.session_id,q.tenant_id,q.user_id,q.data,s.data->>'result' AS answer FROM events s
+            """SELECT q.run_id AS id,q.session_id,q.tenant_id,q.user_id,q.data,coalesce(s.data->>'result','') AS answer FROM events s
                JOIN events q ON q.run_id=s.run_id AND q.kind='run.queued'
-               WHERE s.id=%s AND s.kind='run.succeeded'""",
+               WHERE s.id=%s AND s.kind IN
+               ('run.succeeded','run.failed','run.cancelled','approval.expired','approval.rejected')""",
             (entry,),
         ).fetchone()
         _require(run, "memory_changed")
@@ -93,7 +94,7 @@ def _dependencies(db, rules, version, event_id, labels, proposed):
             _require(attempt["history_ids"] is not None, "memory_changed")
             pending.extend(attempt["history_ids"])
         request = run["data"]
-        _check_guide_version(request, version)
+        _check_context_version(request, version)
         for key in request.get("summaries", {}):
             predecessor = request["prerequisites"][key]["run_id"]
             prior = db.execute(
