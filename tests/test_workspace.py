@@ -203,7 +203,8 @@ def test_patch_replay_applies_once(db):
     assert store.history(owner, sid, "agent") == []
 
 
-def test_interrupted_command_is_never_resent(db):
+@pytest.mark.parametrize("pause", [False, True])
+def test_interrupted_command_is_never_resent(db, pause):
     store, owner, _ = db
     run, generation = setup_run(db)
     job = grant(db, run, generation, proposal("run_command", COMMAND))
@@ -225,6 +226,8 @@ def test_interrupted_command_is_never_resent(db):
 
     with pytest.raises(ConnectionError):
         store.execute_workspace(run, job["generation"], job["approved"], Lost())
+    if pause:
+        assert store.pause(owner, run, uuid4().hex, "owner") == "pausing"
     with store._transaction("worker", owner) as conn:
         conn.execute("UPDATE runs SET lease_until=clock_timestamp() WHERE id=%s", (run,))
     with FakeInference(KEY) as fake:
@@ -1388,3 +1391,216 @@ def test_revoke_preview_while_waiting_to_write(db, monkeypatch, expire):
         finally:
             resume.set()
             store.cancel(owner, run)
+
+
+def test_pause_service_after_settlement_and_resume_from_new_client(db):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from polyagent_runtime.storage import RunPaused
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, sid = db
+    run, generation = setup_run(db)
+    operation = proposal(
+        "open_terminal",
+        {
+            "argv": ["python", "-u", "-m", "http.server", "8046", "--bind", "127.0.0.1"],
+            "rows": 24,
+            "columns": 80,
+        },
+    )
+    job = grant(db, run, generation, operation)
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    current = job["generation"]
+    terminal = {"call_id": operation["id"], "generation": current}
+    pause = {"id": uuid4().hex}
+    identity = Principal(
+        tenant=owner[0], user=owner[1], approve=True, id="operator", token=token_urlsafe()
+    )
+    headers = {"Authorization": "Bearer " + identity.token.get_secret_value()}
+    root = "/runs/" + run
+    with FakeInference(KEY, replies=[text("settled")]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+
+        def client():
+            return TestClient(
+                create_app(store, [identity], gateway, mode="agent", embedded_worker=False),
+                headers=headers,
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as pool, client() as api:
+            worker = pool.submit(store.execute_workspace, run, current, job["approved"], executor)
+            try:
+                end = time.monotonic() + 20
+                while "Serving HTTP" not in str(store.events(owner, run)):
+                    assert time.monotonic() < end and not worker.done()
+                    time.sleep(0.1)
+                page = Preview(**terminal, id=uuid4().hex, viewer="display", port=8046, seconds=70)
+                store.grant_preview(owner, run, page, "operator")
+                assert "test_maths.py" in store.read_preview(owner, run, page.id, "display")
+                both = [pool.submit(api.post, root + "/pause", json=pause) for _ in range(2)]
+                assert [f.result(timeout=4).status_code for f in both] == [202, 202]
+                assert api.get(root).json()["status"] == "pausing"
+                assert api.post(root + "/resume", json=pause).status_code == 409
+                with pytest.raises(StorageError, match="conflict"):
+                    store.read_preview(owner, run, page.id, "display")
+                assert (
+                    api.post(
+                        root + "/terminal",
+                        json={**terminal, "action": "write", "id": uuid4().hex, "text": "a"},
+                    ).status_code
+                    == 409
+                )
+                assert api.get(root + "/jobs").json()["items"][0]["state"] == "terminal_ready"
+                assert (
+                    api.post(
+                        root + "/terminal", json={**terminal, "action": "stop", "id": uuid4().hex}
+                    ).status_code
+                    == 202
+                )
+                with pytest.raises(RunPaused):
+                    worker.result(timeout=12)
+            finally:
+                if not worker.done():
+                    store.cancel(owner, run)
+        with client() as again:
+            state = again.get(root).json()
+            assert state["status"] == "paused" and not state["guest_allocated"]
+            checkpoint = state["pause"]["checkpoint"]
+            assert checkpoint["image"] == executor.image and checkpoint["generation"] == current
+            assert checkpoint["revision"]["digest"] == store.workspace(owner, sid)["digest"]
+            assert not store.claim("early", 60, "agent")
+            with pytest.raises(StorageError, match="conflict"):
+                Store(store.dsn, workspace_image=OTHER).resume(owner, run, pause["id"], "operator")
+            with pytest.raises(StorageError, match="conflict"):
+                store.put_workspace(owner, sid, {"change": "new"}, 1)
+            assert again.post(root + "/resume", json=pause).status_code == 204
+            assert Worker(store, gateway, "agent", executor=executor).once()
+            assert again.get(root).json()["result"] == "settled"
+            assert len(fake.requests) == 1
+            kinds = [e["kind"] for e in store.events(owner, run)]
+            for k in (
+                "tool.started",
+                "pause.requested",
+                "tool.completed",
+                "run.paused",
+                "run.resumed",
+            ):
+                assert kinds.count(k) == 1
+            assert (
+                kinds.index("tool.started")
+                < kinds.index("pause.requested")
+                < kinds.index("tool.completed")
+                < kinds.index("run.paused")
+                < kinds.index("run.resumed")
+            )
+
+
+def test_pause_fences_workspace_revision_and_preserves_edit_receipt(db):
+    from polyagent_runtime.storage import RunPaused
+
+    store, owner, sid = db
+    run, generation = setup_run(db)
+    edit = proposal("workspace_patch", {"changes": [change("create", "fix.py", after="print(1)")]})
+    job = grant(db, run, generation, edit)
+    g = job["generation"]
+    executor = Executor(store.workspace_image, 991)
+    result = store.execute_workspace(run, g, job["approved"], executor)
+    assert result["published"]["version"] == 2
+    tag = uuid4().hex
+    store.pause(owner, run, tag, "operator")
+    with pytest.raises(RunPaused):
+        store.reserve(run, g)
+    assert store.get_run(owner, run)["pause"]["checkpoint"]["revision"] == result["published"]
+    # Inject an out-of-band write behind the normal API.
+    with store._transaction("api", owner) as conn:
+        conn.execute(
+            """INSERT INTO workspace_revisions (session_id,tenant_id,user_id,version,digest,files)
+            SELECT session_id,tenant_id,user_id,3,digest,files FROM workspace_revisions
+            WHERE session_id=%s AND version=2""",
+            (sid,),
+        )
+    with pytest.raises(StorageError, match="conflict"):
+        store.resume(owner, run, tag, "operator")
+    assert store.claim("late", 60, "agent") is None
+    assert store.get_run(owner, run)["model_usage"]["requests"] == 0
+
+
+def test_pause_blocks_accepted_input_before_pipe_write(db, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from polyagent_runtime import executor as backend
+    from polyagent_runtime.storage import RunPaused
+    from polyagent_runtime.workspace import Control
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, _ = db
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    run, generation = setup_run(db)
+    op = proposal(
+        "open_terminal",
+        {
+            "argv": ["python", "-u", "-c", "print('waiting');print('read',input())"],
+            "rows": 24,
+            "columns": 80,
+        },
+    )
+    job = grant(db, run, generation, op)
+    g = job["generation"]
+    tag = uuid4().hex
+    docker = backend._docker
+    interrupted = []
+
+    def delay(*args):
+        result = docker(*args)
+        if (
+            args[0] == "inspect"
+            and not interrupted
+            and any(e["kind"] == "terminal.dispatch" for e in store.events(owner, run))
+        ):
+            interrupted.append(store.pause(owner, run, tag, "operator"))
+        return result
+
+    monkeypatch.setattr(backend, "_docker", delay)
+
+    def wait_for(*kinds):
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            events = store.events(owner, run)
+            if any(e["kind"] in kinds for e in events):
+                return events
+            time.sleep(0.08)
+        raise TimeoutError(kinds)
+
+    control = Control(
+        call_id=op["id"], id=uuid4().hex, generation=g, action="write", text="example\n"
+    )
+    with ThreadPoolExecutor() as pool:
+        worker = pool.submit(store.execute_workspace, run, g, job["approved"], executor)
+        try:
+            wait_for("terminal.output")
+            store.terminal_input(owner, run, control, "operator")
+            events = wait_for("terminal.withheld", "terminal.ack")
+            assert interrupted == ["pausing"]
+            results = [e for e in events if e["kind"] in ("terminal.withheld", "terminal.ack")]
+            assert [e["kind"] for e in results] == ["terminal.withheld"], results
+            store.terminal_input(
+                owner,
+                run,
+                Control(call_id=op["id"], generation=g, id=uuid4().hex, action="stop"),
+                "operator",
+            )
+            with pytest.raises(RunPaused):
+                worker.result(timeout=10)
+            events = store.events(owner, run)
+            assert not any(
+                "example" in e["data"]["text"] for e in events if e["kind"] == "terminal.output"
+            )
+            assert store.get_run(owner, run)["status"] == "paused"
+        finally:
+            if not worker.done():
+                store.cancel(owner, run)

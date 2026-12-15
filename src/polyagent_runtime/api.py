@@ -98,6 +98,10 @@ class Document(Input):
     if_version: int = Field(ge=0)
 
 
+class Pause(Input):
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class Receipt(Input):
     event_id: str = Field(min_length=1, max_length=64)
 
@@ -349,6 +353,17 @@ def create_app(
             raise HTTPException(403, "approval_forbidden")
         store.terminal_input(caller.owner, str(run_id), body, caller.id)
         return {"id": body.id}
+
+    @app.post("/runs/{run_id}/pause", responses={202: {}})
+    def pause(run_id: UUID, body: Pause, caller: Caller):
+        status = store.pause(caller.owner, str(run_id), body.id, caller.id)
+        return JSONResponse(
+            {"id": body.id, "status": status}, status_code=202 if status == "pausing" else 200
+        )
+
+    @app.post("/runs/{run_id}/resume", status_code=204)
+    def resume(run_id: UUID, body: Pause, caller: Caller):
+        store.resume(caller.owner, str(run_id), body.id, caller.id)
 
     @app.post("/runs/{run_id}/cancel", status_code=204, responses={202: {}})
     def cancel(run_id: UUID, caller: Caller):

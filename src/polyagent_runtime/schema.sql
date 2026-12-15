@@ -183,6 +183,44 @@ END $$;
 
 ALTER POLICY release_once ON guests WITH CHECK (released_at IS NOT NULL OR last_check IS NOT NULL);
 
+-- The original queued or approval state still occupies its session.
+-- Only a confirmed pause fences claiming. An unfinished command must settle first.
+CREATE TABLE IF NOT EXISTS pauses (
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    id text NOT NULL,
+    requested_by text NOT NULL,
+    confirmed_at timestamptz,
+    resumed_at timestamptz,
+    PRIMARY KEY (run_id,id),
+    CHECK (resumed_at IS NULL OR confirmed_at IS NOT NULL),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_pause ON pauses(run_id) WHERE resumed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS pause_transition ON events(run_id,kind,(data->>'id'))
+    WHERE kind IN ('pause.requested','run.paused','run.resumed');
+DO $$
+BEGIN
+    CREATE POLICY paused_queue ON pauses FOR SELECT TO polyagent_worker
+        USING (confirmed_at IS NOT NULL AND resumed_at IS NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE POLICY confirm_once ON pauses AS RESTRICTIVE FOR UPDATE TO polyagent_worker
+        USING (confirmed_at IS NULL) WITH CHECK (confirmed_at IS NOT NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE POLICY resume_once ON pauses AS RESTRICTIVE FOR UPDATE TO polyagent_api
+        USING (resumed_at IS NULL) WITH CHECK (confirmed_at IS NOT NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 -- Losing this exchange invalidates the address. Durable grants and receipt
 -- metadata remain in events. Never reconstruct a live grant from a backup.
 CREATE UNLOGGED TABLE IF NOT EXISTS previews (
@@ -297,7 +335,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -338,13 +376,14 @@ END $$;
 
 -- Apply these changes to existing service roles as well as new installations.
 ALTER POLICY approval_view ON events USING (
-    kind IN ('approval.requested','approval.granted','approval.rejected','approval.expired')
+    kind IN ('approval.requested','approval.granted','approval.rejected','approval.expired','run.resumed')
     OR (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
     OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb
         AND actor=user_id));
 CREATE UNIQUE INDEX IF NOT EXISTS limit_once ON events(run_id) WHERE kind='limit.exceeded';
 ALTER POLICY state_update ON runs
-USING (current_user <> 'polyagent_approver' OR status='awaiting_approval')
+USING (current_user <> 'polyagent_approver' OR (status='awaiting_approval'
+    AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id AND p.resumed_at IS NULL)))
 WITH CHECK (
     CASE current_user
         WHEN 'polyagent_api' THEN status = 'cancelled'
@@ -353,13 +392,16 @@ WITH CHECK (
                 AND EXISTS (SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='limit.exceeded')
                 AND EXISTS (SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='run.failed'))
         WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
+            OR (status='queued' AND EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
+                AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL))
             OR (status='cancelled' AND approval_until <= clock_timestamp() AND EXISTS (
                 SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='approval.expired'))
         ELSE false
     END);
 ALTER POLICY event_writer ON events WITH CHECK (
     CASE current_user
-        WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read')
+        WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read',
+            'pause.requested', 'run.paused', 'run.resumed')
         WHEN 'polyagent_approver' THEN kind IN (
             'preview.granted', 'preview.revoked', 'terminal.input', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
@@ -369,7 +411,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.status='awaiting_approval' AND r.deadline <= r.approval_until
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
-            'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack',
+            'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld',
             'run.claimed', 'approval.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
@@ -382,6 +424,10 @@ GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_wo
 GRANT UPDATE(seq) ON sessions TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON sessions, runs, memories TO polyagent_api;
+GRANT SELECT ON pauses TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT INSERT ON pauses TO polyagent_api;
+GRANT UPDATE(confirmed_at,resumed_at) ON pauses TO polyagent_api;
+GRANT UPDATE(confirmed_at) ON pauses TO polyagent_worker;
 GRANT SELECT ON previews TO polyagent_api, polyagent_worker;
 GRANT INSERT ON previews TO polyagent_approver;
 GRANT UPDATE(request_id,requested_at,revoked_at,body) ON previews TO polyagent_api;

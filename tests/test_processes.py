@@ -810,3 +810,43 @@ with socket.socket() as server:
                 "ready",
                 "ok",
             ]
+
+
+def test_pause_during_proposal_and_answer_never_repeats_requests(store, processes):
+    owner, path, run = agent_run(store)
+    with FakeInference(
+        KEY, MODEL, [tool_call(call(path), usage=USAGE), text(ANSWER, usage=USAGE)]
+    ) as fake:
+        env = environment(store, fake)
+        try:
+            for step in ("awaiting_approval", "queued"):
+                fake.hold()
+                worker = start(processes, env, "once")
+                held(fake, worker)
+                tag = uuid4().hex
+                assert store.pause(owner, run, tag, "operator") == "pausing"
+                assert store.get_run(owner, run)["pause"]["checkpoint"] is None
+                with pytest.raises(StorageError, match="conflict"):
+                    store.resume(owner, run, tag, "operator")
+                fake.release.set()
+                assert result(worker) == "processed"
+                state = store.get_run(owner, run)
+                assert state["status"] == "paused" and state["result"] is None
+                checkpoint = state["pause"]["checkpoint"]
+                assert checkpoint["return_to"] == step
+                assert checkpoint["deferred"] == (step == "queued")
+                assert checkpoint["cursor"] == store.events(owner, run)[-1]["seq"]
+                assert checkpoint["model_usage"] == state["model_usage"]
+                assert once(processes, env) == "idle"
+                store.resume(owner, run, tag, "operator")
+                if step == "awaiting_approval":
+                    approve(store, owner, run)
+            assert once(processes, env) == "processed"
+            final = store.get_run(owner, run)
+            assert final["result"] == ANSWER and final["status"] == "succeeded"
+            assert len(fake.requests) == 2 and final["model_usage"]["reported_tokens"] == 70
+            events = kinds(store, owner, run)
+            assert events.count("tool.completed") == events.count("answer.deferred") == 1
+            assert events.count("run.paused") == events.count("run.resumed") == 2
+        finally:
+            leave(store, owner, run)

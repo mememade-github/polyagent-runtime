@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .harness import Usage, invoke
-from .storage import MODES, LimitExceeded, StorageError, Store
+from .storage import MODES, LimitExceeded, RunPaused, StorageError, Store
 from .telemetry import span
 
 logger = logging.getLogger(__name__)
@@ -96,6 +96,15 @@ class Worker:
                     "runtime.mode": job["mode"],
                 },
             ):
+                if answer := job.get("deferred"):
+                    self.store.finish(
+                        run,
+                        generation,
+                        answer["result"],
+                        answer["usage"],
+                        usage_partial=answer.get("usage_partial", False),
+                    )
+                    return True
                 history = self.store.history(
                     job["owner"], job["session_id"], self.mode, job["workspace_image"]
                 )
@@ -118,7 +127,7 @@ class Worker:
                     self.store.finish(
                         run, generation, response, usage.total, usage_partial=usage.partial
                     )
-        except LimitExceeded:
+        except (LimitExceeded, RunPaused):
             return True
         except DatabaseError:
             # A lost acknowledgement may follow a commit. Reclaim via the log.

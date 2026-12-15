@@ -789,3 +789,127 @@ def test_replaying_a_legacy_run_does_not_redirect_it(store, owner):
     assert not store.pending_delivery(owner, "cli")["items"]
     with pytest.raises(StorageError, match="recipient_mismatch"):
         store.acknowledge(owner, run, "cli", event["id"])
+
+
+def test_paused_review_keeps_original_decision_and_deadline(store, owner):
+    run, approval = pending_read(store, owner)
+    tag = uuid4().hex
+    a = (owner, run, tag, "app")
+    assert store.pause(*a) == store.pause(*a) == "paused"
+    state = store.get_run(owner, run)
+    assert state["approval"] == approval and state["status"] == "paused"
+    assert state["pause"]["checkpoint"]["return_to"] == "awaiting_approval"
+    with pytest.raises(StorageError, match="conflict"):
+        store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+    with pytest.raises(StorageError, match="not_found"):
+        store.resume((owner[0], "other"), run, tag, "app")
+    with pytest.raises(StorageError, match="conflict"):
+        store.resume(owner, run, uuid4().hex, "app")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store.resume, *a)
+        second = pool.submit(store.resume, *a)
+        first.result()
+        second.result()
+    assert store.get_run(owner, run)["deadline"] == state["deadline"]
+    assert store.get_run(owner, run)["approval"] == approval
+    store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+    job = store.claim("replacement", 60, "demo")
+    assert job["approved"] == CALL
+    assert store.execute_read(run, job["generation"], CALL)["content"] == "private"
+    store.finish(run, job["generation"], "private", None)
+    events = [e["kind"] for e in store.events(owner, run)]
+    assert (
+        events.count("pause.requested")
+        == events.count("run.paused")
+        == events.count("run.resumed")
+        == 1
+    )
+    assert events.count("approval.granted") == 1 and events.count("tool.completed") == 1
+
+
+def test_paused_review_still_expires(store, owner):
+    run, _ = pending_read(store, owner, 1)
+    tag = uuid4().hex
+    store.pause(owner, run, tag, "app")
+    time.sleep(1.1)
+    assert store.expire_one("timer", "demo")
+    state = store.get_run(owner, run)
+    assert state["status"] == "cancelled" and state["pause"] is None
+    with pytest.raises(StorageError, match="conflict"):
+        store.resume(owner, run, tag, "app")
+
+
+def test_paused_queue_not_claimed_and_cancel_wins(store, owner):
+    run = store.enqueue(owner, store.create_session(owner), "pause", "test", "demo")
+    tag = uuid4().hex
+    store.pause(owner, run, tag, "first")
+    assert store.claim("early", 60, "demo") is None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cancel = pool.submit(store.cancel, owner, run)
+        restart = pool.submit(store.resume, owner, run, tag, "second")
+        cancel.result()
+        try:
+            restart.result()
+        except StorageError as e:
+            assert str(e) == "conflict"
+    assert store.claim("late", 60, "demo") is None
+    assert store.get_run(owner, run)["status"] == "cancelled"
+    events = [e["kind"] for e in store.events(owner, run)]
+    assert events[-1] == "run.cancelled" and events.count("run.resumed") <= 1
+
+
+def test_paused_after_claim_counts_wall_time_and_fences_late_worker(store, owner):
+    from polyagent_runtime.storage import RunPaused
+
+    run = store.enqueue(
+        owner, store.create_session(owner), "pause", "test", "demo", limits=Limits(seconds=1)
+    )
+    job = store.claim("worker", 60, "demo")
+    tag = uuid4().hex
+    assert store.pause(owner, run, tag, "first") == "pausing"
+    with pytest.raises(RunPaused):
+        store.renew(run, job["generation"], 120)
+    assert store.get_run(owner, run)["status"] == "paused"
+    with pytest.raises(StorageError, match="conflict"):
+        store.finish(run, job["generation"], "old", 0)
+    time.sleep(1.1)
+    with pytest.raises(StorageError, match="time_limit"):
+        store.resume(owner, run, tag, "first")
+    assert store.expire_one("timer", "demo")
+    assert store.get_run(owner, run)["error"] == "time_limit"
+
+
+def test_pause_before_model_dispatch_preserves_the_reservation(store, owner):
+    from polyagent_runtime.storage import RunPaused
+
+    run = store.enqueue(
+        owner,
+        store.create_session(owner),
+        "reserve",
+        "test",
+        "agent",
+        limits=Limits(requests=2, tokens=16384),
+    )
+    job = store.claim("first", 60, "agent")
+    ordinal = store.reserve(run, job["generation"])
+    tag = uuid4().hex
+    store.pause(owner, run, tag, "owner")
+    with pytest.raises(RunPaused):
+        store.dispatch(run, job["generation"], ordinal)
+    state = store.get_run(owner, run)
+    assert state["pause"]["checkpoint"]["remaining"] == {
+        "requests": 1,
+        "tokens": 8192,
+        "tool_calls": 1,
+    }
+    store.resume(owner, run, tag, "owner")
+    assert store.claim("second", 60, "agent")["id"] == run
+    with pytest.raises(StorageError, match="conflict"):
+        store.dispatch(run, job["generation"], ordinal)
+    with store._transaction("api", owner) as db:
+        assert (
+            db.execute("SELECT dispatch_at FROM model_attempts WHERE run_id=%s", (run,)).fetchone()[
+                "dispatch_at"
+            ]
+            is None
+        )

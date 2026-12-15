@@ -97,7 +97,7 @@ rid=$(runtime_request "$base/sessions/$sid/runs" -H 'Idempotency-Key: read-1' \
 runtime_request "$base/runs/$rid" | jq .
 ```
 
-In `demo` mode, poll the run until it leaves `queued` and `running`. Stop on any terminal status. Continue only if the status is `awaiting_approval`. Inspect the path, version and policy. If you approve, assign the inspected values of `approval.id` and `approval.digest` to `approval_id` and `digest` in the shell. To reject, change `true` to `false` before sending.
+In `demo` mode, poll the run until it leaves `queued` and `running`. Handle [pause states](#pause-and-resume) separately. Stop on any terminal status. Continue only if the status is `awaiting_approval`. Inspect the path, version and policy. If you approve, assign the inspected values of `approval.id` and `approval.digest` to `approval_id` and `digest` in the shell. To reject, change `true` to `false` before sending.
 
 ```sh
 runtime_request "$base/approvals/${approval_id:?}/decision" -H 'Content-Type: application/json' \
@@ -122,8 +122,21 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/terminal` | Accepts one [interactive control](#interactive-terminals) for a live call, with an approval-enabled owner credential. |
 | `GET /jobs` | Lists the owner's [allocated workspace commands](#command-discovery-and-cancellation) in all sessions. |
 | `GET /runs/{id}/jobs` | Lists the run's dispatched workspace commands, including those already released. |
+| `POST /runs/{id}/pause` | [Request a pause](#pause-and-resume) under a fresh ID. |
+| `POST /runs/{id}/resume` | Resume the confirmed pause with that ID. |
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 202 with the jobs URL in `Location` while guest release is pending, otherwise 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+### Pause and resume
+
+Run the [migration](#persistent-database) before starting the new API and workers together. An older worker cannot honor pauses. Both endpoints use an ordinary owner credential. A preview-only credential has no run controls.
+
+1. Send `{"id":"62f5737917c34b9db2955cc004339af5"}` with a new 32-character lowercase hexadecimal ID to `POST /runs/{id}/pause`. Keep the ID for this stop. A 202 means the request is pending. A 200 means the run is paused. A repeat with this ID observes the current pause. A different ID during an active pause returns 409.
+2. Check `GET /runs/{id}`. While `pausing`, the current operation can still be running. An open terminal can continue until exit or timeout. New writes, resizes, interrupts and previews are refused. An accepted control still waiting for the pipe is withheld. Its operator can still send `stop` within the terminal control allowance. For an emergency use [cancel](#command-discovery-and-cancellation) and check guest release. A failure, cancellation or deadline can end the run without a pause.
+3. On `paused`, inspect `pause.checkpoint`. Its cursor identifies the committed pause event. The return state, generation, approval ID, workspace revision, image, deadline, recorded usage and remaining allowances describe that instant. Late usage reports can change the current balance. The run still occupies the session. The original deadline and any review expiry continue to run. A run paused before its first claim has no deadline yet.
+4. Send the same JSON to `POST /runs/{id}/resume`. A 204 means this pause has been resumed. A retry for a previously resumed ID cannot release another pause. Check current status after reconnecting. A premature resume or changed workspace conflicts. If the run returns to `awaiting_approval`, inspect the original proposal and decide separately. No decision is accepted during the pause. Keep workers available to expire overdue requests.
+
+A paused tool is allowed to finish before the checkpoint. The worker reuses its recorded result on resume. A valid proposal or final answer arriving during the pause request is recorded before releasing the worker. A deferred final answer is visible in the private journal and is eligible for delivery only after resumption and successful completion. A worker lost before recording a model response may cause another model request. A command with an unknown outcome stays unresolved. This operation does not snapshot a running VM or rewind external changes.
 
 ### Results inbox
 
@@ -142,7 +155,7 @@ A run accepts an optional `limits` object. The service defaults below also set t
 | --- | ---: | --- |
 | `requests` | 32 | Count each model attempt, including corrections and recovery. The ceiling accommodates three attempts for each of eight proposals, a final answer and retries after worker loss. |
 | `tokens` | 262144 | Reserve 8,192 per attempt. A smaller remaining balance cannot start another attempt. The total includes input and output. |
-| `seconds` | 3600 | Elapsed database time from first claim, including review. A busy worker can observe the deadline late. |
+| `seconds` | 3600 | Elapsed database time from first claim, including review and pauses. A busy worker can observe the deadline late. |
 
 `GET /runs/{id}` returns the effective `limits`, the `deadline` once set and `model_usage`. Its `requests` count includes all reservations. A null `reported_tokens` means no measurement. Inspect `reserved_tokens`, `pending` attempts and completed but `unreported` attempts before interpreting a subtotal. Failures carry `request_limit`, `token_limit` or `time_limit`. The [attempt rules](ARCHITECTURE.md#model-attempts-and-limits) explain how lost responses are handled.
 
@@ -297,7 +310,7 @@ Use an approval-enabled credential of the same owner to send one control per `PO
 | `interrupt` | None | Send SIGINT to the original program's process group |
 | `stop` | None | Send SIGKILL to that group and close the guest on command termination |
 
-A 202 response confirms that the request is recorded. An identical retry by the same credential returns the same ID. Changing the request under that ID returns 409. Wait for `terminal.ack` before issuing another control. At most 32 controls fit in a single call. Check its status and the write byte count. A partial write needs a separate decision for the remaining bytes. Even a full write only confirms delivery to the PTY. Check the program output for its effect. An unacknowledged control may be lost or have an unknown outcome. Do not resend it under a fresh ID without checking.
+A 202 response confirms that the request is recorded. An identical retry by the same credential returns the same ID. Changing the request under that ID returns 409. Wait for `terminal.ack` or `terminal.withheld` before issuing another control. The latter means a pause prevented delivery. The runtime never replays the withheld control. At most 32 controls fit in a single call. Check its status and the write byte count. A partial write needs a separate decision for the remaining bytes. Even a full write only confirms delivery to the PTY. Check the program output for its effect. An unacknowledged control may be lost or have an unknown outcome. Do not resend it under a fresh ID without checking.
 
 Use synthetic inputs. Controls and output are private session events visible to the owner. Output is capped at 8,192 bytes. A detected secret can withhold output. Earlier chunks cannot be recalled and split values can escape recognition. The model receives the outcome without the transcript. The command has up to 90 seconds of wall time, subject to its run deadline, with the usual CPU and memory limits. The launcher times out at 105 seconds and the outer exchange at 115 seconds. Cancelling the run interrupts the exchange. Check `guest_allocated` and `unconfirmed_command` as for [other commands](ARCHITECTURE.md#workspace-operations). A replacement worker cannot attach to a lost serial stream. It reclaims the guest and never automatically relaunches an uncertain command.
 

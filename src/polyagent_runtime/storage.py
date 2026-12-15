@@ -45,6 +45,10 @@ class StorageError(ValueError):
     """Safe to expose as an API error code."""
 
 
+class RunPaused(StorageError):
+    """The checkpoint and release have already committed."""
+
+
 class LimitExceeded(StorageError):
     """The limit and terminal state have already committed."""
 
@@ -379,6 +383,22 @@ def _capacity(db, run, *, additional=1):
     return used["requests"] + additional
 
 
+def _pause(db, run):
+    return db.execute(
+        "SELECT * FROM pauses WHERE run_id=%s AND resumed_at IS NULL", (run["id"],)
+    ).fetchone()
+
+
+def _checkpoint(db, run, tag):
+    row = db.execute(
+        """SELECT seq,data FROM events WHERE run_id=%s AND kind='run.paused'
+           AND data->>'id'=%s""",
+        (run["id"], tag),
+    ).fetchone()
+    _require(row, "conflict")
+    return {**row["data"], "cursor": row["seq"]}
+
+
 def _release(db, run, status):
     db.execute(
         "UPDATE runs SET status=%s, worker=NULL, lease_until=NULL WHERE id=%s",
@@ -425,6 +445,12 @@ class Store:
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
+                          AND has_table_privilege(to_regclass('pauses'),'SELECT')
+                          AND (current_user='polyagent_approver' OR
+                            has_column_privilege(to_regclass('pauses'),'confirmed_at','UPDATE'))
+                          AND (current_user<>'polyagent_api' OR
+                            (has_table_privilege(to_regclass('pauses'),'INSERT')
+                              AND has_column_privilege(to_regclass('pauses'),'resumed_at','UPDATE')))
                           AND has_column_privilege('runs','workspace_image','SELECT')
                           AND has_column_privilege('workspace_revisions','digest','SELECT')
                           AND EXISTS (SELECT 1 FROM pg_attribute
@@ -713,10 +739,20 @@ class Store:
                          AND t.kind='tool.completed' AND t.data->>'call_id'=s.data->>'call_id')""",
                 (run_id,),
             ).fetchone()
+            pause = None
+            status = run["status"]
+            if status in ("queued", "running", "awaiting_approval") and (row := _pause(db, run)):
+                status = "paused" if row["confirmed_at"] else "pausing"
+                pause = {
+                    "id": row["id"],
+                    "requested_by": row["requested_by"],
+                    "checkpoint": _checkpoint(db, run, row["id"]) if row["confirmed_at"] else None,
+                }
             return {
                 "id": run_id,
                 "session_id": run["session_id"],
-                "status": run["status"],
+                "status": status,
+                "pause": pause,
                 "delivery": {"recipient": recipient, "receipt": receipt} if recipient else None,
                 "result": success and success["result"],
                 "error": failure and failure["error"],
@@ -865,6 +901,115 @@ class Store:
                 "next": rows[limit - 1]["session_id"] if len(rows) > limit else None,
             }
 
+    def _confirm_pause(self, db, run, pause):
+        # The worker can finish an in-flight operation, but cannot manufacture
+        # an observation if it died between dispatch and receipt.
+        outstanding = db.execute(
+            """SELECT 1 FROM events s WHERE s.run_id=%s AND s.kind='tool.started'
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=s.run_id
+                  AND e.kind='tool.completed' AND e.data->>'call_id'=s.data->>'call_id')""",
+            (run["id"],),
+        ).fetchone()
+        if outstanding:
+            _require(run["status"] == "running", "conflict")
+            self._stop(db, run, "command_unresolved", {"usage": None})
+            return
+        updated = db.execute(
+            """UPDATE pauses SET confirmed_at=clock_timestamp() WHERE run_id=%s AND id=%s
+               AND confirmed_at IS NULL AND resumed_at IS NULL""",
+            (run["id"], pause["id"]),
+        )
+        _require(updated.rowcount == 1, "conflict")
+        waiting = run["status"] == "awaiting_approval"
+        if run["status"] == "running":
+            _release(db, run, "queued")
+        approval = _approval(db, run)
+        limits = _limits(db, run)
+        usage = _meter(db, run)
+        calls = _event(db, run, "run.queued").get("max_tool_calls", 1)
+        checkpoint = {
+            "id": pause["id"],
+            "return_to": "awaiting_approval" if waiting else "queued",
+            "approval_id": approval and approval["id"],
+            "generation": run["generation"],
+            "image": run["workspace_image"],
+            "revision": _snapshot(db, run["session_id"], body=False)
+            if run["workspace_image"]
+            else None,
+            "limits": limits.model_dump(),
+            "model_usage": usage,
+            "remaining": {
+                "requests": max(0, limits.requests - usage["requests"]),
+                "tokens": max(
+                    0, limits.tokens - (usage["reported_tokens"] or 0) - usage["reserved_tokens"]
+                ),
+                "tool_calls": calls - len(_completed(db, run)),
+            },
+            "deadline": run["deadline"] and run["deadline"].isoformat(),
+            "deferred": _event(db, run, "answer.deferred") is not None,
+        }
+        self._append(db, run, "run.paused", checkpoint)
+
+    def pause(self, owner, run_id, tag, by):
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            _require(run["status"] in ("queued", "running", "awaiting_approval"), "conflict")
+            previous = _pause(db, run)
+            if previous:
+                _require(previous["id"] == tag, "conflict")
+                return "paused" if previous["confirmed_at"] else "pausing"
+            row = db.execute(
+                """INSERT INTO pauses(run_id,session_id,tenant_id,user_id,id,requested_by)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+                (run_id, run["session_id"], *owner, tag, by),
+            ).fetchone()
+            _require(row, "conflict")
+            actor = {**run, "worker": by}
+            self._append(db, actor, "pause.requested", {"id": tag})
+            if run["status"] == "running":
+                return "pausing"
+            self._confirm_pause(db, actor, row)
+            return "paused"
+
+    def resume(self, owner, run_id, tag, by):
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            pause = db.execute(
+                "SELECT * FROM pauses WHERE run_id=%s AND id=%s", (run_id, tag)
+            ).fetchone()
+            _require(pause and pause["confirmed_at"], "conflict")
+            if pause["resumed_at"]:
+                return
+            checkpoint = _checkpoint(db, run, tag)
+            _require(
+                run["status"] == checkpoint["return_to"]
+                and run["generation"] == checkpoint["generation"]
+                and run["workspace_image"] == checkpoint["image"]
+                and (
+                    not run["workspace_image"]
+                    or (
+                        self.workspace_image == run["workspace_image"]
+                        and _snapshot(db, run["session_id"], body=False) == checkpoint["revision"]
+                    )
+                ),
+                "conflict",
+            )
+            _require(_time_remaining(db, run), "time_limit")
+            if run["status"] == "awaiting_approval":
+                approval = _approval(db, run)
+                _require(approval["id"] == checkpoint["approval_id"], "conflict")
+                _require(not _expired(db, approval), "expired")
+            self._append(
+                db,
+                {**run, "worker": by},
+                "run.resumed",
+                {"id": tag, "cursor": checkpoint["cursor"]},
+            )
+            db.execute(
+                "UPDATE pauses SET resumed_at=clock_timestamp() WHERE run_id=%s AND id=%s",
+                (run_id, tag),
+            )
+
     def cancel(self, owner: Owner, run_id: str) -> bool:
         """Fence further work and return whether guest cleanup remains unconfirmed."""
         with self._transaction("api", owner) as db:
@@ -886,15 +1031,21 @@ class Store:
         _require(_text(worker) and mode in MODES)
         with self._transaction("worker") as db:
             run = db.execute(
-                """SELECT * FROM runs WHERE status='awaiting_approval' AND mode=%s
-                   AND (approval_until <= statement_timestamp() OR deadline <= statement_timestamp())
+                """SELECT * FROM runs WHERE mode=%s AND (
+                   (status='awaiting_approval' AND (approval_until <= statement_timestamp()
+                      OR deadline <= statement_timestamp()))
+                   OR (status='queued' AND deadline <= statement_timestamp()
+                       AND EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id AND
+                           p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)))
                    ORDER BY least(approval_until, deadline) FOR UPDATE SKIP LOCKED LIMIT 1""",
                 (mode,),
             ).fetchone()
             if not run:
                 return False
             _scope(db, (run["tenant_id"], run["user_id"]))
-            if not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]:
+            if not _time_remaining(db, run) and (
+                run["status"] == "queued" or run["deadline"] <= run["approval_until"]
+            ):
                 self._stop(db, {**run, "worker": worker}, "time_limit", {"usage": None})
                 return True
             approval = _approval(db, run)
@@ -917,6 +1068,8 @@ class Store:
                 """SELECT id FROM runs WHERE mode=%s
                            AND (workspace_image IS NULL OR workspace_image=%s)
                            AND NOT EXISTS (SELECT FROM guests g WHERE g.run_id=runs.id AND g.released_at IS NULL)
+                           AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
+                             AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
                            AND (status='queued'
                            OR (status='running' AND lease_until <= clock_timestamp()))
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1""",
@@ -929,7 +1082,9 @@ class Store:
             run = db.execute(
                 """UPDATE runs SET status='running', worker=%s, generation=generation+1,
                        lease_until=clock_timestamp()+%s * interval '1 second'
-                   WHERE id=%s AND NOT EXISTS (SELECT FROM guests g
+                   WHERE id=%s AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
+                        AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
+                   AND NOT EXISTS (SELECT FROM guests g
                        WHERE g.run_id=runs.id AND g.released_at IS NULL) RETURNING runs.*""",
                 (worker, lease_seconds, picked["id"]),
             ).fetchone()
@@ -957,6 +1112,7 @@ class Store:
                 "mode": request["mode"],
                 "generation": run["generation"],
                 "approved": approved and approved["call"],
+                "deferred": _event(db, run, "answer.deferred"),
                 "workspace_image": run["workspace_image"],
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
@@ -966,8 +1122,9 @@ class Store:
             }
 
     @contextmanager
-    def _leased(self, run_id, generation, *, enforce_time=True):
+    def _leased(self, run_id, generation, *, enforce_time=True, boundary=False, settle=False):
         limit = None
+        paused = False
         with self._transaction("worker") as db:
             run = _run(db, run_id)
             _scope(db, (run["tenant_id"], run["user_id"]))
@@ -978,7 +1135,14 @@ class Store:
                 with db.transaction():
                     if enforce_time:
                         _require(_time_remaining(db, run), "time_limit")
-                    yield db, run
+                    if boundary and (request := _pause(db, run)):
+                        self._confirm_pause(db, run, request)
+                        paused = True
+                    else:
+                        yield db, run
+                        if settle and (request := _pause(db, run)):
+                            self._confirm_pause(db, run, request)
+                            paused = True
                     if enforce_time:
                         _require(_time_remaining(db, run), "time_limit")
             except StorageError as exc:
@@ -999,17 +1163,19 @@ class Store:
             _owns_lease(db, run, generation)
         if limit:
             raise LimitExceeded(limit)
+        if paused:
+            raise RunPaused("paused")
 
     def renew(self, run_id: str, generation: int, lease_seconds: int) -> None:
         _duration(lease_seconds)
-        with self._leased(run_id, generation) as (db, _):
+        with self._leased(run_id, generation, boundary=True) as (db, _):
             db.execute(
                 "UPDATE runs SET lease_until=clock_timestamp()+%s * interval '1 second' WHERE id=%s",
                 (lease_seconds, run_id),
             )
 
     def reserve(self, run_id: str, generation: int) -> int:
-        with self._leased(run_id, generation) as (db, run):
+        with self._leased(run_id, generation, boundary=True) as (db, run):
             ordinal = _capacity(db, run)
             db.execute(
                 """INSERT INTO model_attempts
@@ -1029,7 +1195,7 @@ class Store:
 
     def dispatch(self, run_id: str, generation: int, ordinal: int) -> None:
         """Check authority immediately before the only send this attempt permits."""
-        with self._leased(run_id, generation) as (db, run):
+        with self._leased(run_id, generation, boundary=True) as (db, run):
             _capacity(db, run, additional=0)
             changed = db.execute(
                 """UPDATE model_attempts SET dispatch_at=clock_timestamp()
@@ -1180,6 +1346,8 @@ class Store:
                    approval_until=%s WHERE id=%s""",
                 (row["expires_at"], run_id),
             )
+            if request := _pause(db, run):
+                self._confirm_pause(db, {**run, "status": "awaiting_approval"}, request)
 
     def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool, by: str) -> None:
         """Record the decision, the deciding credential and the permission it relied on."""
@@ -1190,7 +1358,7 @@ class Store:
             # A settlement that exhausted the allowance already terminated
             # the wait under this same lock. No grant may outlive that wait.
             run = _run(db, row["run_id"], missing="conflict")
-            _require(run["status"] == "awaiting_approval", "conflict")
+            _require(run["status"] == "awaiting_approval" and not _pause(db, run), "conflict")
             approval = _approval(db, run)
             _require(approval_id == approval["id"] and digest == approval["digest"], "conflict")
             expired = _expired(db, approval)
@@ -1231,7 +1399,7 @@ class Store:
         _require(not expired, "expired")
 
     def execute_read(self, run_id: str, generation: int, call: dict) -> dict:
-        with self._leased(run_id, generation) as (db, run):
+        with self._leased(run_id, generation, boundary=True) as (db, run):
             approved = _approved(db, run)
             _require(approved and call == approved["call"], "conflict")
             _require(
@@ -1356,6 +1524,7 @@ class Store:
         with self._transaction("api", owner) as db:
             run = _run(db, run_id)
             self._live_terminal(db, run, request.generation, request.call_id)
+            _require(not _pause(db, run), "conflict")
             previous = db.execute(
                 """SELECT data FROM events WHERE run_id=%s AND kind='preview.granted'
                    AND data->>'id'=%s""",
@@ -1419,6 +1588,7 @@ class Store:
         _require(row, "not_found")
         _require(row["live"] and row["revoked_at"] is None, "expired")
         self._live_terminal(db, run, row["generation"], row["call_id"])
+        _require(not _pause(db, run), "conflict")
         _require(row["status"] != "unavailable", "conflict")
         return row
 
@@ -1507,7 +1677,7 @@ class Store:
             return
         status = "unavailable"
         body = None
-        if row["live"]:
+        if row["live"] and not _pause(db, run):
             if row["grant_id"] == page["id"]:
                 if page["status"] == "ready":
                     status = "ready"
@@ -1542,9 +1712,10 @@ class Store:
                 _require(current["data"] == item, "conflict")
                 return
             self._live_terminal(db, run, request.generation, request.call_id)
+            _require(request.action == "stop" or not _pause(db, run), "conflict")
             counts = db.execute(
                 """SELECT count(*) FILTER(WHERE kind='terminal.input') AS sent,
-                count(*) FILTER(WHERE kind='terminal.ack') AS acked FROM events
+                count(*) FILTER(WHERE kind IN ('terminal.ack','terminal.withheld')) AS acked FROM events
                 WHERE run_id=%s AND generation=%s AND data->>'call_id'=%s""",
                 (run_id, request.generation, request.call_id),
             ).fetchone()
@@ -1634,7 +1805,7 @@ class Store:
 
     def execute_workspace(self, run_id, generation, call, executor: Executor):
         """One atomic observation or edit, or one non-replayable offline launch."""
-        with self._leased(run_id, generation) as (db, run):
+        with self._leased(run_id, generation, boundary=True) as (db, run):
             approved = _approved(db, run)
             _require(
                 approved
@@ -1687,7 +1858,7 @@ class Store:
 
         # Provision without a database lock. Authorize again immediately before boot.
         def dispatch(container, daemon):
-            with self._leased(run_id, generation) as (db, run):
+            with self._leased(run_id, generation, boundary=True) as (db, run):
                 _require(_approved(db, run) == approved, "conflict")
                 snapshot = _snapshot(db, run["session_id"], body=False)
                 _require(
@@ -1728,10 +1899,21 @@ class Store:
                 pass
 
         @contextmanager
-        def preview_guard(preview):
+        def control_guard(control):
             # The controller calls back only when its pipe is writable. Keep
             # the same run lock used by cancellation and revocation through handoff.
-            with self._leased(run_id, generation) as (db, _):
+            with self._leased(run_id, generation) as (db, run):
+                if control["action"] not in ("probe", "preview"):
+                    allowed = control["action"] == "stop" or not _pause(db, run)
+                    if not allowed:
+                        self._append(
+                            db,
+                            run,
+                            "terminal.withheld",
+                            {"call_id": call["id"], "id": control["id"], "reason": "pausing"},
+                        )
+                    yield allowed
+                    return
                 allowed = db.execute(
                     """SELECT 1 FROM previews WHERE run_id=%s AND generation=%s AND call_id=%s
                        AND grant_id=%s AND dispatched=%s AND dispatched=request_id AND port=%s
@@ -1741,12 +1923,12 @@ class Store:
                         run_id,
                         generation,
                         call["id"],
-                        preview["grant"],
-                        preview["id"],
-                        preview["port"],
+                        control["grant"],
+                        control["id"],
+                        control["port"],
                     ),
                 ).fetchone()
-                yield bool(allowed)
+                yield bool(allowed) and not _pause(db, run)
 
         interactive = call["name"] == "open_terminal"
         options = {}
@@ -1755,7 +1937,7 @@ class Store:
             options = {
                 "screen": (call["args"]["rows"], call["args"]["columns"]),
                 "handle": control,
-                "preview_guard": preview_guard,
+                "control_guard": control_guard,
             }
         try:
             command = executor.run(
@@ -1783,7 +1965,7 @@ class Store:
             result["content"] = ws.content(visible)
         except ws.WorkspaceError as exc:
             raise StorageError(str(exc)) from None
-        with self._leased(run_id, generation) as (db, run):
+        with self._leased(run_id, generation, settle=True) as (db, run):
             _require(_approved(db, run) == approved, "conflict")
             closed = db.execute(
                 """SELECT 1 FROM guests WHERE run_id=%s AND call_id=%s
@@ -1835,7 +2017,15 @@ class Store:
                 if any(c["status"] != "passed" for c in checks):
                     self._stop(db, run, "required_check_failed", tokens)
                     return
-            self._append(db, run, "run.succeeded", {"result": result, **tokens})
+            answer = {"result": result, **tokens}
+            deferred = _event(db, run, "answer.deferred")
+            _require(not deferred or deferred == answer, "conflict")
+            if pause := _pause(db, run):
+                if not deferred:
+                    self._append(db, run, "answer.deferred", answer)
+                self._confirm_pause(db, run, pause)
+                return
+            self._append(db, run, "run.succeeded", answer)
             _release(db, run, "succeeded")
 
     def fail(
