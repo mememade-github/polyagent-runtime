@@ -65,6 +65,7 @@ class Class(Record):
             "caption_store",
             "caption",
             "speaker",
+            "partial",
             "frame_store",
             "image",
             "screen",

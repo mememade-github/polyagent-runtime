@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from ipaddress import ip_address
 from time import monotonic
 from typing import NamedTuple
@@ -207,12 +207,14 @@ def _completion(body: str, *, tools: bool, max_tokens: int) -> Completion:
         raise
 
 
-def _accumulate(body: str, tools: bool, max_tokens: int | None, seen: dict) -> Completion:
+def _accumulate(
+    body: str | Iterator[str], tools: bool, max_tokens: int | None, seen: dict, on_text=None
+) -> Completion:
     parts = []
     stopped = reported = done = False
     usage = call = finish = rejected = None
     stream_id = None
-    events = _events(body)
+    events = _events(body) if isinstance(body, str) else body
     for payload in events:
         if done:
             raise GatewayError("after_done")
@@ -244,6 +246,9 @@ def _accumulate(body: str, tools: bool, max_tokens: int | None, seen: dict) -> C
                     parts.append(text)
                 except GatewayError as exc:
                     rejected = exc
+                else:
+                    if text and call is None and on_text:
+                        on_text(text)
             finish = choices[0].get("finish_reason")
             stopped = finish is not None
         elif not stopped:
@@ -281,6 +286,21 @@ def _accumulate(body: str, tools: bool, max_tokens: int | None, seen: dict) -> C
     if call is None and not text.strip():
         raise GatewayError("text_required")
     return Completion(text, call, seen.get("total"), finish)
+
+
+def _live_events(blocks: Iterator[bytes], received: bytearray) -> Iterator[str]:
+    """Keep complete SSE frames across arbitrary HTTP, CRLF and UTF-8 boundaries."""
+    start = scan = 0
+    separator = re.compile(rb"\r?\n\r?\n")
+    for block in blocks:
+        received.extend(block)
+        while match := separator.search(received, scan):
+            end = match.end()
+            yield from _events(received[start:end].decode("utf-8"))
+            start = scan = end
+        scan = max(start, len(received) - 3)
+    if start != len(received) or not received:
+        raise GatewayError("incomplete_stream")
 
 
 def _received_usage(data: bytearray) -> int | None:
@@ -393,7 +413,9 @@ class Gateway:
         *,
         auth: bool = True,
         expected: dict | None = None,
-    ) -> str:
+        on_text: Callable[[str], None] | None = None,
+        max_tokens: int | None = None,
+    ) -> str | Completion:
         headers = {"Authorization": f"Bearer {self._key}"} if auth else {}
         if body is not None:
             headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
@@ -417,15 +439,25 @@ class Gateway:
                     media = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     if body is not None and media != "text/event-stream":
                         raise GatewayError("stream_required")
-                    for block in response.iter_bytes():
-                        if monotonic() > deadline:
-                            raise GatewayError("timeout")
-                        if len(result) + len(block) > _MAX_BYTES:
-                            raise GatewayError("response_too_large")
-                        result.extend(block)
-                    if expected and any(
+
+                    def blocks():
+                        for block in response.iter_bytes():
+                            if monotonic() > deadline:
+                                raise GatewayError("timeout")
+                            if len(result) + len(block) > _MAX_BYTES:
+                                raise GatewayError("response_too_large")
+                            yield block
+
+                    mismatch = expected and any(
                         response.headers.get_list(key) != [value] for key, value in expected.items()
-                    ):
+                    )
+                    if on_text and not mismatch:
+                        return _accumulate(
+                            _live_events(blocks(), result), False, max_tokens, {}, on_text
+                        )
+                    for block in blocks():
+                        result.extend(block)
+                    if mismatch:
                         # The request may already have been processed. Preserve usage,
                         # discard the response and never try a different deployment.
                         raise GatewayError("deployment_mismatch")
@@ -498,6 +530,7 @@ class Gateway:
         deployment: str | None = None,
         upstream: str | None = None,
         frame: tuple[dict, bytes] | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> Completion:
         """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -572,5 +605,11 @@ class Gateway:
                 "x-litellm-attempted-retries": "0",
                 "x-litellm-attempted-fallbacks": "0",
             }
+        if on_text is not None:
+            if not expected or frame is not None or (tools is not None and tool_choice != "none"):
+                raise GatewayError("invalid_partial_request")
+            return self._request(
+                "chat/completions", body, expected=expected, on_text=on_text, max_tokens=max_tokens
+            )
         stream = self._request("chat/completions", body, expected=expected)
         return _completion(stream, tools=tools is not None, max_tokens=max_tokens)

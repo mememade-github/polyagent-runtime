@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 class _RunGateway:
     """Account each outbound request, including a correction or an interrupted stream."""
 
-    def __init__(self, gateway, store, run, generation):
+    def __init__(self, gateway, store, run, generation, *, partial=False):
+        self.partial = partial
         self.gateway, self.store = gateway, store
         self.run, self.generation = run, generation
 
@@ -46,6 +47,35 @@ class _RunGateway:
             kwargs["upstream"] = destination["upstream"]
         if frame:
             kwargs["frame"] = frame
+        publication_error = None
+        if self.partial and version and (not definitions or kwargs.get("tool_choice") == "none"):
+            # The first complete text delta goes out promptly. Group later deltas
+            # to bound writes. The terminal event always contains the whole answer.
+            pending = ""
+            offset = 0
+
+            def emit(text):
+                nonlocal pending, offset, publication_error
+                if publication_error is not None:
+                    return
+                if offset + len(pending) + len(text) > 8192:
+                    publication_error = StorageError("response_limit")
+                    return
+                pending += text
+                if not offset or len(pending) >= 128:
+                    try:
+                        self.store.partial_text(
+                            self.run, self.generation, ordinal, version, offset, pending
+                        )
+                    except StorageError as exc:
+                        # Fence publication immediately. Drain this bounded response
+                        # for metering, then surface the error without accepting text.
+                        publication_error = exc
+                        return
+                    offset += len(pending)
+                    pending = ""
+
+            kwargs["on_text"] = emit
         if version and definitions:
             kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
         with span(
@@ -55,6 +85,8 @@ class _RunGateway:
             try:
                 response = self.gateway.complete(*args, **kwargs)
                 tokens = response.usage_total
+                if publication_error is not None:
+                    raise publication_error
                 current.set_attribute("gen_ai.response.finish_reasons", [response.finish_reason])
                 if version and response.call and response.call["name"] not in names:
                     raise GatewayError("policy_tool", tokens)
@@ -176,7 +208,15 @@ class Worker:
                 )
                 renew()
                 gateway = (
-                    _RunGateway(self.gateway, self.store, run, generation) if self.gateway else None
+                    _RunGateway(
+                        self.gateway,
+                        self.store,
+                        run,
+                        generation,
+                        partial=job.get("partial_output", False),
+                    )
+                    if self.gateway
+                    else None
                 )
                 response, _, attempts = invoke(job, history, gateway, execute, renew, usage=usage)
                 if isinstance(response, dict):

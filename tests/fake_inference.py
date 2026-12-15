@@ -92,6 +92,12 @@ class FakeInference:
                         for name, value in getattr(fake, "route_headers", ()):
                             self.send_header(name, value)
                     self.end_headers()
+                    if media == "text/event-stream" and getattr(fake, "cut", 0):
+                        self.wfile.write(data[: fake.cut])
+                        self.wfile.flush()
+                        fake.held.set()
+                        fake.release.wait(30)
+                        data = data[fake.cut :]
                     self.wfile.write(data)
                 except OSError:
                     pass  # The client was killed while the request was held.
@@ -127,7 +133,7 @@ class FakeInference:
                     fake.auth.append(self.headers.get("Authorization"))
                     scripted = fake.replies.pop(0) if fake.replies else None
                     hold, fake._hold = fake._hold, False
-                if hold:
+                if hold and not getattr(fake, "cut", 0):
                     fake.held.set()
                     fake.release.wait(30)
                 if scripted is None:

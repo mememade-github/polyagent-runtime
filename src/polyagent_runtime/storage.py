@@ -565,6 +565,15 @@ def _checkpoint(db, run, tag):
     return {**row["data"], "cursor": row["seq"]}
 
 
+def _can_stream(rules, subject, labels):
+    # A marker may straddle two frames. Require clearance for every possible
+    # marker class before disclosing any prefix.
+    possible = labels | set(rules.markers.values())
+    return rules.eligible(subject, possible) and all(
+        "partial" in rules.classes[c].delivery for c in possible
+    )
+
+
 def _playback(db, run, report, answer, delivered):
     """Only the first claim can start playback. Progress is a confirmed lower bound."""
     item = db.execute(
@@ -1455,6 +1464,7 @@ class Store:
         workstation: dict | None = None,
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
+        partial_output: bool = False,
         planning: bool = False,
         task: Assignment | None = None,
         eligible: frozenset[str] = frozenset(),
@@ -1500,6 +1510,14 @@ class Store:
             )
         else:
             _require(initial_files is None and git_source is None)
+        if partial_output:
+            _require(
+                partial_output is True
+                and recipient
+                and mode in ("agent", "local")
+                and not (task or planning or channel)
+            )
+            request["partial_output"] = True
         _require(type(planning) is bool)
         if planning:
             _require(mode == "agent" and not required_checks, "invalid_plan_request")
@@ -1596,6 +1614,8 @@ class Store:
             if admission is not None
             else self._transaction("api", owner) as db
         ):
+            if partial_output:
+                _require(authorization.current(db)[1], "policy_access")
             speech = channel and channel.get("speech")
             frame = channel and channel.get("frame")
             if frame:
@@ -1829,6 +1849,8 @@ class Store:
                     db, rules, run, recipient, [request, files]
                 )
                 _require(permissions and authorization.matches(subject, request), "policy_access")
+                if partial_output:
+                    _require(_can_stream(rules, subject, labels), "policy_access")
                 if speech:
                     _require(
                         all(
@@ -1946,7 +1968,8 @@ class Store:
 
     def get_run(self, owner: Owner, run_id: str) -> dict:
         with self._observe_run(owner, run_id) as (db, run):
-            recipient = _event(db, run, "run.queued").get("recipient")
+            request = _event(db, run, "run.queued")
+            recipient = request.get("recipient")
             receipt = db.execute(
                 """SELECT event_id,received_at FROM delivery_receipts WHERE run_id=%s""",
                 (run_id,),
@@ -1996,6 +2019,18 @@ class Store:
                 "approval": approval,
                 "question": question,
             }
+            if request.get("partial_output") and status == "running":
+                attempt = db.execute(
+                    """SELECT ordinal AS attempt,
+                    greatest(0,floor(extract(epoch FROM (clock_timestamp()-dispatch_at))*1000))::bigint AS elapsed_ms,
+                    EXISTS(SELECT FROM events e WHERE e.run_id=m.run_id AND e.kind='model.partial'
+                        AND (e.data->>'attempt')::int=m.ordinal) AS has_prefix
+                    FROM model_attempts m WHERE run_id=%s AND generation=%s
+                    AND dispatch_at IS NOT NULL AND finished_at IS NULL ORDER BY ordinal DESC LIMIT 1""",
+                    (run_id, run["generation"]),
+                ).fetchone()
+                if attempt:
+                    result["active_model"] = attempt
             _require(access.permitted(db, content=result), "policy_access")
             return result
 
@@ -2020,6 +2055,33 @@ class Store:
                 "items": rows[:limit],
                 "next": rows[limit - 1]["id"] if len(rows) > limit else None,
             }
+
+    def delivery_alerts(self, owner, actor, seconds, after=None, limit=50):
+        """Report stale outcomes to an authorized reviewer of this owner, without payloads."""
+        _require(0 <= seconds < 2**31 and 1 <= limit <= 100)
+        with self._transaction("api", owner, snapshot=True) as db:
+            _, rules = authorization.current(db)
+            subject = rules.subject(owner, actor) if rules else None
+            _require(subject and subject.approve, "policy_access")
+            rows = db.execute(
+                """SELECT r.id,r.session_id,q.data->>'recipient' AS recipient,r.status,
+                            last.id AS event_id,last.created_at AS ended_at
+                      FROM runs r JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
+                      JOIN LATERAL (SELECT id,created_at FROM events
+                        WHERE run_id=r.id AND kind IN ('run.succeeded','run.failed','run.cancelled','approval.expired','approval.rejected')
+                        ORDER BY seq DESC LIMIT 1) last ON true
+                      WHERE r.status IN ('succeeded','cancelled','failed') AND q.data ? 'recipient' AND r.id>%s
+                        AND last.created_at <= statement_timestamp() - %s * interval '1 second'
+                        AND NOT EXISTS (SELECT FROM delivery_receipts d WHERE d.run_id=r.id)
+                      ORDER BY r.id LIMIT %s""",
+                (after or "", seconds, limit + 1),
+            ).fetchall()
+            page = rows[:limit]
+            _require(
+                access.permitted(db, sessions={r["session_id"] for r in rows}, content=rows),
+                "policy_access",
+            )
+            return {"items": page, "next": page[-1]["id"] if len(rows) > limit else None}
 
     def acknowledge(self, owner, run_id, recipient, event_id):
         """Acknowledge an exact terminal event without advancing the event cursor."""
@@ -2129,13 +2191,27 @@ class Store:
 
     def events(self, owner: Owner, run_id: str, after: int = 0) -> list[dict]:
         _require(type(after) is int and 0 <= after < 2**63)
-        with self._observe_run(owner, run_id) as (db, _):
+        with self._observe_run(owner, run_id) as (db, run):
             rows = db.execute(
                 """SELECT id, session_id, run_id, seq, kind, data, actor, generation,
                           policy_version, schema_version, created_at::text AS created_at
                    FROM events WHERE run_id=%s AND seq>%s ORDER BY seq""",
                 (run_id, after),
             ).fetchall()
+            if any(r["kind"] == "model.partial" for r in rows):
+                actor = access.active.get()
+                request = _event(db, run, "run.queued")
+                current, rules = authorization.current(db)
+                recipient = request["recipient"]
+                subject, labels, _, _ = authorization.context(db, rules, run, recipient, request)
+                allowed = (not actor or actor.actor == recipient) and _can_stream(
+                    rules, subject, labels
+                )
+                for row in rows:
+                    if row["kind"] == "model.partial" and (
+                        not allowed or row["data"]["version"] != current
+                    ):
+                        row.update(kind="model.withheld", data={})
             _require(access.permitted(db, content=rows), "policy_access")
             return rows
 
@@ -2492,6 +2568,7 @@ class Store:
                 "prompt": request["prompt"],
                 "frame": bool(request.get("channel", {}).get("frame")),
                 "speech": bool(request.get("channel", {}).get("speech")),
+                "partial_output": request.get("partial_output", False),
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -2628,7 +2705,12 @@ class Store:
                 authorization.remember(db, run["session_id"], labels, origins)
                 target = rules.resolve(destination)
                 permitted = names & permissions[1] if permissions else set()
-                if not permissions or not authorization.matches(subject, request):
+                if (
+                    not permissions
+                    or not authorization.matches(subject, request)
+                    or request.get("partial_output")
+                    and not _can_stream(rules, subject, labels)
+                ):
                     reason = "policy_access"
                 elif target not in permissions[0]:
                     reason = "policy_destination"
@@ -2702,6 +2784,42 @@ class Store:
                 self._dispatch(db, run, ordinal)
                 return ordinal, version, names, visual
         raise StorageError(reason)
+
+    def partial_text(self, run_id, generation, ordinal, version, offset, text):
+        """Persist an unconfirmed text prefix under the same attempt, policy and lease."""
+        with self._leased(run_id, generation) as (db, run):
+            current, rules = authorization.current(db)
+            if current != version or not rules or _pause(db, run):
+                return
+            request = _event(db, run, "run.queued")
+            _require(request.get("partial_output"), "policy_access")
+            subject, labels, _, _ = authorization.context(
+                db, rules, run, request["recipient"], request
+            )
+            _require(_can_stream(rules, subject, labels), "policy_access")
+            if _read_evidence(db, run)["missing"] or any(
+                c["status"] != "passed" for c in _checks(db, run)
+            ):
+                return
+            row = db.execute(
+                """SELECT greatest(0,floor(extract(epoch FROM (clock_timestamp()-dispatch_at))*1000))::bigint AS ms
+                FROM model_attempts WHERE run_id=%s AND generation=%s AND ordinal=%s
+                AND dispatch_at IS NOT NULL AND finished_at IS NULL""",
+                (run_id, generation, ordinal),
+            ).fetchone()
+            _require(row and text and 0 <= offset < offset + len(text) <= 8192, "conflict")
+            self._append(
+                db,
+                run,
+                "model.partial",
+                {
+                    "version": version,
+                    "attempt": ordinal,
+                    "offset": offset,
+                    "elapsed_ms": row["ms"],
+                    "text": text,
+                },
+            )
 
     def settle(
         self, run_id: str, generation: int, ordinal: int, tokens: int | None, *, policy_version=None

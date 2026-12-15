@@ -136,6 +136,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    partial_output: bool = False
     task: Assignment | None = None
     planning: bool = False
     allow_questions: bool = False
@@ -523,6 +524,7 @@ def create_app(
             recipient=caller.id,
             initial_files=initial.files if initial else None,
             git_source=initial.git_source if initial else None,
+            partial_output=body.partial_output,
             planning=body.planning,
             task=body.task,
             eligible=reviewers(caller) if body.task else frozenset(),
@@ -570,6 +572,14 @@ def create_app(
     @app.get("/inbox")
     def inbox(caller: Caller, after: UUID | None = None, limit: int = 50):
         return store.pending_delivery(caller.owner, caller.id, str(after) if after else None, limit)
+
+    @app.get("/inbox/overdue")
+    def overdue(caller: Caller, seconds: int, after: UUID | None = None, limit: int = 50):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        return store.delivery_alerts(
+            caller.owner, caller.id, seconds, str(after) if after else None, limit
+        )
 
     @app.post("/runs/{run_id}/receipt", status_code=204)
     def acknowledge(run_id: UUID, body: Receipt, caller: Caller):
