@@ -23,6 +23,7 @@ from .git_snapshot import SnapshotError, prepare
 from .grading import grade
 from .handoff import handoff, resolve
 from .publication import publish_git, status
+from .restoration import restore
 from .runner import Worker
 from .storage import StorageError, Store
 from .submissions import Receiver
@@ -80,6 +81,12 @@ def main():
         transfer.add_argument("--approve")
         if action == "review-gitea":
             transfer.add_argument("--publication", required=True)
+    rollback = commands.add_parser(
+        "restore-git", help="Restore only the owner's worktree to the reviewed baseline"
+    )
+    rollback.add_argument("repository")
+    rollback.add_argument("run_id")
+    rollback.add_argument("--approve")
     for action in ("git-receipt", "gitea-receipt"):
         receipt = commands.add_parser(action, help="Look up a Git operation without resubmitting")
         receipt.add_argument("repository")
@@ -125,6 +132,7 @@ def main():
         "push-gitea",
         "review-gitea",
         "gitea-receipt",
+        "restore-git",
     ):
         try:
             if args.action in ("push-gitea", "review-gitea", "gitea-receipt"):
@@ -137,6 +145,8 @@ def main():
                         result = forge.execute(
                             local, args.approve, getattr(args, "publication", None)
                         )
+            elif args.action == "restore-git":
+                result = restore(Path(args.repository).absolute(), args.run_id, args.approve)
             elif args.action == "git-receipt":
                 result = status(Path(args.repository).absolute(), args.operation)
             else:

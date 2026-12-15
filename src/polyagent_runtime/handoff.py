@@ -59,6 +59,24 @@ def _clean(root):
         ),
         "dirty_checkout",
     )
+    # The real index can consider different bytes clean when size and timestamps match.
+    # Compare against a fresh index as well. Never refresh or replace the owner's index.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": tmp + "/index"}
+        _git(root, "read-tree", "HEAD", env=env)
+        _check(
+            not _git(
+                root,
+                "-c",
+                "core.filemode=true",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                env=env,
+            ),
+            "dirty_checkout",
+        )
     _check(
         all(
             item.startswith(b"H ")

@@ -551,6 +551,19 @@ The command rechecks the session revision, original Git blobs and local checkout
 
 If a reply is lost, repeat the same command with the original digest. An existing destination can only return a matching clean commit. On any conflict or hook failure, inspect both worktrees and the branch before doing further work. An incomplete checkout or a rejected or altered commit can remain for inspection. Keep unrelated edits. The command never resets a branch, removes a worktree or publishes anything.
 
+### Restore only the owner worktree
+
+Use the same trusted, exclusive checkout with a complete index and a filesystem that preserves Unix executable modes. Stop concurrent editors. Preserve the original baseline and branch. Keep a backup independent of the worktree. Inspect the linked directory, baseline, commit and reverse diff in private. Compare them with your original approval. A matching commit message alone proves no authority. This operation needs local Git authority only.
+
+```bash
+polyagent-runtime restore-git "$CHECKOUT" "$RUN_ID"
+polyagent-runtime restore-git "$CHECKOUT" "$RUN_ID" --approve "$RESTORE_DIGEST"
+```
+
+The second command checks for pending edits again, including ignored files in the linked worktree. It detaches that worktree at the baseline. It leaves the primary checkout, local branch, remote refs and review requests intact. Publish or open any intended review before detaching. Later publication requires the worktree to be back on the corresponding approved branch.
+
+After an interruption run the same approved command to inspect state. With an existing intent it cannot switch branches again. Check `current` against the baseline and `preserved` against the approved commit. For a refusal, a changed ref or an unconfirmed checkout, inspect both worktrees and the index before deciding how to recover. A switch interrupted during file writes can leave partial changes.
+
 ### Publish to a registered bare Git receiver
 
 This path transfers Git objects between two trusted, separately managed repositories on the same protected filesystem. It needs direct access to both. Use a dedicated private bare receiver with the same object format, a matching baseline branch, no object alternates and no external writers to the receipt namespace. The operator must be allowed to install objects and create refs directly. This uses Git pack transfer and ref transactions. It does not implement hosted branch protection or run receive-pack hooks. Do not point it at a hosted repository's backing store. Keep these repositories off mirrors that publish private refs.
