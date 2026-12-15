@@ -653,11 +653,21 @@ class Store:
             self._append(db, run, "run.queued", request)
             return run["id"]
 
+    @contextmanager
+    def _observe_run(self, owner, run_id):
+        # A row lock here would hide a queued run from SKIP LOCKED workers.
+        # Read status, events and receipts from one owner-scoped snapshot.
+        with self._transaction("api") as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            _scope(db, owner)
+            run = db.execute("SELECT * FROM runs WHERE id=%s", (run_id,)).fetchone()
+            _require(run, "not_found")
+            yield db, run
+
     def run_workspace(self, owner: Owner, run_id: str) -> dict:
         """Export the revision produced by this run, even after a later upload."""
         _require(self.workspace_image, "workspace_disabled")
-        with self._transaction("api", owner) as db:
-            run = _run(db, run_id)
+        with self._observe_run(owner, run_id) as (db, run):
             _require(run["status"] in ("succeeded", "failed", "cancelled"), "conflict")
             request = _event(db, run, "run.queued")
             _require(run["workspace_image"] and "input_revision" in request, "not_found")
@@ -676,8 +686,7 @@ class Store:
             }
 
     def get_run(self, owner: Owner, run_id: str) -> dict:
-        with self._transaction("api", owner) as db:
-            run = _run(db, run_id)
+        with self._observe_run(owner, run_id) as (db, run):
             success = _event(db, run, "run.succeeded")
             failure = _event(db, run, "run.failed")
             outstanding = db.execute(
@@ -708,8 +717,7 @@ class Store:
 
     def events(self, owner: Owner, run_id: str, after: int = 0) -> list[dict]:
         _require(type(after) is int and 0 <= after < 2**63)
-        with self._transaction("api", owner) as db:
-            _run(db, run_id)
+        with self._observe_run(owner, run_id) as (db, _):
             return db.execute(
                 """SELECT id, session_id, run_id, seq, kind, data, actor, generation,
                           policy_version, schema_version, created_at::text AS created_at

@@ -706,3 +706,33 @@ def test_late_usage_cannot_leave_an_unaffordable_approval(store, owner, late_tok
         events = [e["kind"] for e in store.events(owner, run)]
         assert events[-2:] == ["limit.exceeded", "run.failed"]
         assert "approval.granted" not in events
+
+
+@pytest.mark.parametrize("view", ["events", "get_run"])
+def test_observer_does_not_hide_ready_run_from_worker(store, owner, monkeypatch, view):
+    sid = store.create_session(owner)
+    run = store.enqueue(owner, sid, "observe", "test", "agent")
+    reader = Store(store.dsn)
+
+    @contextmanager
+    def concurrent(*args, **kwargs):
+        with store._transaction(*args, **kwargs) as db:
+            yield db
+            # Keep the actual reader transaction open while another connection
+            # claims the run and commits a result.
+            job = store.claim("concurrent", 60, "agent")
+            assert job and job["id"] == run
+            store.finish(run, job["generation"], "answer", 0)
+            row = db.execute("SELECT status FROM runs WHERE id=%s", (run,)).fetchone()
+            assert row["status"] == "queued"
+
+    monkeypatch.setattr(reader, "_transaction", concurrent)
+    snapshot = getattr(reader, view)(owner, run)
+    if view == "events":
+        assert [r["kind"] for r in snapshot] == ["run.queued"]
+        assert store.events(owner, run, snapshot[0]["seq"])[-1]["kind"] == "run.succeeded"
+    else:
+        assert snapshot["status"] == "queued" and snapshot["result"] is None
+        assert store.get_run(owner, run)["result"] == "answer"
+    with pytest.raises(StorageError, match="not_found"):
+        getattr(store, view)((owner[0], "other"), run)
