@@ -404,6 +404,46 @@ Errors include 401 for missing or invalid authentication, 403 for insufficient a
 
 ## Model gateway
 
+### Govern model and tool calls
+
+Upgrade every service together. Stop earlier workers and run `migrate` as the database owner. A database with no policy retains its original single-route behaviour for synthetic use. Install a policy before admitting governed work. Installation applies to every owner in that database. Service roles can read the policy and cannot install one. Keep keys, raw samples and confidential marker values out of this file.
+
+Use the [keyed gateway](#model-gateway) with the supplied static LiteLLM configuration. Run `polyagent-runtime inspect-deployment` with the worker's model settings. Independently verify the proxy address, its single alias, deployment ID, upstream URL and served profile against the approved deployment. Copy those five fields into a target and set `external` from the operator's inventory. An offline policy rejects external targets. Never enroll a changed route solely because the proxy lists it.
+
+This example denies model transmission after an internal read. Replace the example deployment and identities before installation.
+
+```json
+{
+  "network": "offline",
+  "targets": {
+    "site": {
+      "url": "http://proxy:4000/v1", "model": "local-model",
+      "deployment": "0000000000000000000000000000000000000000000000000000000000000000",
+      "upstream": "http://inference:8000/v1", "profile": "example-chat",
+      "external": false
+    }
+  },
+  "subjects": [
+    {"tenant":"team","user":"sam","id":"writer","purpose":"support","initial":"ordinary","access":["ordinary","internal"]},
+    {"tenant":"team","user":"sam","id":"reviewer","purpose":"support","initial":"ordinary","access":["ordinary","internal"],"approve":true}
+  ],
+  "classes": {
+    "ordinary":{"purposes":["support"],"targets":["site"],"tools":["read_document","ask_user"]},
+    "internal":{"purposes":["support"],"targets":[],"tools":[]}
+  },
+  "legacy": "internal", "workspace": "internal",
+  "documents": {"/memories/note.txt":"internal"},
+  "results": {"read_document":"ordinary","ask_user":"ordinary"},
+  "markers": {"RESTRICTED-EXAMPLE":"internal"}
+}
+```
+
+With the database owner's `DATABASE_URL`, run `polyagent-runtime install-policy rules.json --if-version 0`. Keep the printed version. To replace the policy, pass the latest version instead of zero. A stale write fails. Restore previous rules by installing a new version. Review all pending work before rotation. A pending approval cannot authorize new effects under a later policy. Reject or cancel it and review a new proposal. Check the event history and reconcile uncertain outcomes before resubmitting any operation.
+
+Set `initial` conservatively for unverified input, including pasted text. Literal markers add restrictions and cannot identify all sensitive content. Assign a class to each allowed result type and each readable document path. The same path classification applies across owners in this database. Unclassified resources and omitted permissions fail closed. Existing session history acquires `legacy`. The operator can narrow allowed targets and tools for any class. Removing a class or source can block an entire dependent session. Keep a class identifier stable for the life of the data.
+
+Inspect `policy.model` in the run events for the policy version, actor, purpose, labels, matched deployment, exposed definitions and decision. Check `model_usage` separately for charged requests. A denied destination can mean that the proxy record was unavailable, changed or disallowed. Check the approved deployment before retrying. For the limits of enforcement see [model authorization](ARCHITECTURE.md#model-authorization).
+
 The `local` and `agent` modes reach a model only through a keyed LiteLLM proxy in front of the [inference service](https://github.com/mememade-github/polyagent-inference/tree/d944578a7465524eb61074b809f7feec0462e4d1). Start the inference service with a text profile such as `example-chat` and note its base URL, which ends in `/v1`. Its model listing must contain the profile name.
 
 Run the proxy with the [proxy configuration](deploy/litellm.yaml) in a separate environment without database or user credentials. Review the proxy distribution and terms, including enterprise extras, before using it. The example has a single local destination.

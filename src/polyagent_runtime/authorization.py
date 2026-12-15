@@ -1,0 +1,197 @@
+"""Operator-owned classifications. Only the intersection of current grants can be used."""
+
+import json
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from . import desktop
+from . import workspace as ws
+from .gateway import _endpoint
+
+Name = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
+TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user"}
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Target(Record):
+    url: str
+    model: str = Field(min_length=1, max_length=128)
+    deployment: str = Field(pattern="^[0-9a-f]{64}$")
+    upstream: str
+    profile: str = Field(min_length=1, max_length=256)
+    external: bool
+
+
+class Subject(Record):
+    tenant: Name
+    user: Name
+    id: Name
+    purpose: Name
+    initial: Name
+    access: list[Name]
+    approve: bool = False
+
+
+class Class(Record):
+    purposes: list[Name]
+    targets: list[Name]
+    tools: list[Name]
+
+
+class Rules(Record):
+    network: Literal["offline", "hybrid"]
+    subjects: list[Subject]
+    targets: dict[Name, Target]
+    classes: dict[Name, Class]
+    legacy: Name
+    workspace: Name
+    documents: dict[str, Name]
+    results: dict[Name, Name]
+    markers: dict[Annotated[str, Field(min_length=1, max_length=256)], Name] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def coherent(self):
+        labels = {
+            self.legacy,
+            self.workspace,
+            *self.documents.values(),
+            *self.results.values(),
+            *self.markers.values(),
+        }
+        if len({(s.tenant, s.user, s.id) for s in self.subjects}) != len(self.subjects):
+            raise ValueError("duplicate_subject")
+        for s in self.subjects:
+            if s.initial not in s.access:
+                raise ValueError("missing_clearance")
+            labels.update(s.access)
+        if not labels <= self.classes.keys() or not self.results.keys() <= TOOLS:
+            raise ValueError("unknown_source")
+        if len({(t.url, t.model) for t in self.targets.values()}) != len(self.targets):
+            raise ValueError("ambiguous_destination")
+        for target in self.targets.values():
+            if (
+                str(_endpoint(target.url)) != target.url
+                or str(_endpoint(target.upstream)) != target.upstream
+                or (self.network == "offline" and target.external)
+            ):
+                raise ValueError("invalid_destination")
+        for item in self.classes.values():
+            if (
+                not set(item.targets) <= self.targets.keys()
+                or not set(item.tools) <= self.results.keys()
+            ):
+                raise ValueError("unknown_permission")
+        return self
+
+    def subject(self, owner, actor):
+        return next(
+            (s for s in self.subjects if (s.tenant, s.user) == owner and s.id == actor), None
+        )
+
+    def classify(self, data):
+        labels = set()
+
+        def visit(value):
+            if isinstance(value, str):
+                for marker, label in self.markers.items():
+                    # Corrections echo parsed arguments as a nested JSON string.
+                    if marker in value or json.dumps(marker)[1:-1] in value:
+                        labels.add(label)
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    visit(key)
+                    visit(item)
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item)
+
+        visit(data)
+        return labels
+
+    def eligible(self, subject, labels):
+        if (
+            not labels
+            or not subject
+            or not labels <= set(subject.access)
+            or not labels <= self.classes.keys()
+        ):
+            return None
+        targets = set(self.targets)
+        tools = set(TOOLS)
+        for label in labels:
+            if subject.purpose not in self.classes[label].purposes:
+                return None
+            targets.intersection_update(self.classes[label].targets)
+            tools.intersection_update(self.classes[label].tools)
+        return targets, tools
+
+    def resolve(self, destination):
+        return next(
+            (
+                key
+                for key, t in self.targets.items()
+                if t.model_dump(exclude={"external"}) == destination
+            ),
+            None,
+        )
+
+
+def current(db):
+    db.execute("SELECT pg_advisory_xact_lock_shared(hashtext('polyagent.policy'))")
+    row = db.execute(
+        "SELECT version,body FROM model_policies ORDER BY version DESC LIMIT 1"
+    ).fetchone()
+    return (row["version"], Rules.model_validate(row["body"])) if row else (0, None)
+
+
+def provenance(db, rules, session):
+    row = db.execute("SELECT seq,handling,origins FROM sessions WHERE id=%s", (session,)).fetchone()
+    labels = set(row["handling"] or [])
+    sources = set(row["origins"])
+    if row["handling"] is None and row["seq"]:
+        sources.add("@legacy")
+    for source in sources:
+        if source == "@legacy":
+            labels.add(rules.legacy)
+        elif source == "@workspace":
+            labels.add(rules.workspace)
+        else:
+            mapping = rules.documents if source.startswith("/") else rules.results
+            # Outside the Name alphabet. Deny until an operator restores the source.
+            labels.add(mapping.get(source, "!unknown"))
+    return labels, sources
+
+
+def remember(db, session, labels, sources=()):
+    # Merge under the row lock so simultaneous references cannot drop a label.
+    db.execute(
+        """UPDATE sessions SET handling=ARRAY(
+            SELECT DISTINCT label FROM unnest(coalesce(handling,'{}') || %s::text[]) AS label ORDER BY label),
+            origins=ARRAY(SELECT DISTINCT item FROM unnest(origins || %s::text[]) AS item ORDER BY item)
+            WHERE id=%s""",
+        (sorted(labels - {"!unknown"}), sorted(sources), session),
+    )
+
+
+def inherit(db, source, session):
+    _, rules = current(db)
+    if rules:
+        remember(db, session, *provenance(db, rules, source))
+
+
+def context(db, rules, run, actor, data):
+    subject = rules.subject((run["tenant_id"], run["user_id"]), actor)
+    labels, origins = provenance(db, rules, run["session_id"])
+    labels.update(rules.classify(data))
+    if subject:
+        labels.add(subject.initial)
+    if run["workspace_image"]:
+        labels.add(rules.workspace)
+        origins.add("@workspace")
+    return subject, labels, origins, rules.eligible(subject, labels)

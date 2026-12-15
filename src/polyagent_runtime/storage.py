@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import artifacts, collection, desktop, uploads
+from . import artifacts, authorization, collection, desktop, uploads
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -211,8 +211,45 @@ def _approval(db, run):
         "call": data["call"],
         "step": data.get("step", 1),
         "effect": data.get("effect", "read"),
-        **{k: data[k] for k in ("replaces", "by", "basis") if k in data},
+        **{k: data[k] for k in ("replaces", "by", "basis", "authority") if k in data},
         "expires_at": row["expires_at"].isoformat(),
+    }
+
+
+def _tool_authority(db, run, call, *, prior=None, reviewer=None):
+    """Approval readers can see the bound actor without seeing the prompt."""
+    version, rules = authorization.current(db)
+    if not rules:
+        return {}
+    if prior:
+        evidence = prior.get("authority", {})
+        _require(evidence.get("version") == version, "policy_changed")
+        actor = evidence["subject"]
+    else:
+        actor = _event(db, run, "run.queued").get("recipient")
+    subject, labels, _, permissions = authorization.context(db, rules, run, actor, call)
+    name = call["name"]
+    _require(permissions and name in permissions[1], "policy_tool")
+    results = {rules.results[name]}
+    if name == "read_document":
+        label = rules.documents.get(call["path"])
+        _require(label, "policy_source")
+        results.add(label)
+    _require(rules.eligible(subject, labels | results), "policy_access")
+    if reviewer:
+        person = rules.subject((run["tenant_id"], run["user_id"]), reviewer)
+        _require(
+            person and person.approve and rules.eligible(person, labels | results),
+            "policy_reviewer",
+        )
+    return {
+        "authority": {
+            "version": version,
+            "subject": actor,
+            "purpose": subject.purpose,
+            "labels": sorted(labels),
+            "results": sorted(results),
+        }
     }
 
 
@@ -698,6 +735,18 @@ class Store:
             == len(devices)
         )
 
+    def install_policy(self, rules: authorization.Rules, expected: int) -> int:
+        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+            db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
+            db.execute("SELECT pg_advisory_xact_lock(hashtext('polyagent.policy'))")
+            version, _ = authorization.current(db)
+            _require(version == expected, "policy_changed")
+            db.execute(
+                "INSERT INTO model_policies(version,body) VALUES(%s,%s)",
+                (version + 1, Jsonb(rules.model_dump())),
+            )
+            return version + 1
+
     def migrate(self) -> None:
         with psycopg.connect(self.dsn, row_factory=dict_row) as db:
             db.execute("SELECT pg_advisory_xact_lock(hashtext('polyagent.schema'))")
@@ -727,8 +776,9 @@ class Store:
         roles = (("api", "approver") if api else ()) + (("worker",) if worker else ())
         for role in roles:
             with self._transaction(role) as db:
+                db.execute("SELECT version,body FROM model_policies LIMIT 0")
                 db.execute(
-                    "SELECT s.seq, s.opening, r.status, e.schema_version, a.digest, m.version "
+                    "SELECT s.seq, s.opening, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version "
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
                 if role == "api":
@@ -942,6 +992,7 @@ class Store:
                     provenance.check(source["files"])
             except (ws.WorkspaceError, SnapshotError, ValidationError):
                 raise StorageError("conflict") from None
+            authorization.inherit(db, run["session_id"], session)
             _publish(db, owner, session, source["files"], 0, provenance)
             return db.execute(
                 """INSERT INTO workspace_branches
@@ -992,6 +1043,31 @@ class Store:
             return _document(db, path, body=True)
 
     def _append(self, db, run, kind, data):
+        if kind in (
+            "tool.completed",
+            "run.succeeded",
+            "answer.deferred",
+            "input.answered",
+            "task.reviewed",
+        ):
+            _, rules = authorization.current(db)
+            if rules:
+                labels, origins = authorization.provenance(db, rules, run["session_id"])
+                labels.update(rules.classify(data))
+                if kind == "tool.completed":
+                    proposal = _approval(db, run)
+                    evidence = proposal.get("authority")
+                    if evidence:
+                        labels.update(evidence["labels"])
+                        labels.update(evidence["results"])
+                        call = proposal["call"]
+                        origins.add(call["name"])
+                        if call["name"] == "read_document":
+                            origins.add(call["path"])
+                    else:
+                        labels.add(rules.legacy)
+                        origins.add("@legacy")
+                authorization.remember(db, run["session_id"], labels, origins)
         # Compare the session cursor with the actual log, even on the first
         # event of a new run. A failed insert also rolls back this increment.
         row = db.execute(
@@ -1435,6 +1511,21 @@ class Store:
                     request.get("desktop", {}).get("binding"),
                 ),
             ).fetchone()
+            _, rules = authorization.current(db)
+            if rules:
+                if parent:
+                    authorization.inherit(db, parent, session_id)
+                for prior in request.get("prerequisites", {}).values():
+                    source = db.execute(
+                        "SELECT session_id FROM runs WHERE id=%s", (prior["run_id"],)
+                    ).fetchone()
+                    authorization.inherit(db, source["session_id"], session_id)
+                files = _snapshot(db, session_id)["files"] if workspace else {}
+                _, labels, origins, permissions = authorization.context(
+                    db, rules, run, recipient, [request, files]
+                )
+                _require(permissions, "policy_access")
+                authorization.remember(db, session_id, labels, origins)
             self._append(db, run, "run.queued", request)
             return run["id"]
 
@@ -2040,37 +2131,95 @@ class Store:
 
     def reserve(self, run_id: str, generation: int) -> int:
         with self._leased(run_id, generation, boundary=True) as (db, run):
-            ordinal = _capacity(db, run)
-            if run["followup"]:
-                db.execute("UPDATE runs SET followup=false WHERE id=%s", (run_id,))
-            db.execute(
-                """INSERT INTO model_attempts
-                   (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                (
-                    run_id,
-                    run["session_id"],
-                    run["tenant_id"],
-                    run["user_id"],
-                    generation,
-                    ordinal,
-                    REQUEST_TOKENS,
-                ),
-            )
-            return ordinal
+            return self._reserve(db, run)
+
+    def _reserve(self, db, run):
+        run_id, generation = run["id"], run["generation"]
+        ordinal = _capacity(db, run)
+        if run["followup"]:
+            db.execute("UPDATE runs SET followup=false WHERE id=%s", (run_id,))
+        db.execute(
+            """INSERT INTO model_attempts
+               (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                run_id,
+                run["session_id"],
+                run["tenant_id"],
+                run["user_id"],
+                generation,
+                ordinal,
+                REQUEST_TOKENS,
+            ),
+        )
+        return ordinal
 
     def dispatch(self, run_id: str, generation: int, ordinal: int) -> None:
-        """Check authority immediately before the only send this attempt permits."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
-            _capacity(db, run, additional=0)
-            changed = db.execute(
-                """UPDATE model_attempts SET dispatch_at=clock_timestamp()
-                   WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NULL""",
-                (run_id, generation, ordinal),
-            )
-            _require(changed.rowcount == 1, "conflict")
+            _require(not authorization.current(db)[1], "policy_required")
+            self._dispatch(db, run, ordinal)
 
-    def settle(self, run_id: str, generation: int, ordinal: int, tokens: int | None) -> None:
+    def _dispatch(self, db, run, ordinal):
+        run_id, generation = run["id"], run["generation"]
+        _capacity(db, run, additional=0)
+        changed = db.execute(
+            """UPDATE model_attempts SET dispatch_at=clock_timestamp()
+               WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NULL""",
+            (run_id, generation, ordinal),
+        )
+        _require(changed.rowcount == 1, "conflict")
+
+    def governed(self):
+        # A policy may arrive before begin_model. The missing deployment then
+        # denies that request. No probe holds a transaction open.
+        with self._transaction("worker") as db:
+            return bool(db.execute("SELECT 1 FROM model_policies LIMIT 1").fetchone())
+
+    def begin_model(self, run_id, generation, destination, messages, names):
+        """Take a single policy snapshot for admission, audit and cost reservation."""
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            version, rules = authorization.current(db)
+            reason = None
+            if rules:
+                request = _event(db, run, "run.queued")
+                actor = request.get("recipient")
+                subject, labels, origins, permissions = authorization.context(
+                    db, rules, run, actor, [request, messages]
+                )
+                authorization.remember(db, run["session_id"], labels, origins)
+                target = rules.resolve(destination)
+                permitted = names & permissions[1] if permissions else set()
+                if not permissions:
+                    reason = "policy_access"
+                elif target not in permissions[0]:
+                    reason = "policy_destination"
+                elif names and not permitted:
+                    reason = "policy_tools"
+                self._append(
+                    db,
+                    run,
+                    "policy.model",
+                    {
+                        "version": version,
+                        "subject": actor,
+                        "purpose": subject.purpose if subject else None,
+                        "labels": sorted(labels),
+                        "target": target,
+                        "deployment": rules.targets[target].deployment if target else None,
+                        "tools": sorted(permitted) if not reason else [],
+                        "decision": reason or "allowed",
+                    },
+                )
+                names = permitted
+            if not reason:
+                ordinal = self._reserve(db, run)
+                self._dispatch(db, run, ordinal)
+                return ordinal, version, names
+        raise StorageError(reason)
+
+    def settle(
+        self, run_id: str, generation: int, ordinal: int, tokens: int | None, *, policy_version=None
+    ) -> None:
         """A delayed report may settle its own reservation, never advance the run."""
         _usage(tokens, False)
         with self._transaction("worker") as db:
@@ -2110,6 +2259,8 @@ class Store:
                 ):
                     continue
                 self._recheck_wait(db, pending)
+            stale = policy_version is not None and authorization.current(db)[0] != policy_version
+        _require(not stale, "policy_changed")
 
     def _recheck_wait(self, db, pending):
         # An earlier approval expiry is handled by the ordinary expiry flow.
@@ -2313,6 +2464,7 @@ class Store:
             # Usage and attempts sit outside the call, so the digest does not cover them.
             data = {
                 **row,
+                **_tool_authority(db, run, call),
                 "call": call,
                 "step": step,
                 "effect": effect,
@@ -2356,6 +2508,7 @@ class Store:
                 "conflict",
             )
             _capacity(db, run)
+            _tool_authority(db, run, current["call"], prior=current)
             self._append(db, {**run, "worker": by}, "input.answered", data)
             db.execute("UPDATE runs SET status='queued' WHERE id=%s", (run["id"],))
             _require(_time_remaining(db, run), "time_limit")
@@ -2378,6 +2531,7 @@ class Store:
                 (run_id, current["id"]),
             ).fetchone()["data"]
             _require(reply["by"] == request["recipient"], "conflict")
+            _tool_authority(db, run, call, prior=current)
             _capacity(db, run)
             receipt = _receipt(db, run, current)
             if receipt:
@@ -2453,6 +2607,7 @@ class Store:
                     "conflict",
                 )
             _task_scope(db, run, _event(db, run, "run.queued"), call)
+            authority = _tool_authority(db, run, call, prior=current, reviewer=by)
             db.execute("SET LOCAL ROLE polyagent_approver")
             new = db.execute(
                 """INSERT INTO approvals(run_id,session_id,tenant_id,user_id,digest,expires_at)
@@ -2463,6 +2618,7 @@ class Store:
             _require(new, "expired")
             revision = {
                 **new,
+                **authority,
                 "call": call,
                 "effect": current["effect"],
                 "step": current["step"],
@@ -2515,6 +2671,7 @@ class Store:
                 decision = "approval.expired"
             elif approve:
                 call = approval["call"]
+                _tool_authority(db, run, call, prior=approval, reviewer=by)
                 if call["name"] in desktop.TOOLS:
                     # The approver can read the bound proposal but not the run's prompt or tool results.
                     device = self._registered(run, call["display"])
@@ -2602,6 +2759,7 @@ class Store:
             _require(
                 approval and call == approval["call"] and call["name"] in desktop.TOOLS, "conflict"
             )
+            _tool_authority(db, run, call, prior=approval)
             spec = _event(db, run, "run.queued")
             device = self._device(run, spec)
             if receipt := _receipt(db, run, approval):
@@ -2634,6 +2792,7 @@ class Store:
             if receipt := _receipt(db, run, approval):
                 return receipt["result"]
             if not started:
+                _tool_authority(db, run, call, prior=approval)
                 _require(not _expired(db, approval), "expired")
             request = {
                 "scope": device.scope(),
@@ -2676,6 +2835,7 @@ class Store:
             receipt = _receipt(db, run, approved)
             if receipt:
                 return receipt["result"]
+            _tool_authority(db, run, call, prior=approved)
             # Never fetch a newer revision into the worker, even to reject it.
             result = db.execute(
                 """SELECT content, version FROM memories
@@ -3232,6 +3392,7 @@ class Store:
                 (run_id, call["id"]),
             ).fetchone()
             _require(not started, "command_unresolved")
+            _tool_authority(db, run, call, prior=approved)
             _capacity(db, run)
             _require(not _expired(db, approved), "expired")
             raw = {key: call[key] for key in ("id", "name", "args", "policy")}
@@ -3274,6 +3435,7 @@ class Store:
         def dispatch(container, daemon):
             with self._leased(run_id, generation, boundary=True) as (db, run):
                 _require(_approved(db, run) == approved, "conflict")
+                _tool_authority(db, run, call, prior=approved)
                 snapshot = _snapshot(db, run["session_id"], body=False)
                 _require(
                     snapshot["version"] == call["version"]
@@ -3309,14 +3471,16 @@ class Store:
             return released
 
         def active():
-            with self._leased(run_id, generation):
-                pass
+            with self._leased(run_id, generation) as (db, run):
+                _tool_authority(db, run, call, prior=approved)
 
         @contextmanager
         def control_guard(control):
             # The controller calls back only when its pipe is writable. Keep
             # the same run lock used by cancellation and revocation through handoff.
             with self._leased(run_id, generation) as (db, run):
+                if control["action"] != "stop":
+                    _tool_authority(db, run, call, prior=approved)
                 if control["action"] not in ("probe", "preview"):
                     allowed = control["action"] == "stop" or not _pause(db, run)
                     if not allowed:

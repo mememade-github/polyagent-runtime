@@ -64,6 +64,8 @@ def command():
     [
         (None, "passed"),
         ("handoff", "passed"),
+        ("policy", "passed"),
+        ("policy_without_receipt", "unverified_effects"),
         ("wrong_handoff", "unverified_effects"),
         ("no_handoff", "unverified_effects"),
         ("cancel_before_handoff", "wrong_status"),
@@ -100,6 +102,12 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
             }
         )
     )
+    if fault in ("policy", "policy_without_receipt"):
+        if fault == "policy_without_receipt":
+            assert events.pop(-2)[0] == "tool.completed"
+        decision = ("policy.model", {"version": 1, "decision": "allowed"})
+        events.insert(1, decision)
+        events.insert(-1, decision)
     if fault in ("handoff", "wrong_handoff"):
         events[2][1]["background"] = True
         events.insert(

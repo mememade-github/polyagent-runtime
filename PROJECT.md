@@ -10,6 +10,7 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 | [Workstation](REFERENCE.md#single-user-workstation) | A single owner, separately approved file selections, fresh session-only workspaces and exclusive text output on Linux |
 | [Workstation transfer](REFERENCE.md#transfer-a-workstation-run) | Seals one successful session, transfers selected synthetic files and event labels to a paired server and reconciles a lost admission receipt |
 | [Arrival review](REFERENCE.md#review-an-arrival-on-another-client) | An owner summary and separate expiring, revocable selections of the answer, history and files for a named reviewer |
+| [Model authorization](REFERENCE.md#govern-model-and-tool-calls) | Operator-installed input and result classifications, session inheritance, per-request deployment and tool restrictions, approval rechecks |
 | [Worker](src/polyagent_runtime/runner.py) | Claims of runs in its own mode, lease checks, dispatch and terminal results |
 | [Harness](src/polyagent_runtime/harness.py) | Deep Agents with a restricted tool surface. A versioned read waits for approval and can resume on another worker. The pinned inference service rejects the tool definition in `agent` mode. |
 | [Gateway](src/polyagent_runtime/gateway.py) | One model alias behind a keyed LiteLLM proxy, streaming Chat Completions with at most one strict tool call, response validation and the token totals each response reports |

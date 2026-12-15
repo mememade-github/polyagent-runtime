@@ -323,7 +323,13 @@ def _compare(client, port, token, row, task):
     # Rejection is itself a decision. Other terminal events may follow
     # a complete sequence of effects, even if the final model response failed.
     end_index = len(events) if terminal["kind"] == "approval.rejected" else len(events) - 1
-    stream = (event for event in events[1:end_index] if event["kind"] != "run.claimed")
+    # Keep decisions in the evidence digest. They cannot substitute for a
+    # proposal, approval, dispatch or receipt in the ordered effect chain.
+    stream = (
+        event
+        for event in events[1:end_index]
+        if event["kind"] not in ("run.claimed", "policy.model")
+    )
     seen = set()
     try:
         previous = None

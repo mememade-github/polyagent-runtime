@@ -446,6 +446,35 @@ class Gateway:
         if not any(m.get("id") == self.model for m in models):
             raise GatewayError("model_unavailable")
 
+    def deployment(self):
+        """Read the single static LiteLLM deployment, without forwarding input."""
+        data = _object(self._request("model/info")).get("data")
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+            raise GatewayError("invalid_deployment")
+        row = data[0]
+        params = row.get("litellm_params")
+        info = row.get("model_info")
+        if (
+            row.get("model_name") != self.model
+            or not isinstance(params, dict)
+            or not isinstance(info, dict)
+            or info.get("db_model") is not False
+            or params.get("custom_llm_provider") != "openai"
+            or params.get("num_retries") != 0
+            or not isinstance(info.get("id"), str)
+            or not re.fullmatch("[0-9a-f]{64}", info["id"])
+            or not isinstance(params.get("model"), str)
+            or not params["model"].strip()
+            or not isinstance(params.get("api_base"), str)
+        ):
+            raise GatewayError("invalid_deployment")
+        return {
+            **self.destination,
+            "deployment": info["id"],
+            "upstream": str(_endpoint(params["api_base"])),
+            "profile": params["model"],
+        }
+
     def complete(
         self,
         messages: list[dict],
@@ -453,6 +482,7 @@ class Gateway:
         max_tokens: int,
         tools: list[dict] | None = None,
         tool_choice: str | None = None,
+        deployment: str | None = None,
     ) -> Completion:
         """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -463,7 +493,7 @@ class Gateway:
             raise GatewayError("invalid_messages")
         request = {
             "messages": messages,
-            "model": self.model,
+            "model": deployment if deployment is not None else self.model,
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": max_tokens,

@@ -33,6 +33,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 -- Only a submission that opens a session reserves an owner-wide key.
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS opening text;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS handling text[];
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS origins text[] NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS model_policies (
+    version bigint PRIMARY KEY CHECK (version > 0),
+    body jsonb NOT NULL
+);
+GRANT SELECT ON model_policies TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT UPDATE(handling, origins) ON sessions TO polyagent_api, polyagent_worker;
+
 CREATE UNIQUE INDEX IF NOT EXISTS session_opening
     ON sessions(tenant_id,user_id,opening);
 
@@ -632,7 +641,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
             'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld', 'terminal.cell',
-            'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'policy.model', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))

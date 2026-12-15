@@ -102,6 +102,10 @@ class FakeInference:
                 return False
 
             def do_GET(self):
+                if self.path == "/v1/model/info" and hasattr(fake, "deployments"):
+                    if self.authorized():
+                        self.reply(200, {"data": fake.deployments})
+                    return
                 if self.path != "/v1/models":
                     return self.reply(404, {"error": {"message": "not found"}})
                 fake.model_auth.append("Authorization" in self.headers)

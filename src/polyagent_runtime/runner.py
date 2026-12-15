@@ -25,18 +25,45 @@ class _RunGateway:
         self.run, self.generation = run, generation
 
     def complete(self, *args, **kwargs):
-        ordinal = self.store.reserve(self.run, self.generation)
-        self.store.dispatch(self.run, self.generation, ordinal)
+        definitions = kwargs.get("tools") or []
+        destination = None
+        if self.store.governed():
+            try:
+                destination = self.gateway.deployment()
+            except GatewayError:
+                # An unverified route has no matching permission. Preserve a
+                # denial event with the current policy, without deployment data.
+                destination = None
+        ordinal, version, names = self.store.begin_model(
+            self.run,
+            self.generation,
+            destination,
+            args[0],
+            {d["function"]["name"] for d in definitions},
+        )
+        if version:
+            kwargs["deployment"] = destination["deployment"]
+        if version and definitions:
+            kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
         tokens = None
         try:
             response = self.gateway.complete(*args, **kwargs)
             tokens = response.usage_total
+            if version and response.call and response.call["name"] not in names:
+                raise GatewayError("policy_tool", tokens)
             return response
         except GatewayError as exc:
             tokens = exc.usage
             raise
         finally:
-            self.store.settle(self.run, self.generation, ordinal, tokens)
+            try:
+                self.store.settle(
+                    self.run, self.generation, ordinal, tokens, policy_version=version
+                )
+            except StorageError as exc:
+                if str(exc) == "policy_changed":
+                    raise GatewayError("policy_changed", tokens) from None
+                raise
 
 
 class Worker:

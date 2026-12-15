@@ -16,6 +16,7 @@ import uvicorn
 from pydantic import TypeAdapter
 
 from .api import Principal, Submission, create_app, unique_fields
+from .authorization import Rules
 from .desktop import Device
 from .evaluation import evaluate
 from .executor import Executor
@@ -74,6 +75,10 @@ def main():
         "--summary", action="store_true", help="Read only status and the link for a transferred run"
     )
     commands.add_parser("migrate")
+    commands.add_parser("inspect-deployment")
+    policy = commands.add_parser("install-policy")
+    policy.add_argument("file", type=Path)
+    policy.add_argument("--if-version", type=int, required=True)
     commands.add_parser("once")
     commands.add_parser("work")
     supervisor = commands.add_parser(
@@ -420,6 +425,13 @@ def main():
         return
 
     try:
+        if args.action == "inspect-deployment":
+            _, gateway = route()
+            if not gateway:
+                raise SystemExit("Select a model route")
+            gateway.check()
+            print(json.dumps(gateway.deployment()))
+            return
         image = os.getenv("RUNTIME_KVM_IMAGE")
         browser = os.getenv("RUNTIME_KVM_BROWSER", "0")
         if browser not in ("0", "1") or (browser == "1" and not image):
@@ -432,6 +444,17 @@ def main():
         )
         if args.action == "migrate":
             store.migrate()
+            return
+        if args.action == "install-policy":
+            try:
+                rules = Rules.model_validate(
+                    json.loads(
+                        args.file.read_text(encoding="utf-8"), object_pairs_hook=unique_fields
+                    )
+                )
+            except (OSError, ValueError, RecursionError):
+                raise SystemExit("Invalid policy file") from None
+            print(store.install_policy(rules, args.if_version))
             return
         background = args.action == "supervise"
         mode, gateway = ("agent", None) if background else route()

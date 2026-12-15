@@ -310,6 +310,11 @@ def create_app(
             "conflict": 409,
             "recipient_mismatch": 403,
             "role_mismatch": 403,
+            "policy_access": 403,
+            "policy_tool": 403,
+            "policy_source": 403,
+            "policy_reviewer": 403,
+            "policy_changed": 409,
             "time_limit": 410,
             "expired": 410,
         }.get(str(exc), 422)
