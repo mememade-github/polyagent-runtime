@@ -24,6 +24,7 @@ from .grading import grade
 from .handoff import handoff, resolve
 from .publication import publish_git, status
 from .restoration import restore
+from .reversal import reverse
 from .runner import Worker
 from .storage import StorageError, Store
 from .submissions import Receiver
@@ -87,6 +88,13 @@ def main():
     rollback.add_argument("repository")
     rollback.add_argument("run_id")
     rollback.add_argument("--approve")
+    for action in ("reverse-git", "reverse-gitea"):
+        inverse = commands.add_parser(
+            action, help="Review or append an inverse commit to an unchanged publication"
+        )
+        inverse.add_argument("repository")
+        inverse.add_argument("publication")
+        inverse.add_argument("--approve")
     for action in ("git-receipt", "gitea-receipt"):
         receipt = commands.add_parser(action, help="Look up a Git operation without resubmitting")
         receipt.add_argument("repository")
@@ -133,18 +141,26 @@ def main():
         "review-gitea",
         "gitea-receipt",
         "restore-git",
+        "reverse-git",
+        "reverse-gitea",
     ):
         try:
-            if args.action in ("push-gitea", "review-gitea", "gitea-receipt"):
+            if args.action in ("push-gitea", "review-gitea", "gitea-receipt", "reverse-gitea"):
                 forge = Gitea(required("RUNTIME_GITEA_REPOSITORY"), required("RUNTIME_GITEA_TOKEN"))
                 with forge.api:
-                    if args.action == "gitea-receipt":
+                    if args.action == "reverse-gitea":
+                        result = reverse(
+                            Path(args.repository).absolute(), args.publication, args.approve, forge
+                        )
+                    elif args.action == "gitea-receipt":
                         result = forge.receipt(Path(args.repository).absolute(), args.operation)
                     else:
                         local = resolve(args, required("RUNTIME_REVIEW_TOKEN"))
                         result = forge.execute(
                             local, args.approve, getattr(args, "publication", None)
                         )
+            elif args.action == "reverse-git":
+                result = reverse(Path(args.repository).absolute(), args.publication, args.approve)
             elif args.action == "restore-git":
                 result = restore(Path(args.repository).absolute(), args.run_id, args.approve)
             elif args.action == "git-receipt":

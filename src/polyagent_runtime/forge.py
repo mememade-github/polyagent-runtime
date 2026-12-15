@@ -109,15 +109,21 @@ class Gitea:
         }
         return refs.get(item["base_ref"]), refs.get(item["ref"])
 
-    def send(self, root, item):
+    def send(self, root, item, *, expected=""):
         ref = item["ref"]
-        # The empty expectation makes Git reject *any* existing branch, even a fast-forward.
+        # Creation requires absence. A reversal may only append a direct child.
+        if expected:
+            _check(
+                _git(root, "show", "--no-patch", "--format=%P", item["commit"]).decode().strip()
+                == expected,
+                "unexpected_parent",
+            )
         self._transport(
             root,
             item["forge"],
             "push",
             "--porcelain",
-            f"--force-with-lease={ref}:",
+            f"--force-with-lease={ref}:{expected}",
             self.repository + ".git",
             item["commit"] + ":" + ref,
         )

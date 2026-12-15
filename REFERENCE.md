@@ -620,6 +620,19 @@ A push lookup checks current refs. It cannot prove which writer installed an ide
 
 For an isolated integration test set `RUNTIME_TEST_GITEA` to a trusted Gitea executable with PostgreSQL support and run `uv run --locked --group demo python -m pytest tests/test_forge.py` as an unprivileged user. The test uses loopback, two temporary accounts and a disposable database. It exercises Gitea 1.27.3. Without the executable the live case is skipped.
 
+### Reverse a published tree
+
+Use the owner checkout, protected private refs and the original publication digest. Keep the original receiver policy in force. Check the proposed inverse commit, author, date, project, parent, branch and diff. Check any effects of updating a review branch. Review the original grant and obtain a new decision. Use only the matching transport.
+
+```bash
+polyagent-runtime reverse-gitea "$CHECKOUT" "$PUSH_DIGEST"
+polyagent-runtime reverse-gitea "$CHECKOUT" "$PUSH_DIGEST" --approve "$INVERSE_DIGEST"
+```
+
+For a paired bare receiver use `reverse-git` with the `publish-git` digest instead. Both commands work independently of a local restore and the runtime API. Keep the entire approval value, including the proposal timestamp. The command appends a direct child with the baseline tree to the published branch. It never moves the primary checkout or the local branch.
+
+After a lost response, run the first command again without approval. An existing reservation makes the command query the receiver. If no reservation exists, it can only show a proposal. Inspect a moved or unknown result without resubmitting. Verify the parent, restored tree and current branch using a separate authorized checkout. Use actual Git objects to check file contents and modes. Check related reviews and downstream effects separately. A published inverse preserves history. It cannot retrieve copies, remove exposed secrets, cancel CI runs or undo a deployment.
+
 ### Required command outputs
 
 Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.

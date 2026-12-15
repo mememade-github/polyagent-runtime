@@ -36,11 +36,12 @@ def _ref(repo, name):
     return oid
 
 
-def _create(repo, checks, refs):
+def _create(repo, checks, refs, updates=None):
     transaction = [
         "start",
         *(f"verify {name} {oid}" for name, oid in checks.items()),
         *(f"create {name} {oid}" for name, oid in refs.items()),
+        *(f"update {name} {new} {old}" for name, (new, old) in (updates or {}).items()),
         "prepare",
         "commit",
     ]
