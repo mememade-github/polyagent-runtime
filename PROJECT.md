@@ -11,6 +11,7 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 | [Harness](src/polyagent_runtime/harness.py) | Deep Agents with a restricted tool surface. A versioned read waits for approval and can resume on another worker. The pinned inference service rejects the tool definition in `agent` mode. |
 | [Gateway](src/polyagent_runtime/gateway.py) | One model alias behind a keyed LiteLLM proxy, streaming Chat Completions with at most one strict tool call, response validation and the token totals each response reports |
 | [Storage](src/polyagent_runtime/storage.py) | PostgreSQL session events, queues, approvals and owner-scoped documents in [one schema](src/polyagent_runtime/schema.sql) |
+| [KVM executor](REFERENCE.md#disposable-kvm-executor) | A standalone Linux launcher for one temporary guest and a supplied file snapshot. The worker has no command route yet. |
 | [Tracing](src/polyagent_runtime/telemetry.py) | Optional OpenTelemetry spans at worker, model and tool boundaries |
 | [Image and stack](deploy/compose.yaml) | One CLI image and a single-host Compose stack with the database, migration, API, worker, proxy and optional Jaeger |
 | [Polyagent Inference](https://github.com/mememade-github/polyagent-inference) | Model downloads, profiles, engine lifecycle, inference optimizations and the local model HTTP service |

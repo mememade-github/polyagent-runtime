@@ -234,6 +234,23 @@ The worker has no health check. It checks its roles and the gateway at startup a
 
 With `--profile traces` before `up` and `RUNTIME_TRACE=otlp` in the environment file, Jaeger joins the stack. It keeps spans in memory until the container stops, and its UI is not published. Query `http://jaeger:16686/api/v3/traces` with the [parameters above](#local-traces) from a container on the stack's `app` network. `docker compose -f deploy/compose.yaml --env-file "$env_file" down` stops the stack and keeps the database volume.
 
+## Disposable KVM executor
+
+The [launcher](src/polyagent_runtime/executor.py) runs on a trusted Linux control host with a local Docker daemon, its CLI at `/usr/bin/docker`, x86-64 KVM, and access to the approved launcher image. Docker daemon access carries host privileges. Keep it away from the API and from every guest. Use a dedicated host with no unrelated tenants. The image gives QEMU just the KVM device, a read-only root, no network, a private temporary directory and bounded CPU, memory and process count. The guest has its own Linux kernel, one virtual CPU and 384 MiB of RAM. The launcher requires [KVM acceleration](https://www.qemu.org/docs/master/system/security.html) on the pc machine type. No emulation fallback is enabled.
+
+Build on a trusted, connected staging host. The base image is pinned. The Debian packages resolve at build time. Review and retain the resulting image ID and installed package versions before authorizing a build. Repeat qualification after rebuilding. Use the numeric group of the Docker host's KVM device, which can differ from the client host's group.
+
+```bash
+docker build -t runtime-guest:trial deploy/executor
+export RUNTIME_TEST_KVM_IMAGE="$(docker image inspect runtime-guest:trial --format '{{.Id}}')"
+export RUNTIME_TEST_KVM_GID="$(stat -c '%g' /dev/kvm)"
+uv run --locked python -m pytest -v tests/test_executor.py
+```
+
+The opt-in tests run synthetic Python and BusyBox commands, including a failing test and its repair. Check for skips. Separate cases change the inspected configuration of a stopped container to test refusal before boot. The launcher verifies the image, user, device, mounts, network and resource settings before starting the container. Only the trusted launcher sees Docker. The guest receives a bounded set of text files and one argument vector over standard input through the launcher's temporary boot archive. It runs as UID 10001 in `/work`, with a fixed environment and no inherited credentials. There are no host shares, package downloads, persistent guest files, graphical Python modules or network interfaces other than loopback.
+
+The result distinguishes launch failure, exit, signal and timeout. Each stream returns at most 8,192 bytes of UTF-8 text with a truncation flag. Invalid UTF-8 sequences and NUL bytes become replacement characters before truncation. The command has eight seconds of elapsed time, five CPU seconds per process and 96 MiB of address space per process. A guest program can report false information. Its output is untrusted and a zero exit code alone cannot establish a correct solution. The host returns the immutable launcher image ID and the hash of the input. If the control host is interrupted, inspect containers labelled `org.polyagent.executor=kvm` by their full IDs before reclaiming resources. A missing receipt cannot establish whether the command ran.
+
 ## Development container
 
 For the optional [coding environment](https://github.com/mememade-github/polyagent-devcontainer), copy `.devcontainer/.env.example` to a new `.devcontainer/.env` if absent. Use distinct project and container names for parallel workspaces. Path A uses VS Code's **Dev Containers: Reopen in Container**. Path B runs the following commands on the Docker host.

@@ -1,0 +1,152 @@
+"""Opt in to KVM on a dedicated Linux Docker host. No fallback to host execution."""
+
+import json
+import os
+from uuid import uuid4
+
+import pytest
+
+from polyagent_runtime.executor import ExecutionError, Executor, payload
+
+
+@pytest.fixture(scope="module")
+def executor():
+    image = os.getenv("RUNTIME_TEST_KVM_IMAGE")
+    if not image:
+        pytest.skip("RUNTIME_TEST_KVM_IMAGE requires the trusted KVM launcher image ID")
+    return Executor(image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+
+
+@pytest.mark.parametrize(
+    "name", ["../escape", "a/../../escape", ".git/config", "/etc/file", "a//b", "a\n"]
+)
+def test_job_rejects_paths_before_launch(name):
+    with pytest.raises(ExecutionError, match="invalid_job"):
+        payload({name: "data"}, ["true"])
+
+
+def test_job_rejects_unpinned_images_and_large_inputs():
+    with pytest.raises(ExecutionError, match="invalid_executor"):
+        Executor("example:latest", 123)
+    with pytest.raises(ExecutionError, match="job_too_large"):
+        payload({"data": "a" * 262144}, ["cat", "data"])
+
+
+def test_guest_denies_parent_data_and_network(executor, tmp_path, monkeypatch):
+    canary = uuid4().hex
+    private = tmp_path / "private"
+    private.write_text(canary)
+    monkeypatch.setenv("RUNTIME_GATEWAY_KEY", canary)
+    monkeypatch.setenv("DATABASE_URL", canary)
+    script = """
+import errno,json,os,platform,socket,sys
+import pathlib
+assert os.getuid()==10001
+assert 'RUNTIME_GATEWAY_KEY' not in os.environ and 'DATABASE_URL' not in os.environ
+for name in (sys.argv[1],'/run/docker.sock','/var/run/docker.sock','/dev/kvm','/job','/run/containerd/containerd.sock'):
+    try: pathlib.Path(name).read_bytes()
+    except FileNotFoundError: pass
+    else: raise AssertionError(name)
+for host in ('litellm','db'):
+    try: socket.getaddrinfo(host, 5432)
+    except socket.gaierror: pass
+    else: raise AssertionError(host)
+with socket.socket() as s:
+    s.settimeout(1)
+    assert s.connect_ex(('192.0.2.1', 5432)) == errno.ENETUNREACH
+print(json.dumps([platform.release(),os.getuid(),socket.if_nameindex()]))
+"""
+    result = executor.run({"probe.py": script}, ["python", "probe.py", str(private)])
+    assert result["status"] == "exited" and result["code"] == 0, result
+    assert canary not in json.dumps(result)
+    kernel, uid, interfaces = json.loads(result["stdout"])
+    assert kernel and uid == 10001 and interfaces == [[1, "lo"]]
+
+
+def test_guest_runs_a_failing_test_then_a_fix(executor):
+    test = """import unittest
+from arithmetic import add
+class Arithmetic(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(add(2,3),5)
+"""
+    files = {"test_math.py": test, "arithmetic.py": "def add(a,b): return a-b"}
+    command = ["python", "-m", "unittest", "-v"]
+    failed = executor.run(files, command)
+    assert failed["code"] == 1 and "AssertionError: -1 != 5" in failed["stderr"]
+    fixed = executor.run({**files, "arithmetic.py": "def add(a,b): return a+b"}, command)
+    assert fixed["code"] == 0 and "Ran 1 test" in fixed["stderr"]
+    assert fixed["input_sha256"] != failed["input_sha256"]
+    assert fixed["image"] == failed["image"] == executor.image
+
+
+def test_guest_is_disposable_and_streams_are_bounded(executor):
+    write = executor.run({}, ["python", "-c", "open('state','w').write('data'); print('x'*9000)"])
+    assert write["code"] == 0 and write["stdout_truncated"] and len(write["stdout"]) == 8192
+    check = executor.run({}, ["python", "-c", "import os;assert not os.path.exists('state')"])
+    assert check["code"] == 0
+    missing = executor.run({}, ["not-installed"])
+    assert missing["status"] == "launch_error" and missing["errno"] == 2
+
+
+def test_guest_timeout(executor):
+    result = executor.run({}, ["sleep", "60"])
+    assert result["status"] == "timeout" and result["code"] < 0
+
+
+@pytest.mark.parametrize(
+    "condition", ["socket", "network", "privileged", "gpu", "tmpfs", "mount", "volumes"]
+)
+def test_refuse_unsafe_inspection_before_boot(executor, monkeypatch, condition):
+    from polyagent_runtime import executor as backend
+
+    command = backend._docker
+
+    def altered(*args):
+        reply = command(*args)
+        if args[0] != "inspect":
+            return reply
+        # Substitute one unsafe field on a real, stopped trial container.
+        spec = json.loads(reply)
+        if condition == "socket":
+            spec[0]["Mounts"].append({"Destination": "/var/run/docker.sock"})
+        elif condition == "mount":
+            spec[0]["HostConfig"]["Mounts"] = [{"Target": "/extra"}]
+        elif condition == "volumes":
+            spec[0]["HostConfig"]["VolumesFrom"] = ["another"]
+        elif condition == "network":
+            spec[0]["HostConfig"]["NetworkMode"] = "bridge"
+        elif condition == "gpu":
+            spec[0]["HostConfig"]["DeviceRequests"] = [{"Driver": "nvidia"}]
+        elif condition == "tmpfs":
+            spec[0]["HostConfig"]["Tmpfs"]["/extra"] = "rw"
+        else:
+            spec[0]["HostConfig"]["Privileged"] = True
+        return json.dumps(spec)
+
+    monkeypatch.setattr(backend, "_docker", altered)
+    monkeypatch.setattr(backend, "_exchange", lambda *args: pytest.fail("unsafe guest started"))
+    with pytest.raises(ExecutionError, match="unsafe_executor"):
+        executor.run({}, ["true"])
+
+
+def test_invalid_utf8_and_binary_streams_stay_bounded(executor):
+    source = "import os;os.write(1,bytes([255])*8192);os.write(2,bytes([0])*8192)"
+    result = executor.run({}, ["python", "-c", source])
+    assert result["code"] == 0
+    for key in ("stdout", "stderr"):
+        assert 0 < len(result[key].encode()) <= 8192
+        assert result[key + "_truncated"] and "\x00" not in result[key]
+
+
+def test_guest_receives_exact_bytes_and_reports_a_signal(executor):
+    from hashlib import sha256
+
+    data = "Hello 안녕\r\n" * 1024
+    source = "import hashlib;print(hashlib.sha256(open('d/f','rb').read()).hexdigest())"
+    result = executor.run({"d/f": data}, ["python", "-c", source])
+    assert result["stdout"].strip() == sha256(data.encode()).hexdigest()
+    signal = executor.run(
+        {}, ["python", "-c", "import os,signal;os.kill(os.getpid(),signal.SIGTERM)"]
+    )
+    assert signal["status"] == "signalled" and signal["code"] == -15
