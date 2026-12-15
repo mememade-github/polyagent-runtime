@@ -15,6 +15,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from .gateway import Gateway, GatewayError
+from .harness import Read
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, StorageError, Store
 
@@ -76,6 +77,7 @@ class Principal(Input):
 class Start(Input):
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
+    required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
 
 
 class Document(Input):
@@ -205,6 +207,7 @@ def create_app(
                 body.prompt,
                 mode,
                 max_tool_calls=body.max_tool_calls,
+                required_reads=[item.model_dump() for item in body.required_reads],
             )
         }
 

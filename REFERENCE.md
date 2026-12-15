@@ -116,7 +116,22 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
-For example, a compatible agent can receive `{"prompt":"Compare the two notes","max_tool_calls":2}`. Inspect each waiting step separately. Submit only the ID and digest you inspected. After a grant, poll again until the next approval or a terminal state. The limit permits early answers. To verify an actual read, match the request and grant to a `tool.completed` event using its `approval_id`, `call_id` and digest.
+To require both reads in a compatible agent run, submit this body.
+
+```json
+{
+  "prompt": "Compare the two notes.",
+  "max_tool_calls": 2,
+  "required_reads": [
+    {"path": "/memories/one.txt", "version": 1},
+    {"path": "/memories/two.txt", "version": 1}
+  ]
+}
+```
+
+The optional list accepts distinct path and version pairs up to the call limit in `agent` or `demo` mode. Demo still uses its exact `read` command. The list sets a completion condition. It grants no permissions and does not restrict proposals to the listed paths. References are visible to the configured agent model. Reusing the same request key requires the same list in the same order.
+
+Inspect each waiting step separately. Submit only the ID and digest you inspected. After a grant, poll again until the next approval or a terminal state. Check `reads.completed` for call and approval IDs. Compare `reads.required` with `reads.missing`. An early answer with missing required reads fails with `required_read_missing`. Without a list, the agent may answer without reading anything.
 
 Errors include 401 for missing or invalid authentication, 403 for insufficient approval permission, 404 for invisible rows, 409 for conflicts, 410 for a late decision, 422 for invalid fields and 503 for unavailable dependencies. See [execution semantics](ARCHITECTURE.md) for limits on cancellation and recovery.
 

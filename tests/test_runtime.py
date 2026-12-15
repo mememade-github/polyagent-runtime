@@ -664,3 +664,61 @@ def test_sequential_reads_rebuild_context_and_interrupt_again(store):
     )
     proposals = [e["data"] for e in store.events(p.owner, rid) if e["kind"] == "approval.requested"]
     assert [(r["attempts"], r["usage"]) for r in proposals] == [(1, 35), (2, 70)]
+
+
+@pytest.mark.parametrize("observed", [[], ["a"], ["a", "a"], ["a", "b"]])
+def test_required_reads_are_checked_against_this_run(store, observed):
+    p = person(uuid4().hex, approve=True)
+    documents = {n: {"path": f"/memories/{n}.txt", "version": 1} for n in ("a", "b")}
+    replies = [tool_call(json.dumps(documents[n]), usage=USAGE) for n in observed]
+    replies.append(text("a b", usage=USAGE))
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(store, [p], gateway, mode="agent", embedded_worker=False)
+        with TestClient(app, headers=auth(p)) as client:
+            sid = client.post("/sessions").json()["id"]
+            for name, doc in documents.items():
+                store.put_memory(p.owner, doc["path"], "private test letter " + name, 0)
+            headers = {"Idempotency-Key": "read-task"}
+            url = f"/sessions/{sid}/runs"
+            required = list(documents.values())
+            task = {
+                "prompt": "Give the two letters",
+                "max_tool_calls": 2,
+                "required_reads": required,
+            }
+            for change in (
+                {"max_tool_calls": 1},
+                {"required_reads": [documents["a"], documents["a"]]},
+                {"required_reads": [{**documents["a"], "version": True}]},
+                {"required_reads": [{**documents["a"], "path": "/etc/config"}]},
+            ):
+                assert client.post(url, headers=headers, json={**task, **change}).status_code == 422
+            run = client.post(url, headers=headers, json=task).raise_for_status().json()["id"]
+            assert (
+                client.post(url, headers=headers, json={**task, "required_reads": []}).status_code
+                == 409
+            )
+            for _ in observed:
+                assert Worker(Store(store.dsn), gateway, "agent").once()
+                proposal = client.get(f"/runs/{run}").json()["approval"]
+                store.decide(p.owner, proposal["id"], proposal["digest"], True, "reader")
+            assert Worker(Store(store.dsn), gateway, "agent").once()
+            state = client.get(f"/runs/{run}").json()
+            assert (
+                "/memories/a.txt@1, /memories/b.txt@1"
+                in fake.requests[0]["messages"][-1]["content"]
+            )
+            assert [r["path"] for r in state["reads"]["completed"]] == [
+                documents[name]["path"] for name in observed
+            ]
+            assert "private test letter" not in json.dumps(state)
+            assert state["reads"]["required"] == required
+            missing = [doc for name, doc in documents.items() if name not in observed]
+            assert state["reads"]["missing"] == missing
+            if missing:
+                assert state["status"] == "failed" and state["error"] == "required_read_missing"
+                assert state["result"] is None and store.history(p.owner, sid, "agent") == []
+                assert store.events(p.owner, run)[-1]["data"]["usage"] == 35
+            else:
+                assert state["status"] == "succeeded" and state["result"] == "a b"

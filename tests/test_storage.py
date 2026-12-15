@@ -464,3 +464,28 @@ def test_second_step_keeps_the_first_receipt(store, owner, decision):
         assert events[-1]["kind"] == (
             "approval.expired" if decision == "expire" else "approval.rejected"
         )
+
+
+def test_required_read_cannot_use_an_older_receipt_or_a_different_version(store, owner):
+    old_run, approval = pending_read(store, owner)
+    store.decide(owner, approval["id"], approval["digest"], True, "reader")
+    job = store.claim("first", 60, "demo")
+    store.execute_read(old_run, job["generation"], CALL)
+    store.finish(old_run, job["generation"], "private", None)
+    session = job["session_id"]
+    store.put_memory(owner, PATH, "replacement", 1)
+    target = {"path": PATH, "version": 1}
+    run = store.enqueue(owner, session, "again", "answer", "agent", required_reads=[target])
+    assert store.get_run(owner, run)["reads"]["missing"] == [target]
+    proposer = store.claim("proposer", 60, "agent")
+    call = {**CALL, "version": 2}
+    store.request_approval(run, proposer["generation"], call, 60)
+    request = store.get_run(owner, run)["approval"]
+    store.decide(owner, request["id"], request["digest"], True, "reader")
+    job = store.claim("reader", 60, "agent")
+    store.execute_read(run, job["generation"], call)
+    store.finish(run, job["generation"], "private", 20)
+    result = store.get_run(owner, run)
+    assert result["error"] == "required_read_missing"
+    assert result["reads"]["missing"] == [target]
+    assert result["reads"]["completed"][0]["version"] == 2

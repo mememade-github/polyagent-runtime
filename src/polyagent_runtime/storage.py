@@ -140,35 +140,63 @@ def _receipt(db, run, approval):
     return receipt
 
 
-def _previous(db, run, approval):
-    if not approval or approval["step"] == 1:
-        return []
+def _completed(db, run, *, excluding=None):
+    """Validate the chain before using a receipt for either context or task evidence."""
     rows = db.execute(
         """SELECT q.data AS proposal, g.data AS grant_data, t.data AS receipt
-           FROM events q JOIN events g ON g.run_id=q.run_id AND g.kind='approval.granted'
+           FROM events q JOIN approvals a ON a.id=q.data->>'id' AND a.run_id=q.run_id
+             AND a.digest=q.data->>'digest'
+           JOIN events g ON g.run_id=q.run_id AND g.kind='approval.granted'
              AND g.data->>'id'=q.data->>'id' AND g.seq>q.seq
            JOIN events t ON t.run_id=q.run_id AND t.kind='tool.completed'
              AND t.data->>'approval_id'=q.data->>'id' AND t.seq>g.seq
-           WHERE q.run_id=%s AND q.kind='approval.requested' AND q.data->>'id'<>%s
+           WHERE q.run_id=%s AND q.kind='approval.requested'
+             AND q.data->>'id' IS DISTINCT FROM %s
            ORDER BY q.seq""",
-        (run["id"], approval["id"]),
+        (run["id"], excluding),
     ).fetchall()
-    _require(len(rows) == approval["step"] - 1, "conflict")
-    previous = []
+    completed = []
     for step, row in enumerate(rows, 1):
         request, receipt = row["proposal"], row["receipt"]
         call = request["call"]
         _require(
             step == request.get("step", 1)
             and receipt["call_id"] == call["id"]
+            and receipt["result"]["version"] == call["version"]
             and receipt["digest"]
             == row["grant_data"]["digest"]
             == request["digest"]
             == _binding(run, call),
             "conflict",
         )
-        previous.append((call, receipt["result"]["content"]))
-    return previous
+        completed.append((call, receipt))
+    return completed
+
+
+def _previous(db, run, approval):
+    if not approval or approval["step"] == 1:
+        return []
+    rows = _completed(db, run, excluding=approval["id"])
+    _require(len(rows) == approval["step"] - 1, "conflict")
+    return [(call, receipt["result"]["content"]) for call, receipt in rows]
+
+
+def _read_evidence(db, run):
+    required = _event(db, run, "run.queued").get("required_reads", [])
+    completed = []
+    for call, receipt in _completed(db, run):
+        if call["name"] == "read_document":
+            completed.append(
+                {
+                    "path": call["path"],
+                    "version": call["version"],
+                    "call_id": call["id"],
+                    "approval_id": receipt["approval_id"],
+                }
+            )
+    seen = {(item["path"], item["version"]) for item in completed}
+    missing = [item for item in required if (item["path"], item["version"]) not in seen]
+    return {"completed": completed, "required": required, "missing": missing}
 
 
 def _expired(db, approval):
@@ -319,6 +347,7 @@ class Store:
         mode: str,
         *,
         max_tool_calls: int = 1,
+        required_reads: list[dict] | None = None,
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
@@ -326,6 +355,17 @@ class Store:
         if max_tool_calls != 1:
             _require(mode == "agent")
             request["max_tool_calls"] = max_tool_calls
+        if required_reads is not None:
+            _require(isinstance(required_reads, list) and len(required_reads) <= max_tool_calls)
+            if required_reads:
+                _require(mode in ("demo", "agent"))
+                for item in required_reads:
+                    _require(isinstance(item, dict) and item.keys() == {"path", "version"})
+                    _path(item["path"])
+                    _duration(item["version"])
+                unique = {(item["path"], item["version"]) for item in required_reads}
+                _require(len(unique) == len(required_reads))
+                request["required_reads"] = required_reads
         digest = _digest(request)
         with self._transaction("api", owner) as db:
             session = db.execute(
@@ -364,6 +404,7 @@ class Store:
                 "status": run["status"],
                 "result": success and success["result"],
                 "error": failure and failure["error"],
+                "reads": _read_evidence(db, run),
                 "approval": _approval(db, run) if run["status"] == "awaiting_approval" else None,
             }
 
@@ -438,6 +479,7 @@ class Store:
                 "generation": run["generation"],
                 "approved": approved and approved["call"],
                 "max_tool_calls": request.get("max_tool_calls", 1),
+                "required_reads": request.get("required_reads", []),
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
             }
@@ -599,6 +641,10 @@ class Store:
         with self._leased(run_id, generation) as (db, run):
             if approved := _approved(db, run):
                 _require(_receipt(db, run, approved), "conflict")
+            if _read_evidence(db, run)["missing"]:
+                self._append(db, run, "run.failed", {"error": "required_read_missing", **tokens})
+                _release(db, run, "failed")
+                return
             self._append(db, run, "run.succeeded", {"result": result, **tokens})
             _release(db, run, "succeeded")
 

@@ -337,9 +337,14 @@ def invoke(
             or candidate["args"] != model._read["args"]
         )
 
+    prompt = job["prompt"]
+    if model._agent and job.get("required_reads"):
+        targets = ", ".join(f"{r['path']}@{r['version']}" for r in job["required_reads"])
+        prompt += f"\nBefore answering, request each required document: {targets}."
+
     # Trim whole pairs before entering the graph. Keep the current prompt intact.
     limit = 16000 - (FOLLOW_UP if model._agent else 0) - _size(model._previous)
-    while history and sum(len(row["content"]) for row in history) + len(job["prompt"]) > limit:
+    while history and sum(len(row["content"]) for row in history) + len(prompt) > limit:
         history = history[2:]
     tools = [read_document] if proposal or model._agent else []
     try:
@@ -358,7 +363,7 @@ def invoke(
                 checkpointer=False,
             )
             result = agent.invoke(
-                {"messages": [*history, {"role": "user", "content": job["prompt"]}]},
+                {"messages": [*history, {"role": "user", "content": prompt}]},
                 config={"recursion_limit": 20},
             )
     except GatewayError as exc:
