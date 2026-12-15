@@ -139,6 +139,7 @@ class Principal(Input):
 
 class Start(Input):
     mcp_roots: Roots | None = None
+    mcp_sampling: str | None = Field(default=None, min_length=1, max_length=256)
     mcp: str | None = Field(default=None, pattern=r"^[\w.-]{1,64}$")
     continuity: Continuity | None = None
     partial_output: bool = False
@@ -590,6 +591,7 @@ def create_app(
             desktop_name=body.desktop,
             mcp=body.mcp,
             mcp_roots=body.mcp_roots,
+            mcp_sampling=body.mcp_sampling,
             allow_questions=body.allow_questions,
             required_checks=body.required_checks,
             limits=body.limits,

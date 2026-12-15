@@ -23,7 +23,7 @@ from polyagent_runtime import mcp_client as mcp
 from polyagent_runtime.authorization import Rules
 from polyagent_runtime.executor import Executor
 from polyagent_runtime.runner import Worker
-from polyagent_runtime.storage import StorageError, Store, _publish
+from polyagent_runtime.storage import Limits, StorageError, Store, _publish
 
 
 @pytest.fixture
@@ -71,6 +71,12 @@ def peer(tmp_path, monkeypatch):
                 capabilities["elicitation"] = {"form": {}, "url": {}}
             if getattr(p, "roots", False) and method in ("tools/call", "tasks/get", "tasks/update"):
                 capabilities["roots"] = {}
+            if getattr(p, "sampling", False) and method in (
+                "tools/call",
+                "tasks/get",
+                "tasks/update",
+            ):
+                capabilities["sampling"] = {}
             assert meta[mcp.PREFIX + "clientCapabilities"] == capabilities
             info = {"name": "sample", "version": "2" if p.failure == "version" else "1"}
             result = {"_meta": {mcp.PREFIX + "serverInfo": info}, "resultType": "complete"}
@@ -310,6 +316,12 @@ def connected(peer, instance, request):  # noqa: F811
                     "message": "Review this item",
                     "url": "https://127.0.0.1/confirm",
                 },
+            ]
+        if request.param == "sampling":
+            peer.answers = []
+            peer.sampling = True
+            peer.server["sampling"] = [
+                {"tool": "lookup", "text": "Choose blue or red", "max_tokens": 64}
             ]
         if request.param == "roots":
             peer.answers = []
@@ -933,3 +945,175 @@ def test_mcp_roots(connected, case):
         store.events(OWNER, run),
         {"key": "dirs", "params": prompt["params"], "response": answer["response"]},
     )
+
+
+@pytest.mark.parametrize("connected", ["sampling"], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "allow",
+        "disabled",
+        "decline",
+        "withheld",
+        "lost_model",
+        "echo",
+        "replaced",
+        "requests",
+        "tokens",
+        "system",
+        "other",
+        "revoke",
+        "late",
+    ],
+)
+def test_peer_sampling(connected, case, monkeypatch):
+    store, fake, worker, peer = connected
+    peer.sampling = case != "disabled"
+    fake.replies = [
+        call(),
+        text("server-id" if case == "echo" else "blue", usage={"total_tokens": 16}),
+        text("done", usage={"total_tokens": 9}),
+    ]
+    limits = (
+        Limits(requests=2)
+        if case == "requests"
+        else Limits(tokens=12000)
+        if case == "tokens"
+        else Limits()
+    )
+    run = store.enqueue(
+        OWNER,
+        None,
+        "start",
+        "private goal",
+        "agent",
+        recipient="sender",
+        mcp="project",
+        allow_questions=True,
+        mcp_sampling="lookup" if peer.sampling else None,
+        limits=limits,
+    )
+    assert worker.once()
+    view = store.get_run(OWNER, run)
+    params = {
+        "messages": [{"role": "user", "content": {"type": "text", "text": "Choose blue or red"}}],
+        "maxTokens": 64,
+    }
+    assert view["approval"]["call"].get("sampling") == (params if peer.sampling else None)
+    decide(store, run)
+    assert worker.once()
+    if case == "system":
+        params["systemPrompt"] = "other"
+    if case == "other":
+        params["messages"][0]["content"]["text"] = "changed"
+    prompt = {
+        "status": "input_required",
+        "inputRequests": {"query": {"method": "sampling/createMessage", "params": params}},
+    }
+    peer.updates = [prompt, prompt, prompt, completed()]
+    due(store, run)
+    assert worker.once()
+    view = store.get_run(OWNER, run)
+    if case in ("system", "other", "disabled"):
+        assert view["status"] == "failed" and not peer.answers and len(fake.requests) == 1
+        return
+    assert view["status"] == "awaiting_mcp_input" and len(fake.requests) == 1
+    q = view["mcp_input"]["prompt"]
+    store.mcp_input(OWNER, run, "sender", {"digest": q["prompt_digest"], "action": "accept"})
+    first = store.get_run(OWNER, run)["mcp_input"]["answer"]["answer_digest"]
+    store.mcp_input(OWNER, run, "review", {"digest": first, "approve": case != "decline"})
+    if case == "revoke":
+        store.install_policy(rules(fake.url), 1)
+    due(store, run)
+    if case == "lost_model":
+        complete = worker.gateway.complete
+
+        def lose(*args, **kwargs):
+            complete(*args, **kwargs)
+            raise SystemExit
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker.gateway, "complete", lose)
+            with pytest.raises(SystemExit):
+                worker.once()
+        with psycopg.connect(store.dsn) as db:
+            db.execute(
+                "UPDATE polyagent.runs SET lease_until=clock_timestamp() WHERE id=%s", (run,)
+            )
+    assert Worker(Store(store.dsn), worker.gateway, "agent").once()
+    view = store.get_run(OWNER, run)
+    if case in ("lost_model", "echo"):
+        assert view["status"] == "failed"
+        assert view["error"] == (
+            "mcp_sample_unresolved" if case == "lost_model" else "mcp_task_echo"
+        )
+        assert len(fake.requests) == view["model_usage"]["requests"] == 2 and not peer.answers
+        if case == "lost_model":
+            assert view["model_usage"]["reserved_tokens"] > 0
+        return
+    if case in ("requests", "tokens", "decline", "revoke"):
+        assert view["status"] == ("cancelled" if case == "decline" else "failed")
+        if case in ("requests", "tokens"):
+            assert view["error"] == ("request_limit" if case == "requests" else "token_limit")
+        assert len(fake.requests) == view["model_usage"]["requests"] == 1 and not peer.answers
+        return
+    assert view["status"] == "awaiting_mcp_release", view["error"]
+    assert len(fake.requests) == 2 and not peer.answers
+    assert fake.requests[1]["messages"] == [{"role": "user", "content": "Choose blue or red"}]
+    assert fake.requests[1]["max_tokens"] == 64 and "tools" not in fake.requests[1]
+    assert view["model_usage"]["requests"] == 2 and view["model_usage"]["reported_tokens"] == 31
+    output = view["mcp_input"]["sample"]
+    expected = {
+        "model": fake.model,
+        "content": {"type": "text", "text": "blue"},
+        "role": "assistant",
+        "stopReason": "endTurn",
+    }
+    assert output["response"] == expected
+    with pytest.raises(StorageError):
+        store.mcp_input(OWNER, run, "review", {"digest": first, "approve": True})
+    store.mcp_input(
+        OWNER, run, "review", {"digest": output["output_digest"], "approve": case != "withheld"}
+    )
+    if case == "replaced":
+        params["messages"][0]["content"]["text"] = "changed"
+    if case == "late":
+        store.install_policy(rules(fake.url), 1)
+    due(store, run)
+    assert worker.once()
+    if case in ("replaced", "late", "withheld"):
+        assert store.get_run(OWNER, run)["status"] == (
+            "cancelled" if case == "withheld" else "failed"
+        )
+        assert not peer.answers and len(fake.requests) == 2
+        return
+    assert peer.answers == [{"query": expected}]
+    due(store, run)
+    assert worker.once()
+    view = store.get_run(OWNER, run)
+    assert view["status"] == "succeeded" and view["model_usage"]["reported_tokens"] == 40
+    assert len(fake.requests) == 3 and len(peer.writes) == 1
+    assert "blue" not in str(fake.requests[-1]["messages"])
+    history = store.events(OWNER, run)
+    interaction = {
+        "key": "query",
+        "params": q["params"],
+        "response": {"action": "accept"},
+        "sample": expected,
+    }
+    compare_history(history, interaction)
+    with pytest.raises(ValueError):
+        compare_history(history, {**interaction, "sample": {"model": "changed"}})
+    with pytest.raises(ValueError):
+        compare_history([e for e in history if e["kind"] != "mcp.release"], interaction)
+    for kind, key, value in [
+        ("mcp.release", "by", "sender"),
+        ("mcp.sampling", "max_tokens", 65),
+        ("mcp.sample", "output_digest", "changed"),
+    ]:
+        event = next(e for e in history if e["kind"] == kind)
+        old = event["data"][key]
+        event["data"][key] = value
+        with pytest.raises(ValueError):
+            compare_history(history, interaction)
+        event["data"][key] = old

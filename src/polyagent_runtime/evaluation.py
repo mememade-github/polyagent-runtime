@@ -237,7 +237,14 @@ def _response(stream, event, prompt, call, request, step, state):
         and item["taskId"] == state["taskId"]
         and state["status"] == "input_required"
     )
-    if item["params"]["mode"] == "roots":
+    sampling = item["params"]["mode"] == "sampling"
+    if sampling:
+        _require(
+            request.get("mcp_sampling") == item["tool"]
+            and item["params"] == {"mode": "sampling", **call["sampling"]}
+            and step.interaction.get("sample")
+        )
+    elif item["params"]["mode"] == "roots":
         selected = mcp_client.Roots.model_validate(request.get("mcp_roots"))
         _require(
             request.get("workspace_image")
@@ -259,9 +266,41 @@ def _response(stream, event, prompt, call, request, step, state):
         and decision["approve"] is True
         and response
         == mcp_tasks.response(item, response.get("action", "accept"), response.get("content"))
-        and step.interaction == {"key": item["key"], "params": item["params"], "response": response}
+        and step.interaction
+        == {
+            "key": item["key"],
+            "params": item["params"],
+            "response": response,
+            **({"sample": step.interaction["sample"]} if sampling else {}),
+        }
     )
     return {"call_id": call["id"], "answer_digest": binding}
+
+
+def _sample(event, events, call, answer, exposure):
+    data = event["data"]
+    spec = call["sampling"]
+    text = spec["messages"][0]["content"]["text"]
+    seq = event["seq"] - 1
+    policy = next(e for e in events if e["seq"] == seq)
+    route = policy["data"]
+    _require(
+        data
+        == {
+            **answer,
+            "policy_seq": seq,
+            "messages": _digest([{"role": "user", "content": text}]),
+            "max_tokens": spec["maxTokens"],
+        }
+        and policy["kind"] == "policy.model"
+        and policy["generation"] == event["generation"]
+        and route["tools"] == []
+        and all(
+            route[k] == exposure[k]
+            for k in ("version", "decision", "subject", "target", "deployment")
+        )
+    )
+    return data
 
 
 def _step(stream, index, step, request, files, seen, terminal, previous, events=()):
@@ -365,7 +404,8 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
         _require(decision["by"] != request["recipient"])
         receipt("tool.started")
     event = next(stream)
-    prior = answer = None
+    prior = answer = sampling = None
+    released = False
     sent = needs_input = False
     if step.tool == mcp_calls.NAME and event["kind"] == "mcp.created":
         _require(call.get("tasks") is True and remote.kind == "tools")
@@ -375,7 +415,7 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             mcp_tasks.verify(state, prior)
             if state["status"] == "input_required":
                 _require(
-                    (call.get("elicitation") is True or call.get("roots"))
+                    (call.get("elicitation") is True or call.get("roots") or call.get("sampling"))
                     and request.get("allow_questions")
                     and step.interaction
                 )
@@ -401,9 +441,30 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
                     stream, event, receipt("mcp.prompt", event), call, request, step, state
                 )
                 event = next(stream)
+            if event["kind"] == "mcp.sampling":
+                _require(answer and not sampling and step.interaction.get("sample"))
+                sampling = _sample(event, events, call, answer, exposure)
+                event = next(stream)
+                _require(event["kind"] == "mcp.progress")
+            if event["kind"] == "mcp.sample":
+                _require(sampling and not released and state["status"] == "input_required")
+                output = event["data"]
+                release = _take(stream, "mcp.release")
+                digest = _digest([answer["answer_digest"], sampling, output["response"]])
+                _require(
+                    output["call_id"] == call["id"] == release["call_id"]
+                    and release["approve"] is True
+                    and release["by"] != request["recipient"]
+                    and digest == output["output_digest"] == release["digest"]
+                    and output["response"] == step.interaction["sample"]
+                )
+                released = True
+                answer = {"call_id": call["id"], "answer_digest": digest}
+                event = next(stream)
             if event["kind"] == "mcp.sending":
                 _require(
                     answer
+                    and released == ("sample" in step.interaction)
                     and not sent
                     and event["data"] == answer
                     and _take(stream, "mcp.sent") == answer
@@ -494,9 +555,9 @@ def _effects(events):
             )
             paused = event["seq"]
         elif kind not in {"run.claimed", "policy.model"}:
-            if kind in ("approval.requested", "mcp.prompt"):
+            if kind in ("approval.requested", "mcp.prompt", "mcp.sample"):
                 waiting = True
-            if kind in ("approval.granted", "mcp.decision"):
+            if kind in ("approval.granted", "mcp.decision", "mcp.release"):
                 waiting = False
             if kind == "approval.requested":
                 _require(not pending)

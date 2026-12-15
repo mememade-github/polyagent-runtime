@@ -101,6 +101,13 @@ def prompt(requests, server, call):
     _require(isinstance(requests, dict) and len(requests) == 1)
     key, request = next(iter(requests.items()))
     _require(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key))
+    if isinstance(request, dict) and request.get("method") == "sampling/createMessage":
+        _require(
+            call.get("sampling")
+            and set(request) == {"method", "params"}
+            and fingerprint(request["params"]) == fingerprint(call["sampling"])
+        )
+        return {"key": key, "params": {"mode": "sampling", **call["sampling"]}}
     if request in ({"method": "roots/list"}, {"method": "roots/list", "params": {}}):
         _require(call.get("roots"))
         return {"key": key, "params": {"mode": "roots", "roots": call["roots"]}}
@@ -125,6 +132,9 @@ def prompt(requests, server, call):
 def response(prompt, action, content):
     _require(action in ("accept", "decline", "cancel"))
     params = prompt["params"]
+    if params["mode"] == "sampling":
+        _require(content is None and action == "accept")
+        return {"action": "accept"}
     if params["mode"] == "roots":
         _require(content is None and action == "accept")
         return {"roots": params["roots"]}

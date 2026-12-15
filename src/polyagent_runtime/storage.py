@@ -923,7 +923,8 @@ def _remote_task(db, run, op):
 def _interaction(db, run, op):
     rows = db.execute(
         """SELECT kind, data FROM events WHERE run_id=%s AND data->>'call_id'=%s
-        AND kind IN ('mcp.prompt','mcp.answer','mcp.decision','mcp.sending','mcp.sent') ORDER BY seq""",
+        AND kind IN ('mcp.prompt','mcp.answer','mcp.decision','mcp.sending','mcp.sent',
+            'mcp.sampling','mcp.sample','mcp.release') ORDER BY seq""",
         (run["id"], op["call_id"]),
     ).fetchall()
     return {r["kind"].split(".")[1]: r["data"] for r in rows}
@@ -1759,6 +1760,7 @@ class Store:
             "input.answered",
             "mcp.answer",
             "mcp.decision",
+            "mcp.release",
             "terminal.input",
             "preview.granted",
             "preview.revoked",
@@ -1951,6 +1953,7 @@ class Store:
         git_source: GitSource | None = None,
         mcp: str | None = None,
         mcp_roots: mcp_client.Roots | None = None,
+        mcp_sampling: str | None = None,
         partial_output: bool = False,
         memory: MemoryPage | None = None,
         checkpoint: continuity.Continuity | None = None,
@@ -2008,6 +2011,15 @@ class Store:
                 "policy_tool",
             )
             request["mcp"] = mcp
+        if mcp_sampling is not None:
+            _require(
+                _text(mcp_sampling)
+                and mcp
+                and allow_questions
+                and not (workspace or partial_output or memory or checkpoint),
+                "policy_tool",
+            )
+            request["mcp_sampling"] = mcp_sampling
         if mcp_roots is not None:
             _require(
                 isinstance(mcp_roots, mcp_client.Roots) and mcp and workspace and allow_questions,
@@ -2229,6 +2241,15 @@ class Store:
             if mcp:
                 version, rules = authorization.current(db)
                 _require(rules and mcp in rules.mcp and rules.mcp[mcp].entries, "policy_tool")
+                if mcp_sampling:
+                    server = rules.mcp[mcp]
+                    _require(
+                        any(row.tool == mcp_sampling for row in server.sampling)
+                        and any(
+                            e.kind == "tools" and e.name == mcp_sampling for e in server.entries
+                        ),
+                        "policy_tool",
+                    )
                 if mcp_roots:
                     server = rules.mcp[mcp]
                     _require(
@@ -2623,7 +2644,11 @@ class Store:
                 approval = None
                 if status == "awaiting_approval":
                     status = (
-                        "awaiting_mcp_review" if "answer" in interaction else "awaiting_mcp_input"
+                        "awaiting_mcp_release"
+                        if "sample" in interaction
+                        else "awaiting_mcp_review"
+                        if "answer" in interaction
+                        else "awaiting_mcp_input"
                     )
             if approval and approval["effect"] == "input":
                 question, approval = approval, None
@@ -3361,7 +3386,9 @@ class Store:
         with self._transaction("worker") as db:
             return bool(db.execute("SELECT 1 FROM model_policies LIMIT 1").fetchone())
 
-    def begin_model(self, run_id, generation, destination, messages, names, *, menu=None):
+    def begin_model(
+        self, run_id, generation, destination, messages, names, *, menu=None, sampling=None
+    ):
         """Take a single policy snapshot for admission, audit and cost reservation."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
             version, rules = authorization.current(db)
@@ -3581,6 +3608,13 @@ class Store:
                 )
                 names = permitted
             if not reason:
+                if sampling:
+                    _require(
+                        rules and version and not names and not menu and not visual and not summary,
+                        "policy_tool",
+                    )
+                    _capacity(db, run, additional=2)
+                    sampling(db, run, messages, policy_seq)
                 if summary:
                     # A failed turn can quote a document in a question or
                     # command. Follow those sources during memory review too.
@@ -3909,6 +3943,11 @@ class Store:
                             "digest": request["input_digest"],
                         },
                     )
+                if args.kind == "tools" and request.get("mcp_sampling") == args.name:
+                    call["sampling"] = next(
+                        row.params() for row in server.sampling if row.tool == args.name
+                    )
+                    _clean_input(authorization.current(db)[1], call["sampling"])
                 effect = "remote_call" if args.kind == "tools" else "remote_read"
             elif call["name"] in desktop.TOOLS:
                 call = self._desktop_call(db, run, request, call)
@@ -4341,11 +4380,23 @@ class Store:
                     return
                 self._append(db, actor, "mcp.answer", data)
             else:
+                release = "sample" in pending
                 _require(
-                    "answer" in pending and pending["answer"]["answer_digest"] == body["digest"],
+                    "answer" in pending
+                    and (
+                        pending["sample"]["output_digest"]
+                        if release
+                        else pending["answer"]["answer_digest"]
+                    )
+                    == body["digest"],
                     "conflict",
                 )
-                self._append(db, actor, "mcp.decision", {"call_id": call["id"], "by": by, **body})
+                self._append(
+                    db,
+                    actor,
+                    "mcp.release" if release else "mcp.decision",
+                    {"call_id": call["id"], "by": by, **body},
+                )
                 if body["approve"]:
                     db.execute("UPDATE runs SET status='queued' WHERE id=%s", (run_id,))
                 else:
@@ -4360,7 +4411,7 @@ class Store:
         client = self._mcp_client(run_id, generation, messages)
         return mcp_calls.menu(client.review())
 
-    def execute_mcp(self, run_id, generation, call):
+    def execute_mcp(self, run_id, generation, call, *, sample=None):
         with self._leased(run_id, generation, boundary=True) as (db, run):
             approval = _approved(db, run)
             _require(
@@ -4385,6 +4436,7 @@ class Store:
         if call.get("elicitation"):
             client.input_tool = args.name
         client.roots = bool(call.get("roots"))
+        client.sampling = bool(call.get("sampling"))
         _require(
             entry["sha256"] == call["definition_sha256"]
             and args.arguments() == call["arguments"]
@@ -4421,6 +4473,9 @@ class Store:
                     _tool_authority(db, run, call, prior=approval)
                     session = _interaction(db, run, op)
                     _require("sending" not in session or "sent" in session, "mcp_update_unresolved")
+                    _require(
+                        "sampling" not in session or "release" in session, "mcp_sample_unresolved"
+                    )
                 key = task["taskId"]
                 try:
                     response = client.call("tasks/get", {"taskId": key}, key)
@@ -4436,15 +4491,27 @@ class Store:
                         "mcp_task_invalid",
                     )
                 if update["status"] == "input_required" and (
-                    call.get("elicitation") or call.get("roots")
+                    call.get("elicitation") or call.get("roots") or call.get("sampling")
                 ):
                     prompt = mcp_tasks.prompt(response["inputRequests"], client.server, call)
+                    output = None
                     if session:
-                        self._send_answer(
-                            run_id, generation, approval, op, task, update, prompt, client
+                        output = self._send_answer(
+                            run_id,
+                            generation,
+                            approval,
+                            op,
+                            task,
+                            update,
+                            prompt,
+                            client,
+                            sample,
+                            session,
                         )
                         prompt = None
-                    self._record_task(run_id, generation, approval, op, update, task, prompt=prompt)
+                    self._record_task(
+                        run_id, generation, approval, op, update, task, prompt=prompt, output=output
+                    )
                     raise mcp_tasks.Waiting
                 if update["status"] == "completed":
                     result = mcp_calls.decode(args, entry, response["result"])
@@ -4479,8 +4546,12 @@ class Store:
             self._append(db, run, "tool.completed", {**op, "result": result})
             return result
 
-    def _send_answer(self, run_id, generation, approval, op, task, update, prompt, client):
+    def _send_answer(
+        self, run_id, generation, approval, op, task, update, prompt, client, sample, session
+    ):
         call = approval["call"]
+        sampling = prompt["params"]["mode"] == "sampling"
+        generate = sampling and "release" not in session
 
         def verify(db, run):
             _require(_approved(db, run) == approval and _outstanding(db, run_id) == op, "conflict")
@@ -4509,7 +4580,54 @@ class Store:
             _tool_authority(db, run, call, prior=approval, reviewer=decision["by"])
             _, rules = authorization.current(db)
             _clean_input(rules, [item, answer, update])
+            if sampling and not generate:
+                output = records["sample"]
+                release = records["release"]
+                _require(
+                    release["approve"] is True
+                    and release["by"] != by
+                    and output["output_digest"]
+                    == release["digest"]
+                    == _digest([answer["answer_digest"], records["sampling"], output["response"]]),
+                    "mcp_input_changed",
+                )
+                _tool_authority(db, run, call, prior=approval, reviewer=release["by"])
+                _clean_input(rules, output["response"])
             return records
+
+        if generate:
+            _require(sample and "sampling" not in session, "mcp_sample_unresolved")
+            spec = call["sampling"]
+            messages = [{"role": "user", "content": spec["messages"][0]["content"]["text"]}]
+
+            def admit(db, run, sent, policy_seq):
+                records = verify(db, run)
+                _require("sampling" not in records and sent == messages, "mcp_sample_unresolved")
+                self._append(
+                    db,
+                    run,
+                    "mcp.sampling",
+                    {
+                        "call_id": call["id"],
+                        "policy_seq": policy_seq,
+                        "answer_digest": records["answer"]["answer_digest"],
+                        "messages": _digest(sent),
+                        "max_tokens": spec["maxTokens"],
+                    },
+                )
+
+            response = sample(messages, spec["maxTokens"], admit)
+            with self._leased(run_id, generation) as (db, run):
+                records = verify(db, run)
+                _clean_input(authorization.current(db)[1], response)
+                _require(task["taskId"] not in json.dumps(response), "mcp_task_echo")
+                return {
+                    "call_id": call["id"],
+                    "response": response,
+                    "output_digest": _digest(
+                        [records["answer"]["answer_digest"], records["sampling"], response]
+                    ),
+                }
 
         def authorize_send():
             with self._leased(run_id, generation, boundary=True) as (db, run):
@@ -4518,9 +4636,10 @@ class Store:
         with self._leased(run_id, generation, boundary=True) as (db, run):
             records = verify(db, run)
             _require("sending" not in records, "mcp_update_unresolved")
+            payload = records["sample"] if sampling else records["answer"]
             evidence = {
                 "call_id": op["call_id"],
-                "answer_digest": records["answer"]["answer_digest"],
+                "answer_digest": payload["output_digest"] if sampling else payload["answer_digest"],
             }
             self._append(db, run, "mcp.sending", evidence)
         client.authorize = authorize_send
@@ -4529,7 +4648,7 @@ class Store:
                 "tasks/update",
                 {
                     "taskId": task["taskId"],
-                    "inputResponses": {prompt["key"]: records["answer"]["response"]},
+                    "inputResponses": {prompt["key"]: payload["response"]},
                 },
                 task["taskId"],
             )
@@ -4541,7 +4660,17 @@ class Store:
             self._append(db, run, "mcp.sent", evidence)
 
     def _record_task(
-        self, run_id, generation, approval, op, update, prior, *, interrupted=False, prompt=None
+        self,
+        run_id,
+        generation,
+        approval,
+        op,
+        update,
+        prior,
+        *,
+        interrupted=False,
+        prompt=None,
+        output=None,
     ):
         call = approval["call"]
         with self._leased(run_id, generation) as (db, run):
@@ -4571,7 +4700,7 @@ class Store:
                 raise StorageError("mcp_duplicate_task") from None
             if update["status"] in ("failed", "cancelled") or (
                 update["status"] == "input_required"
-                and not (call.get("elicitation") or call.get("roots"))
+                and not (call.get("elicitation") or call.get("roots") or call.get("sampling"))
             ):
                 self._stop(db, run, "mcp_task_" + update["status"], {"usage": None})
                 return
@@ -4604,6 +4733,9 @@ class Store:
                     "mcp.prompt",
                     {**item, "prompt_digest": _digest([run_id, run["session_id"], item])},
                 )
+            if output:
+                self._append(db, run, "mcp.sample", output)
+            if prompt or output:
                 db.execute(
                     """UPDATE runs SET approval_until=least(%s::timestamptz,%s::timestamptz)
                     WHERE id=%s""",

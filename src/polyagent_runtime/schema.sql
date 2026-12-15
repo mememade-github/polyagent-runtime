@@ -334,6 +334,8 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_poll_at timestamptz;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_cancel text
     CHECK (mcp_cancel IN ('unconfirmed','acknowledged','blocked'));
+CREATE UNIQUE INDEX IF NOT EXISTS mcp_sample_once ON events (run_id, (data->>'call_id'),kind)
+    WHERE kind IN ('mcp.sampling','mcp.sample','mcp.release');
 CREATE UNIQUE INDEX IF NOT EXISTS mcp_interaction ON events (run_id, (data->>'call_id'),kind)
     WHERE kind IN ('mcp.prompt','mcp.answer','mcp.decision','mcp.sending','mcp.sent');
 CREATE UNIQUE INDEX IF NOT EXISTS mcp_task_origin ON events ((data->>'server_task'))
@@ -757,7 +759,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
         WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read',
             'pause.requested', 'run.paused', 'run.resumed')
         WHEN 'polyagent_approver' THEN kind IN (
-            'mcp.answer', 'mcp.decision', 'plan.controlled', 'plan.confirmed', 'task.reviewed', 'preview.granted', 'preview.revoked', 'terminal.input', 'input.answered', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
+            'mcp.answer', 'mcp.decision', 'mcp.release', 'plan.controlled', 'plan.confirmed', 'task.reviewed', 'preview.granted', 'preview.revoked', 'terminal.input', 'input.answered', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
                     (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
                  OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))
@@ -766,7 +768,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
             'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld', 'terminal.cell',
-            'mcp.created', 'mcp.progress', 'mcp.prompt', 'mcp.sending', 'mcp.sent', 'policy.model', 'context.compacted', 'model.partial', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'mcp.created', 'mcp.progress', 'mcp.sampling', 'mcp.sample', 'mcp.prompt', 'mcp.sending', 'mcp.sent', 'policy.model', 'context.compacted', 'model.partial', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))

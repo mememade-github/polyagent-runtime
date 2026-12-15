@@ -114,7 +114,20 @@ class Roots(Record):
         return [{"uri": "file:///work/" + path} for path in self.paths]
 
 
+class Sample(Record):
+    tool: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,256}$")
+    text: str = Field(min_length=1, max_length=1024)
+    max_tokens: int = Field(ge=1, le=512)
+
+    def params(self):
+        return {
+            "messages": [{"role": "user", "content": {"type": "text", "text": self.text}}],
+            "maxTokens": self.max_tokens,
+        }
+
+
 class Server(Record):
+    sampling: list[Sample] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
     roots: list[Roots] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
     elicitation: list[Interaction] = Field(
         default_factory=list, max_length=8, exclude_if=lambda v: not v
@@ -145,6 +158,12 @@ class Server(Record):
                 or (self.external and url.scheme != "https")
             ):
                 raise ValueError("invalid_mcp_address")
+        if self.sampling and (
+            not self.tasks
+            or len({s.tool for s in self.sampling}) != len(self.sampling)
+            or any(not s.text.isprintable() for s in self.sampling)
+        ):
+            raise ValueError("invalid_sampling")
         if self.roots and (not self.tasks or len({r.tool for r in self.roots}) != len(self.roots)):
             raise ValueError("invalid_roots")
         for prompt in self.elicitation:
@@ -235,9 +254,12 @@ class Discovery:
         self.deadline = monotonic() + 12
         self.input_tool = None
         self.roots = False
+        self.sampling = False
 
     def capabilities(self, method):
         caps = {"extensions": {TASKS: {}}} if self.server.tasks else {}
+        if self.sampling and method in ("tools/call", "tasks/get", "tasks/update"):
+            caps["sampling"] = {}
         if self.roots and method in ("tools/call", "tasks/get", "tasks/update"):
             caps["roots"] = {}
         if self.input_tool and method in ("tools/call", "tasks/get", "tasks/update"):

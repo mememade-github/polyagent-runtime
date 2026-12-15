@@ -26,7 +26,7 @@ class _RunGateway:
         self.gateway, self.store = gateway, store
         self.run, self.generation = run, generation
 
-    def complete(self, *args, **kwargs):
+    def complete(self, *args, sampling=None, **kwargs):
         definitions = kwargs.get("tools") or []
         destination = None
         if self.store.governed():
@@ -58,6 +58,7 @@ class _RunGateway:
             args[0],
             {d["function"]["name"] for d in definitions},
             **({"menu": menu} if menu else {}),
+            **({"sampling": sampling} if sampling else {}),
         )
         if version:
             kwargs["deployment"] = destination["deployment"]
@@ -182,9 +183,27 @@ class Worker:
         run, generation = job["id"], job["generation"]
         usage = Usage()
 
+        def sample(messages, limit, admit):
+            scoped = _RunGateway(self.gateway, self.store, run, generation)
+            completion = scoped.complete(messages, max_tokens=limit, sampling=admit)
+            if (
+                completion.call
+                or not completion.text
+                or completion.finish_reason != "stop"
+                or completion.usage_total is None
+                or len(completion.text) > 4096
+            ):
+                raise StorageError("mcp_sample_invalid")
+            return {
+                "role": "assistant",
+                "model": self.gateway.model,
+                "content": {"type": "text", "text": completion.text},
+                "stopReason": "endTurn",
+            }
+
         def execute(call):
             if call["name"] == mcp_calls.NAME:
-                return self.store.execute_mcp(run, generation, call)
+                return self.store.execute_mcp(run, generation, call, sample=sample)
             if call["name"] == "ask_user":
                 return self.store.consume_answer(run, generation, call)
             if call["name"] in desktop.TOOLS:
