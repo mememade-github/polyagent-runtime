@@ -453,3 +453,30 @@ time.sleep(90)
         8,
         12,
     }
+
+
+def test_browser_requires_an_extension_without_exposing_it_to_commands():
+    image = os.getenv("RUNTIME_TEST_BROWSER_IMAGE")
+    if not image:
+        pytest.skip("Requires the optional browser KVM image")
+    gid = int(os.environ["RUNTIME_TEST_KVM_GID"])
+    files = {"index.html": "<h1>Cart</h1>"}
+    args = {
+        "files": list(files),
+        "tabs": list(files),
+        "tab": 0,
+        "visit": "",
+        "back": False,
+        "frame": "",
+    }
+    plain = os.getenv("RUNTIME_TEST_KVM_IMAGE")
+    if plain and plain != image:
+        with pytest.raises(ExecutionError, match="unsafe_executor"):
+            Executor(plain, gid).run(files, None, browser=args)
+    extended = Executor(image, gid)
+    result = extended.run({}, ["python", "-c", "import os;print(os.path.exists('/browser'))"])
+    assert result["code"] == 0 and result["stdout"] == "False\n"
+    files["index.html"] = '<iframe src="p.html"></iframe><iframe src="p.html"></iframe>'
+    files["p.html"] = "<p>Ambiguous</p>"
+    rejected = extended.run(files, None, browser={**args, "files": list(files), "frame": "p.html"})
+    assert rejected["status"] == "browser_error" and "observation" not in rejected

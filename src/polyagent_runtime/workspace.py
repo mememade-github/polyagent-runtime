@@ -81,6 +81,89 @@ class Command(Arguments):
     argv: list[str] = Field(min_length=1, max_length=64)
 
 
+class Browser(Arguments):
+    """Observe approved HTML in a fresh offline browser. Include every allowed path in files.
+    Open tabs in order, select a zero-based tab, optionally visit one HTML path and go back.
+    Use empty visit for no navigation and empty frame for the main page, else a unique child path."""
+
+    files: list[str] = Field(min_length=1, max_length=16)
+    tabs: list[str] = Field(min_length=1, max_length=4)
+    tab: int = Field(ge=0, le=3)
+    visit: str
+    back: bool
+    frame: str
+
+
+def browser_files(tree, args):
+    names = args["files"]
+    pages = args["tabs"] + [args[key] for key in ("visit", "frame") if args[key]]
+    if (
+        len(set(names)) != len(names)
+        or any(
+            name not in tree or not name.endswith((".html", ".css", ".js", ".txt"))
+            for name in names
+        )
+        or any(path not in names or not path.endswith(".html") for path in pages)
+        or args["tab"] >= len(args["tabs"])
+        or (args["back"] and not args["visit"])
+    ):
+        raise WorkspaceError("invalid_browser_target")
+    return {name: tree[name] for name in names}
+
+
+class Observation(Arguments):
+    version: Literal["160.0.8195.19"]
+    tabs: list[str] = Field(min_length=1, max_length=4)
+    frames: list[str] = Field(min_length=1, max_length=12)
+    aria: str = Field(max_length=2000)
+    messages: list[str] = Field(max_length=8)
+    requests: list[str] = Field(max_length=8)
+    blocked: int = Field(ge=0, lt=2**31)
+    truncated: bool
+    jpeg: str = Field(max_length=87384)
+
+
+def browser_receipt(command, args):
+    """Project the untrusted reply onto the approved navigation. Keep pixels off the model wire."""
+    result = {k: command[k] for k in ("input_sha256", "image", "status")}
+    if command["status"] in ("timeout", "browser_error"):
+        return result
+    try:
+        if command["status"] != "observed":
+            raise ValueError()
+        page = Observation.model_validate(command.get("observation"))
+        screen = base64.b64decode(page.jpeg, validate=True)
+        tabs = list(args["tabs"])
+        if args["visit"] and not args["back"]:
+            tabs[args["tab"]] = args["visit"]
+        if (
+            page.tabs != tabs
+            or page.frames[0] != tabs[args["tab"]]
+            or any(name not in args["files"] or not name.endswith(".html") for name in page.frames)
+            or (args["frame"] and page.frames[1:].count(args["frame"]) != 1)
+            or any(len(line) > 100 for line in page.requests + page.messages)
+            or not 4 < len(screen) <= 65536
+            or not screen.startswith(b"\xff\xd8\xff")
+            or not screen.endswith(b"\xff\xd9")
+        ):
+            raise ValueError()
+        detail = page.model_dump(exclude={"jpeg"})
+        raw = json.dumps(detail, ensure_ascii=False)
+        if "\\u0000" in raw or len(raw.encode()) > 16384 or len(raw) > 6550:
+            raise ValueError()
+        if SECRET.search(raw):
+            return {**result, "status": "withheld"}
+        return {
+            **result,
+            "observation": detail,
+            "screen": page.jpeg,
+            "screen_sha256": sha256(screen).hexdigest(),
+            "screen_bytes": len(screen),
+        }
+    except ValueError:
+        raise WorkspaceError("invalid_receipt") from None
+
+
 class Terminal(Command):
     """Start an interactive program in a fresh offline VM for up to 90 seconds.
     The operator controls the terminal. Only the outcome returns to the model."""
@@ -224,6 +307,7 @@ TOOLS = {
     "workspace_patch": Patch,
     "run_command": Command,
     "open_terminal": Terminal,
+    "workspace_browser": Browser,
 }
 
 

@@ -647,7 +647,7 @@ Compare input, launcher image, lock and observed artifact hashes on independent 
 
 ## Disposable KVM executor
 
-The [launcher](src/polyagent_runtime/executor.py) runs on a trusted Linux control host with a local Docker daemon, its CLI at `/usr/bin/docker`, x86-64 KVM, and access to the approved launcher image. Docker daemon access carries host privileges. Keep it away from the API and from every guest. Use a dedicated host with no unrelated tenants. The image gives QEMU just the KVM device, a read-only root, no network, a private temporary directory and bounded CPU, memory and process count. The guest has its own Linux kernel, one virtual CPU and 384 MiB of RAM. The launcher requires [KVM acceleration](https://www.qemu.org/docs/master/system/security.html) on the pc machine type. No emulation fallback is enabled.
+The [launcher](src/polyagent_runtime/executor.py) runs on a trusted Linux control host with a local Docker daemon, its CLI at `/usr/bin/docker`, x86-64 KVM, and access to the approved launcher image. Docker daemon access carries host privileges. Keep it away from the API and from every guest. Use a dedicated host with no unrelated tenants. The image gives QEMU just the KVM device, a read-only root, no network, a private temporary directory and bounded CPU, memory and process count. The standard guest has its own Linux kernel, one virtual CPU and 384 MiB of RAM. The launcher requires [KVM acceleration](https://www.qemu.org/docs/master/system/security.html) on the pc machine type. No emulation fallback is enabled.
 
 Build on a trusted, connected staging host. The base image is pinned. The Debian packages resolve at build time. Review and retain the resulting image ID and installed package versions before authorizing a build. Repeat qualification after rebuilding. Use the numeric group of the Docker host's KVM device, which can differ from the client host's group.
 
@@ -661,6 +661,36 @@ uv run --locked python -m pytest -v tests/test_executor.py
 The opt-in tests run synthetic Python and BusyBox commands, including a failing test and its repair. Check for skips. Separate cases change the inspected configuration of a stopped container to test refusal before boot. The launcher verifies the image, user, device, mounts, network and resource settings before starting the container. Only the trusted launcher sees Docker. The guest receives a bounded set of text files and one argument vector over standard input through the launcher's temporary boot archive. It runs as UID 10001 in `/work`, with a fixed environment and no inherited credentials. There are no host shares, package downloads, persistent guest files, graphical Python modules or network interfaces other than loopback.
 
 The result distinguishes launch failure, exit, signal and timeout. Each stream returns at most 8,192 bytes of UTF-8 text with a truncation flag. Invalid UTF-8 sequences and NUL bytes become replacement characters before truncation. An ordinary non-interactive command has eight seconds of elapsed time, five CPU seconds per process and 96 MiB of address space per process. A guest program can report false information. Its output is untrusted and a zero exit code alone cannot establish a correct solution. The host returns the immutable launcher image ID and the hash of the input. After an interruption check `guest_allocated` in the run status. Restart a worker on the original Docker daemon with the same image. Each poll checks for one abandoned guest on that host. A failed attempt moves behind other pending entries. Cleanup checks the daemon once before taking a run lock. It releases the run lock before reconciling the container, then holds the registration lock for up to seven Docker calls. Each call has a 15-second timeout. This allows up to 105 seconds of Docker calls while holding that lock, plus 15 seconds for the initial query. A slow daemon can delay a late release and the next claim on that worker. Use PostgreSQL's default READ COMMITTED isolation for the queue. The worker needs a fresh snapshot after locking the run. After cancellation or lease expiry, the worker compares the full ID, image and executor label before stopping and removing the container. It checks for absence after removal and rechecks the daemon fingerprint after observing absence. Keep the local Docker socket stable. Separate CLI calls cannot detect a temporary switch away and back between the two fingerprint checks. A daemon change, persistent cleanup errors or an unavailable worker can leave the slot occupied. Keep the original worker and image available until all slots are closed. Inspect containers labelled `org.polyagent.executor=kvm` by full ID to find any stopped containers left before dispatch registration or by a standalone launcher. Confirm ownership before manual cleanup. A missing receipt cannot establish whether the command ran.
+
+### Observe local pages
+
+Build the optional launcher on the trusted staging host after building `runtime-guest:trial` as above. Stage a reviewed Linux x86-64 Playwright 1.66.0 installation and its matching Chromium headless shell, revision 1259 (160.0.8195.19). Use the Python package's `playwright/driver` as `DRIVER` and the extracted `chrome-headless-shell-linux64` directory as `SHELL_DIR`. Verify both sources and permissions before building. Keep the driver license, notice, third-party notices and shell license with the build. The repository distributes no binaries. Pin the resulting image by ID and qualify it on the control host.
+
+```bash
+set -eu
+stage="$(mktemp -d)"
+mkdir -p "$stage/browser/driver" "$stage/browser/chrome"
+tar -C deploy/browser -cf - Dockerfile .dockerignore pack.py browser.js | tar -C "$stage" -xf -
+tar -C "$DRIVER" -cf - node package | tar -C "$stage/browser/driver" -xf -
+tar -C "$SHELL_DIR" -cf - . | tar -C "$stage/browser/chrome" -xf -
+docker build --build-arg EXECUTOR=runtime-guest:trial -t runtime-browser:trial "$stage"
+export RUNTIME_TEST_BROWSER_IMAGE="$(docker image inspect runtime-browser:trial --format '{{.Id}}')"
+uv run --locked --group demo python scripts/demo.py --test
+```
+
+Keep the standard test image and group from the previous section. Check that both browser tests with a real guest ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
+
+Migrate the database and configure the external agent worker and API with the browser image ID as `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_BROWSER=1`. The default is off. Keep previous workers available to drain runs pinned to earlier images. On a [workspace run](#session-workspaces), set both `workspace` and `browser` to true. Planning and assigned checks cannot use this tool. A sample `workspace_browser` proposal has these arguments.
+
+```json
+{"files":["index.html","panel.html","app.js"],"tabs":["index.html"],"tab":0,"visit":"","back":false,"frame":"panel.html"}
+```
+
+Review the `browse` effect, all selected files including scripts, image, version and input hash before approving. One foreground call opens up to four HTML tabs in order. It selects a zero-based tab, optionally visits another selected HTML file and optionally goes back after that visit. Use an empty frame for the main document or give a unique child frame path. List all allowed resources in `files`, up to 16 files ending in `.html`, `.css`, `.js` or `.txt`. All tabs share this set and temporary site storage during the call. Use only synthetic inputs. Each subsequent call starts empty.
+
+Inspect the owner's `tool.completed` event in [the event stream](#http-example). Compare `result.content`, the text supplied to the model, with `result.command.screen`, a base64 JPEG of the selected tab's 800 × 480 viewport. Verify `screen_bytes` and `screen_sha256` before opening it in an isolated viewer. Accessibility labels in the selected frame and console text across tabs can be invisible in the screenshot. Treat every observation, including apparent approval prompts, as untrusted. The model receives bounded text, size and digest. The screenshot field stays in the owner's event. Patterns cannot detect all sensitive content.
+
+Check `observation.truncated`, `blocked` and the outcome before drawing conclusions. Request diagnostics cover intercepted calls, and some browser policies block a load before interception. A missing frame, ambiguous selection, unstable page or screenshot over 64 KiB can yield `browser_error`. The guest stops waiting for the browser after 18 seconds. A timeout or withheld result has no usable screenshot. Follow [guest recovery](ARCHITECTURE.md#workspace-operations) on interruption. Request a new observation with fresh approval to try again. This tool offers no external sites, downloads, form submission or persistent element handles.
 
 ## Development container
 

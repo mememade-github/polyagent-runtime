@@ -61,6 +61,7 @@ def boot():
     request = sys.stdin.buffer.readline(MAX_INPUT + 1)
     if len(request) > MAX_INPUT:
         raise ValueError("Input limit")
+    browser = "browser" in json.loads(request)
     nonce = secrets.token_hex(24)
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         root = Path(directory)
@@ -70,10 +71,15 @@ def boot():
         archive = root / "guest.cpio"
         shutil.copyfile("/executor/base.cpio", archive)
         with archive.open("ab") as output:
+            if browser:
+                with open("/executor/browser.cpio", "rb") as extension:
+                    shutil.copyfileobj(extension, output)
+                shutil.copyfile("/executor/browser.js", root / "browser.js")
+                (root / "browser.js").chmod(0o444)
             subprocess.run(
                 ["cpio", "-o", "--format=newc", "--quiet", "--owner=0:0"],
                 cwd=root,
-                input=b"job\n",
+                input=b"job\nbrowser.js\n" if browser else b"job\n",
                 stdout=output,
                 check=True,
             )
@@ -84,7 +90,7 @@ def boot():
             "-cpu",
             "host",
             "-m",
-            "384M",
+            "1792M" if browser else "384M",
             "-smp",
             "1",
             "-no-reboot",

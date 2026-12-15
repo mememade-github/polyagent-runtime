@@ -1,0 +1,6 @@
+*
+!pack.py
+!browser.js
+!browser/driver/node
+!browser/driver/package/**
+!browser/chrome/**

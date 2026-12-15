@@ -655,12 +655,21 @@ def _tasks(db, session_id, plan_id):
 
 
 class Store:
-    def __init__(self, dsn: str, *, policy: str = "read-v1", workspace_image: str | None = None):
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        policy: str = "read-v1",
+        workspace_image: str | None = None,
+        browser: bool = False,
+    ):
         _require(_text(policy))
         self.dsn = dsn
         self.policy = policy
         _require(workspace_image is None or IMAGE.fullmatch(workspace_image))
         self.workspace_image = workspace_image
+        _require(type(browser) is bool and (not browser or workspace_image))
+        self.browser = browser
 
     def migrate(self) -> None:
         with psycopg.connect(self.dsn, row_factory=dict_row) as db:
@@ -725,6 +734,7 @@ class Store:
                             (has_table_privilege(to_regclass('pauses'),'INSERT')
                               AND has_column_privilege(to_regclass('pauses'),'resumed_at','UPDATE')))
                           AND has_column_privilege('runs','workspace_image','SELECT')
+                          AND has_column_privilege('runs','browser','SELECT')
                           AND has_column_privilege('workspace_revisions','digest','SELECT')
                           AND EXISTS (SELECT 1 FROM pg_attribute
                                       WHERE attrelid='workspace_revisions'::regclass
@@ -1140,6 +1150,7 @@ class Store:
         eligible: frozenset[str] = frozenset(),
         max_tool_calls: int = 1,
         workspace: bool = False,
+        browser: bool = False,
         allow_questions: bool = False,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
@@ -1163,6 +1174,12 @@ class Store:
         if workspace:
             _require(mode == "agent" and self.workspace_image, "workspace_disabled")
             request["workspace_image"] = self.workspace_image
+        _require(type(browser) is bool)
+        if browser:
+            _require(
+                self.browser and workspace and not planning and task is None, "browser_disabled"
+            )
+            request["browser"] = True
         if max_tool_calls != 1:
             _require(mode == "agent")
             request["max_tool_calls"] = max_tool_calls
@@ -1293,8 +1310,8 @@ class Store:
                 _require(not previous, "guest_cleanup_pending")
             run = db.execute(
                 """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
-                   workspace_image,plan_id,deadline,parent_session)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                   workspace_image,plan_id,deadline,parent_session,browser)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (
                     session_id,
                     *owner,
@@ -1305,6 +1322,7 @@ class Store:
                     task.plan_id if task else None,
                     board["budget"]["deadline"] if task else None,
                     parent,
+                    browser,
                 ),
             ).fetchone()
             self._append(db, run, "run.queued", request)
@@ -1706,13 +1724,14 @@ class Store:
             picked = db.execute(
                 """SELECT id FROM runs WHERE mode=%s AND (background_approval IS NOT NULL)=%s
                            AND (workspace_image IS NULL OR workspace_image=%s)
+                           AND (%s OR NOT browser)
                            AND NOT EXISTS (SELECT FROM guests g WHERE g.run_id=runs.id AND g.released_at IS NULL)
                            AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                              AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
                            AND (status='queued'
                            OR (status='running' AND lease_until <= clock_timestamp()))
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1""",
-                (mode, background, self.workspace_image),
+                (mode, background, self.workspace_image, self.browser),
             ).fetchone()
             if not picked:
                 return None
@@ -1736,6 +1755,7 @@ class Store:
             _require(request and _digest(request) == run["request_digest"], "conflict")
             _require(request["mode"] == run["mode"], "conflict")
             _require(request.get("workspace_image") == run["workspace_image"], "conflict")
+            _require(request.get("browser", False) == run["browser"], "conflict")
             _require(request.get("task", {}).get("plan_id") == run["plan_id"], "conflict")
             if run["deadline"] is None or run["generation"] == 1:
                 db.execute(
@@ -1782,6 +1802,7 @@ class Store:
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
+                "browser": request.get("browser", False) and self.browser,
                 "check_commands": [c["argv"] for c in request.get("required_checks", [])],
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
@@ -1956,6 +1977,13 @@ class Store:
             if name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
+            elif name == "workspace_browser":
+                _require(
+                    self.browser and _event(db, run, "run.queued").get("browser"),
+                    "browser_disabled",
+                )
+                files = ws.browser_files(tree["files"], args)
+                bound["input_sha256"] = sha256(payload(files, None, browser=args)).hexdigest()
             elif name in ("run_command", "open_terminal"):
                 screen = (args["rows"], args["columns"]) if name == "open_terminal" else None
                 bound["input_sha256"] = sha256(
@@ -2036,6 +2064,7 @@ class Store:
                     "workspace_patch": "edit",
                     "run_command": "execute",
                     "open_terminal": "interactive",
+                    "workspace_browser": "browse",
                 }.get(call["name"], "read")
             row = db.execute(
                 """INSERT INTO approvals(run_id, session_id, tenant_id, user_id, digest, expires_at)
@@ -2263,6 +2292,7 @@ class Store:
                     snapshot = _snapshot(db, run["session_id"], body=False)
                     _require(
                         call["name"] in ws.TOOLS
+                        and (self.browser or call["name"] != "workspace_browser")
                         and call["policy"] == ws.POLICY
                         and self.workspace_image
                         and self.workspace_image == call["image"] == run["workspace_image"]
@@ -2790,7 +2820,8 @@ class Store:
                 "step": approved["step"],
             }
             result = {"version": call["version"]}
-            if call["name"] not in ("run_command", "open_terminal"):
+            browsing = call["name"] == "workspace_browser"
+            if not browsing and call["name"] not in ("run_command", "open_terminal"):
                 if updated is not None:
                     result["published"] = _publish(
                         db,
@@ -2885,6 +2916,9 @@ class Store:
 
         interactive = call["name"] == "open_terminal"
         options = {}
+        if browsing:
+            tree = ws.browser_files(tree, call["args"])
+            options = {"browser": call["args"]}
         if interactive:
             control, finish_terminal = self._terminal_handler(run_id, generation, call)
             options = {
@@ -2894,7 +2928,7 @@ class Store:
             }
         try:
             command = executor.run(
-                tree, call["args"]["argv"], before_start=dispatch, check=active, **options
+                tree, call["args"].get("argv"), before_start=dispatch, check=active, **options
             )
         except ExecutionError as exc:
             raise StorageError(str(exc)) from None
@@ -2902,12 +2936,19 @@ class Store:
             command["input_sha256"] == call["input_sha256"] and command["image"] == call["image"],
             "invalid_receipt",
         )
+        if browsing:
+            try:
+                command = ws.browser_receipt(command, call["args"])
+            except ws.WorkspaceError as exc:
+                raise StorageError(str(exc)) from None
         if any(ws.SECRET.search(command.get(key, "")) for key in ("stdout", "stderr")):
             command = {k: v for k, v in command.items() if k not in ("stdout", "stderr")}
             command["output_withheld"] = True
         result["command"] = command
         try:
             visible = result
+            if browsing:
+                visible = {**result, "command": {k: v for k, v in command.items() if k != "screen"}}
             if interactive:
                 visible = {
                     **result,

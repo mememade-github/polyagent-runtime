@@ -106,7 +106,10 @@ def main():
 
     try:
         image = os.getenv("RUNTIME_KVM_IMAGE")
-        store = Store(required("DATABASE_URL"), workspace_image=image)
+        browser = os.getenv("RUNTIME_KVM_BROWSER", "0")
+        if browser not in ("0", "1") or (browser == "1" and not image):
+            raise SystemExit("Invalid RUNTIME_KVM_BROWSER or missing RUNTIME_KVM_IMAGE")
+        store = Store(required("DATABASE_URL"), workspace_image=image, browser=browser == "1")
         if args.action == "migrate":
             store.migrate()
             return

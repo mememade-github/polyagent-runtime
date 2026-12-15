@@ -22,7 +22,7 @@ class ExecutionError(ValueError):
     """Public codes only. Do not forward daemon diagnostics or guest data as errors."""
 
 
-def payload(files: dict[str, str], argv: list[str], *, screen=None) -> bytes:
+def payload(files: dict[str, str], argv: list[str] | None, *, screen=None, browser=None) -> bytes:
     if (
         not isinstance(files, dict)
         or len(files) > 128
@@ -34,13 +34,21 @@ def payload(files: dict[str, str], argv: list[str], *, screen=None) -> bytes:
             or "\0" in data
             for name, data in files.items()
         )
-        or not isinstance(argv, list)
+    ):
+        raise ExecutionError("invalid_job")
+    if browser is not None:
+        if not isinstance(browser, dict) or argv is not None or screen is not None:
+            raise ExecutionError("invalid_job")
+        job = {"files": files, "browser": browser}
+    elif (
+        not isinstance(argv, list)
         or not 1 <= len(argv) <= 64
         or not all(isinstance(a, str) and "\0" not in a and len(a) <= 8192 for a in argv)
         or not argv[0]
     ):
         raise ExecutionError("invalid_job")
-    job = {"files": files, "argv": argv}
+    else:
+        job = {"files": files, "argv": argv}
     if screen is not None:
         if not isinstance(screen, tuple) or len(screen) != 2:
             raise ExecutionError("invalid_screen")
@@ -205,19 +213,22 @@ class Executor:
     def run(
         self,
         files: dict[str, str],
-        argv: list[str],
+        argv: list[str] | None,
         *,
         before_start=None,
         check=None,
         screen=None,
+        browser=None,
         handle=None,
         control_guard=None,
     ) -> dict:
         if (screen is None) != (handle is None):
             raise ExecutionError("invalid_screen")
-        data = payload(files, argv, screen=screen)
+        data = payload(files, argv, screen=screen, browser=browser)
         try:
-            return self._launch(data, before_start, check, handle, control_guard)
+            return self._launch(
+                data, before_start, check, handle, control_guard, browser is not None
+            )
         except (
             OSError,
             subprocess.SubprocessError,
@@ -228,7 +239,9 @@ class Executor:
         ):
             raise ExecutionError("executor_unavailable") from None
 
-    def _launch(self, data, before_start, check, handle, control_guard):
+    def _launch(self, data, before_start, check, handle, control_guard, browser):
+        memory = 3072 if browser else 896
+        tmpfs = "rw,noexec,nosuid,nodev,size=896m" if browser else TMPFS
         released = None
         user = f"65532:{self.kvm_gid}"
         container = _docker(
@@ -243,9 +256,9 @@ class Executor:
             "--network=none",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
-            f"--tmpfs=/tmp:{TMPFS}",
-            "--memory=896m",
-            "--memory-swap=896m",
+            f"--tmpfs=/tmp:{tmpfs}",
+            f"--memory={memory}m",
+            f"--memory-swap={memory}m",
             "--cpus=1",
             "--pids-limit=32",
             "--device=/dev/kvm:/dev/kvm:rw",
@@ -268,10 +281,12 @@ class Executor:
                 or cfg["Privileged"]
                 or cfg["DeviceRequests"]
                 or cfg["DeviceCgroupRules"]
-                or cfg["Tmpfs"] != {"/tmp": TMPFS}
+                or cfg["Tmpfs"] != {"/tmp": tmpfs}
+                or browser
+                and spec["Config"]["Labels"].get("org.polyagent.browser") != "chromium-1259"
                 or cfg["PidMode"]
                 or cfg["IpcMode"] != "private"
-                or cfg["MemorySwap"] != 896 << 20
+                or cfg["MemorySwap"] != memory << 20
                 or cfg["NetworkMode"] != "none"
                 or not cfg["ReadonlyRootfs"]
                 or cfg["CapAdd"]
@@ -285,7 +300,7 @@ class Executor:
                     }
                 ]
                 or "no-new-privileges" not in cfg["SecurityOpt"]
-                or cfg["Memory"] != 896 << 20
+                or cfg["Memory"] != memory << 20
                 or cfg["PidsLimit"] != 32
                 or cfg["NanoCpus"] != 1000000000
                 or cfg["LogConfig"]["Type"] != "none"
@@ -317,14 +332,19 @@ class Executor:
             result = _exchange(
                 container, data, check, checked_handle if handle else None, control_guard
             )
-            if not isinstance(result, dict) or result.get("status") not in (
-                "exited",
-                "signalled",
-                "timeout",
-                "launch_error",
-                "dependency_error",
-                "artifact_error",
-            ):
+            statuses = (
+                ("observed", "browser_error", "timeout")
+                if browser
+                else (
+                    "exited",
+                    "signalled",
+                    "timeout",
+                    "launch_error",
+                    "dependency_error",
+                    "artifact_error",
+                )
+            )
+            if not isinstance(result, dict) or result.get("status") not in statuses:
                 raise ExecutionError("invalid_receipt")
             return {**result, "image": self.image, "input_sha256": sha256(data).hexdigest()}
         finally:

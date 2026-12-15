@@ -239,6 +239,29 @@ def execute(job, nonce):
             if parent == WORK:
                 break
             os.chown(parent, 10001, 10001)
+    if "browser" in job:
+        with tempfile.TemporaryFile() as reply:
+            try:
+                proc = subprocess.run(
+                    ["/browser/driver/node", "/browser.js"],
+                    cwd=WORK,
+                    env={"HOME": "/tmp", "PATH": "/bin", "LANG": "C.UTF-8"},
+                    input=json.dumps(job).encode(),
+                    stdout=reply,
+                    stderr=subprocess.DEVNULL,
+                    user=10001,
+                    group=10001,
+                    extra_groups=[],
+                    umask=0o077,
+                    timeout=18,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {"status": "timeout"}
+            if proc.returncode or reply.tell() > 128 * 1024:
+                return {"status": "browser_error"}
+            reply.seek(0)
+            return {"status": "observed", "observation": json.load(reply)}
     if "terminal" in job:
         restrict()
         if job["terminal"]["argv"] == ["python-cells"]:

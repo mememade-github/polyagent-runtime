@@ -150,6 +150,9 @@ CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
 
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_image text CHECK (
     mode='agent' AND workspace_image ~ '^sha256:[0-9a-f]{64}$' OR workspace_image IS NULL);
+-- A claimant cannot see the submitted event before binding its owner.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS browser boolean NOT NULL DEFAULT false
+    CHECK (NOT browser OR workspace_image IS NOT NULL);
 -- Only a grant can route a call to the command supervisor. Keep routing
 -- visible to the queue before the claimant learns the owner of the run.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS background_approval text

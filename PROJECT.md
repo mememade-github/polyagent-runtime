@@ -12,6 +12,7 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 | [Gateway](src/polyagent_runtime/gateway.py) | One model alias behind a keyed LiteLLM proxy, streaming Chat Completions with at most one strict tool call, response validation and the token totals each response reports |
 | [Storage](src/polyagent_runtime/storage.py) | PostgreSQL session events, delivery receipts, queues, approvals, workspace revisions and owner-scoped documents in [one schema](src/polyagent_runtime/schema.sql) |
 | [KVM executor](REFERENCE.md#disposable-kvm-executor) | A separate agent worker can launch a fresh offline guest on a trusted Linux host for each approved command. [Workspace tools](src/polyagent_runtime/workspace.py) inspect and edit immutable session revisions. |
+| [Offline browser](REFERENCE.md#observe-local-pages) | An optional [Chromium controller](deploy/browser/browser.js) observes selected local pages in a disposable guest. |
 | [Tracing](src/polyagent_runtime/telemetry.py) | Optional OpenTelemetry spans at worker, model and tool boundaries |
 | [Image and stack](deploy/compose.yaml) | One CLI image and a single-host Compose stack with the database, migration, API, worker, proxy and optional Jaeger |
 | [Polyagent Inference](https://github.com/mememade-github/polyagent-inference) | Model downloads, profiles, engine lifecycle, inference optimizations and the local model HTTP service |

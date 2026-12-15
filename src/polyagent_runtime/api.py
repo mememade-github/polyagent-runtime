@@ -85,6 +85,7 @@ class Start(Input):
     planning: bool = False
     allow_questions: bool = False
     workspace: bool = False
+    browser: bool = False
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
@@ -306,6 +307,7 @@ def create_app(
                 eligible=reviewers(caller) if body.task else frozenset(),
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
+                browser=body.browser,
                 allow_questions=body.allow_questions,
                 required_checks=body.required_checks,
                 limits=body.limits,
