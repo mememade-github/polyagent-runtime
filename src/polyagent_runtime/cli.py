@@ -20,6 +20,7 @@ from .git_snapshot import SnapshotError, prepare
 from .grading import grade
 from .runner import Worker
 from .storage import StorageError, Store
+from .submissions import Receiver
 from .telemetry import configure_tracing
 from .workspace import WorkspaceError
 
@@ -157,6 +158,13 @@ def main():
                 mode=mode,
                 embedded_worker=not args.external_worker,
                 tracing=tracing,
+                receivers=tuple(
+                    TypeAdapter(list[Receiver]).validate_python(
+                        json.loads(
+                            os.getenv("RUNTIME_RECEIVERS", "[]"), object_pairs_hook=unique_fields
+                        )
+                    )
+                ),
             )
             uvicorn.run(app, host=args.host, port=args.port, access_log=False)
         finally:

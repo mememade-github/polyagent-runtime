@@ -387,6 +387,45 @@ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
+-- Separate from session events. Only the named reviewer can authorize a new
+-- effect after the originating run has ended. The API never queues a resend.
+CREATE TABLE IF NOT EXISTS submissions (
+    id text PRIMARY KEY,
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    recipient text NOT NULL,
+    original text REFERENCES submissions(id),
+    intent jsonb NOT NULL,
+    digest text NOT NULL,
+    status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','expired','cancelled','unknown','applied','declined','not_sent')),
+    expires_at timestamptz NOT NULL DEFAULT (clock_timestamp()+interval '5 minutes'),
+    decided_by text,
+    decided_at timestamptz,
+    receipt jsonb,
+    settled_at timestamptz,
+    CHECK ((status IN ('pending','expired')) = (decided_at IS NULL)),
+    CHECK ((status IN ('pending','expired')) = (decided_by IS NULL)),
+    CHECK ((status IN ('applied','declined')) = (receipt IS NOT NULL)),
+    CHECK ((status IN ('applied','declined','not_sent')) = (settled_at IS NOT NULL)),
+    FOREIGN KEY (run_id, session_id, tenant_id, user_id)
+        REFERENCES runs(id, session_id, tenant_id, user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS submission_source ON submissions(run_id)
+    WHERE original IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS submission_compensation ON submissions(original)
+    WHERE original IS NOT NULL AND status NOT IN ('cancelled','expired','not_sent');
+CREATE UNIQUE INDEX IF NOT EXISTS unknown_submission ON submissions(tenant_id,user_id,recipient)
+    WHERE status='unknown';
+DO $$
+BEGIN
+    CREATE POLICY open_submission ON submissions AS RESTRICTIVE FOR UPDATE
+        USING (status IN ('pending','unknown')) WITH CHECK (status<>'pending');
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 -- A direct user upload creates a new, independently addressable revision.
 CREATE TABLE IF NOT EXISTS memories (
     tenant_id text NOT NULL,
@@ -405,7 +444,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -516,6 +555,8 @@ GRANT SELECT ON previews TO polyagent_api, polyagent_worker;
 GRANT INSERT ON previews TO polyagent_approver;
 GRANT UPDATE(request_id,requested_at,revoked_at,body) ON previews TO polyagent_api;
 GRANT UPDATE(dispatched,answered,status,body) ON previews TO polyagent_worker;
+GRANT SELECT, INSERT, UPDATE(status,decided_by,decided_at,receipt,settled_at) ON submissions
+    TO polyagent_approver;
 GRANT SELECT, INSERT ON delivery_receipts, workspace_branches TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;

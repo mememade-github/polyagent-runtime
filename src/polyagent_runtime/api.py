@@ -21,6 +21,7 @@ from .harness import Read
 from .planning import Assignment, PlanControl, PlanRevision
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
+from .submissions import Receiver, Submissions
 from .workspace import Check, Control, Preview
 
 
@@ -140,9 +141,12 @@ class TaskReview(Input):
     accept: bool
 
 
-class Decision(Input):
+class SubmissionDecision(Input):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     approve: bool
+
+
+class Decision(SubmissionDecision):
     background: bool = False
 
 
@@ -154,6 +158,7 @@ def create_app(
     mode: str = "demo",
     embedded_worker: bool = True,
     tracing=None,
+    receivers: tuple[Receiver, ...] = (),
 ) -> FastAPI:
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
@@ -165,6 +170,7 @@ def create_app(
         or any(not (key.isascii() and key.isprintable()) or " " in key for key in credentials)
     ):
         raise ValueError("Invalid or duplicate runtime credential")
+    submissions = Submissions(store, receivers, principals)
     stop = Event()
     if mode not in MODES or (gateway is None) != (mode == "demo"):
         raise ValueError("Mode and model gateway disagree")
@@ -391,6 +397,26 @@ def create_app(
             f"id: {row['seq']}\nevent: {row['kind']}\ndata: {json.dumps(row)}\n\n" for row in rows
         )
         return Response(body, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    @app.get("/runs/{run_id}/submissions")
+    def list_submissions(run_id: UUID, caller: Caller):
+        return submissions.list(caller, str(run_id))
+
+    @app.post("/runs/{run_id}/submissions", status_code=201)
+    def propose_submission(run_id: UUID, caller: Caller):
+        return submissions.propose(caller, str(run_id))
+
+    @app.post("/runs/{run_id}/submissions/{original}/compensation", status_code=201)
+    def compensate(run_id: UUID, original: UUID, caller: Caller):
+        return submissions.propose(caller, str(run_id), str(original))
+
+    @app.post("/submissions/{identifier}/decision")
+    def decide_submission(identifier: UUID, body: SubmissionDecision, caller: Caller):
+        return submissions.decide(caller, str(identifier), body.digest, body.approve)
+
+    @app.post("/submissions/{identifier}/reconcile")
+    def reconcile_submission(identifier: UUID, caller: Caller):
+        return submissions.reconcile(caller, str(identifier))
 
     @app.get("/jobs")
     def jobs(caller: Caller, after: UUID | None = None, limit: int = 50):

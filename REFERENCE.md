@@ -120,6 +120,7 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
+| `GET` or `POST /runs/{id}/submissions` | Inspect or propose [delivery of a prepared form](#deliver-a-prepared-form). Decisions, reconciliation and compensation use the operation ID. |
 | `POST /runs/{id}/previews` | Grants a [service preview](#terminal-service-previews) to one viewer after probing the foreground program. |
 | `GET /runs/{id}/previews/{grant}` | Fetches root text for that viewer only. |
 | `DELETE /runs/{id}/previews/{grant}` | Revokes access with an approval-enabled owner credential. |
@@ -733,6 +734,31 @@ Approve a `workspace_interact` proposal like this one only after comparing the o
 ```
 
 The guest turns off page scripts, rechecks the document and viewport, activates the button and intercepts the local POST. Compare `observation.post_sha256` with `action.body_sha256`. A `prepared` receipt records a matching form body in the offline guest. It grants no permission to send it. If the browser prevents submission, the observation can remain `unverified`. On interruption use the same recovery procedure as for other browser actions. Never infer delivery from this receipt or the model's answer.
+
+### Deliver a prepared form
+
+The default is disabled. Use synthetic records only. A trusted local HTTP broker on a protected Unix socket must implement the contract below. The runtime has no public Internet fallback. Migrate PostgreSQL before starting the API. Configure only the API with `RUNTIME_RECEIVERS`, a JSON array with at most one entry per tenant and user. An example entry for the preceding form is shown below.
+
+```json
+[{"tenant":"sample","user":"author","approver":"sender","recipient":"orders","operation":"save","compensate":"undo","fields":["item"],"revision":"first","socket":"/run/example/orders.sock","contract":"atomic-receipt-v1"}]
+```
+
+Use an existing credential ID with approval rights. Use a dedicated socket under a directory that only the broker operator can change. The broker must authenticate the runtime at this boundary and attach its own downstream credentials. No browser headers or user bearer tokens are forwarded. Qualify each receiver with real duplicate, lost-response and lookup tests before registration. The capability response declares support. It cannot establish that the implementation keeps its promises.
+
+1. Finish an agent run with a `prepared` form as its last completed action. Use the named approver to call `POST /runs/{run}/submissions` without a body. The server returns 201 and a new operation. Inspect the decoded fields, ordered names, revision, file, target, document and screen hashes, receiver, operation, digest and expiry. A draft is unique per run. There is no send on creation.
+2. Submit `{"approve":true,"digest":"<returned digest>"}` to `POST /submissions/{id}/decision` within five minutes. The API checks the configured profile, workspace head and image again. A pending decision can be cancelled with `approve:false`. Changes require a new reviewed run. The model has no decision endpoint credentials.
+3. Read `GET /runs/{run}/submissions` with an approval-enabled credential of the same owner after losing a response. Inspect the operation status even on HTTP 200. A committed decision enters `unknown` before contact. A failed capability check gives `not_sent` if the API can record it. A missing record, disconnect or inconsistent receipt after dispatch leaves the operation `unknown`. Use `POST /submissions/{id}/reconcile` with the named approver to query the original ID. No reconciliation request sends the body again. Another send to this recipient for this owner remains blocked while an outcome is unknown. A process loss before dispatch can also leave an unresolved ID. Preserve the original profile and investigate with the receiver. Never switch recipients to bypass this state.
+4. Only a matching receiver receipt can give `applied` or `declined`. Once a decision has committed, cancelling the run or closing the client cannot undo the change. If the profile includes a compensation operation, request `POST /runs/{run}/submissions/{id}/compensation` for the applied original. Review its distinct ID, original ID, operation and empty body before making a separate decision. The original and compensation retain their own receipts. Omit `compensate` for an irreversible operation. A cancelled, expired or definitively unsent compensation can be proposed again with a fresh ID. A new proposal records the expired state of a pending offer past its deadline. An unknown outcome requires reconciliation first. Keep both the original and every subsequent decision for inspection.
+
+To change reviewers, stop the old API instances and remove the old credential. Restart with the new approver under a distinct ID for the same tenant and user. Keep the receiver, contract, fields, revision, socket and operations unchanged. The replacement can query an unknown delivery and propose its own compensation, or cancel a pending decision. It cannot approve a predecessor's proposal. Changing the route itself prevents reconciliation. Restore the trusted original route or investigate directly with the recipient. Stopping an API cannot retract an already dispatched operation.
+
+#### Broker contract
+
+Use HTTP over the configured local socket with host `broker.invalid`. Redirects and compressed responses are refused. Return uncompressed HTTP 200 with a single UTF-8 JSON object of at most 4096 bytes. Each connection uses a three-second inactivity timeout.
+
+* Before dispatch, `GET /capabilities` must return exactly `contract`, `revision`, `recipient`, `operation`, `compensate` (null if absent) and the ordered `fields` list from the approved profile.
+* Accept `POST /operations/{id}` with `X-Intent` (approval digest), `X-Receiver`, `X-Revision` and `X-Operation`. Only compensation includes `X-Original`. The body is the approved UTF-8 form encoded as `application/x-www-form-urlencoded`, or empty for compensation. Check the profile again when receiving the POST. Enforce unique operation IDs, reject reuse with a different intention, and atomically store the effect and its receipt. For an identical duplicate return the stored receipt. Recheck the original's owner and applied state before compensation.
+* Serve the same durable receipt on `GET /operations/{id}` with the same identifying headers. Bind the ID to the authenticated caller. Return only `id`, `recipient`, `operation`, `original` (null for the first operation), `body_sha256` (lowercase hex over actual bytes), `digest` from `X-Intent`, `status` (`applied` or definitive `declined`) and `receipt` (1 to 80 ASCII letters, digits, underscores or hyphens). Return 404 for a missing record. Do not report a pending request as declined.
 
 ## Development container
 

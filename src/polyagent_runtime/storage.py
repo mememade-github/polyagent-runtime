@@ -743,7 +743,9 @@ class Store:
                             has_table_privilege('workspace_revisions','SELECT')
                             AND has_table_privilege('workspace_revisions','INSERT')))
                           AND CASE WHEN current_user='polyagent_approver'
-                              THEN has_table_privilege(to_regclass('previews'),'INSERT')
+                              THEN has_table_privilege(to_regclass('submissions'),'INSERT')
+                                  AND has_column_privilege(to_regclass('submissions'),'receipt','UPDATE')
+                                  AND has_table_privilege(to_regclass('previews'),'INSERT')
                                   AND has_table_privilege('approvals','INSERT')
                               ELSE has_table_privilege(to_regclass('previews'),'SELECT')
                                   AND has_column_privilege(to_regclass('previews'),'body','UPDATE')
