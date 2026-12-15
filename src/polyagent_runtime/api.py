@@ -6,7 +6,7 @@ import re
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 from threading import Event, Thread
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -196,6 +196,12 @@ class Receipt(Input):
 class Answer(Input):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     text: str = Field(min_length=1, max_length=2048)
+
+
+class MCPAnswer(Input):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action: Literal["accept", "decline", "cancel"]
+    content: dict[str, str] | None = Field(default=None, max_length=8)
 
 
 class Revision(Input):
@@ -866,6 +872,16 @@ def create_app(
         if store.cancel(caller.owner, str(run_id)):
             return Response(status_code=202, headers={"Location": f"/runs/{run_id}/jobs"})
         return Response(status_code=204)
+
+    @app.post("/runs/{run_id}/mcp/answer", status_code=204)
+    def mcp_answer(run_id: UUID, body: MCPAnswer, caller: Caller):
+        store.mcp_input(caller.owner, str(run_id), caller.id, body.model_dump())
+
+    @app.post("/runs/{run_id}/mcp/decision", status_code=204)
+    def mcp_decision(run_id: UUID, body: SubmissionDecision, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.mcp_input(caller.owner, str(run_id), caller.id, body.model_dump())
 
     @app.post("/questions/{question_id}/answer", status_code=204)
     def answer(question_id: UUID, body: Answer, caller: Caller):

@@ -3,7 +3,7 @@
 import re
 from datetime import datetime, timedelta
 
-from .mcp_client import Unavailable
+from .mcp_client import Unavailable, fingerprint
 
 
 class Waiting(Exception):
@@ -94,3 +94,37 @@ def progress(result, prior=None):
     else:
         _require(not {"result", "error", "inputRequests"}.intersection(result))
     return state
+
+
+def prompt(requests, server, call):
+    """Admit one input round for the approved tool. Never forward server prose on a mismatch."""
+    _require(call.get("elicitation") and isinstance(requests, dict) and len(requests) == 1)
+    key, request = next(iter(requests.items()))
+    _require(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key))
+    _require(
+        isinstance(request, dict)
+        and set(request) == {"method", "params"}
+        and request["method"] == "elicitation/create"
+    )
+    params = request["params"]
+    _require(isinstance(params, dict))
+    params = {"mode": "form", **params}
+    _require(
+        any(
+            p.tool == call["args"]["name"] and fingerprint(p.request()) == fingerprint(params)
+            for p in server.elicitation
+        )
+    )
+    return {"key": key, "params": params}
+
+
+def response(prompt, action, content):
+    _require(action in ("accept", "decline", "cancel"))
+    params = prompt["params"]
+    if action != "accept" or params["mode"] == "url":
+        _require(content is None)
+        return {"action": action}
+    fields = params["requestedSchema"]["properties"]
+    _require(isinstance(content, dict) and fields.keys() == content.keys())
+    _require(all(v in fields[k]["enum"] for k, v in content.items()))
+    return {"action": action, "content": content}

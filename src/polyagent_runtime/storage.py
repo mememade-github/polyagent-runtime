@@ -914,6 +914,22 @@ def _remote_task(db, run, op):
         return row["data"]["task"]
 
 
+def _interaction(db, run, op):
+    rows = db.execute(
+        """SELECT kind, data FROM events WHERE run_id=%s AND data->>'call_id'=%s
+        AND kind IN ('mcp.prompt','mcp.answer','mcp.decision','mcp.sending','mcp.sent') ORDER BY seq""",
+        (run["id"], op["call_id"]),
+    ).fetchall()
+    return {r["kind"].split(".")[1]: r["data"] for r in rows}
+
+
+def _clean_input(rules, value):
+    _require(
+        not rules.classify(value) and not ws.SECRET.search(json.dumps(value, ensure_ascii=False)),
+        "policy_access",
+    )
+
+
 def _task_clock(db):
     return db.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
 
@@ -1735,6 +1751,8 @@ class Store:
             "plan.controlled",
             "task.reviewed",
             "input.answered",
+            "mcp.answer",
+            "mcp.decision",
             "terminal.input",
             "preview.granted",
             "preview.revoked",
@@ -2574,6 +2592,14 @@ class Store:
                 }
             approval = _approval(db, run) if run["status"] == "awaiting_approval" else None
             question = None
+            interaction = None
+            if approval and run["mcp_poll_at"]:
+                interaction = _interaction(db, run, outstanding)
+                approval = None
+                if status == "awaiting_approval":
+                    status = (
+                        "awaiting_mcp_review" if "answer" in interaction else "awaiting_mcp_input"
+                    )
             if approval and approval["effect"] == "input":
                 question, approval = approval, None
                 if status == "awaiting_approval":
@@ -2593,6 +2619,7 @@ class Store:
                 "reads": _read_evidence(db, run),
                 "checks": _checks(db, run),
                 "unconfirmed_command": outstanding,
+                **({"mcp_input": interaction} if interaction else {}),
                 **(
                     {
                         "mcp_task": {
@@ -3044,6 +3071,16 @@ class Store:
                 )
                 return retired.rowcount == 1
             _scope(db, (run["tenant_id"], run["user_id"]))
+            if run["status"] == "awaiting_approval" and run["mcp_poll_at"]:
+                error = (
+                    "time_limit"
+                    if not _time_remaining(db, run)
+                    else "expired"
+                    if _expired(db, _approval(db, run))
+                    else "mcp_task_expired"
+                )
+                self._stop(db, {**run, "worker": worker}, error, {"usage": None})
+                return True
             if not _time_remaining(db, run) and (
                 run["status"] == "queued" or run["deadline"] <= run["approval_until"]
             ):
@@ -3828,6 +3865,13 @@ class Store:
                     "external": server.external,
                     "server_version": server.version,
                     **({"tasks": True} if server.tasks and args.kind == "tools" else {}),
+                    **(
+                        {"elicitation": True}
+                        if args.kind == "tools"
+                        and request.get("allow_questions")
+                        and any(p.tool == args.name for p in server.elicitation)
+                        else {}
+                    ),
                     "definition_sha256": entry["sha256"],
                     "arguments": parsed,
                 }
@@ -3983,6 +4027,7 @@ class Store:
             _require(
                 run["mode"] == "agent"
                 and run["status"] == "awaiting_approval"
+                and not run["mcp_poll_at"]
                 and not _pause(db, run),
                 "conflict",
             )
@@ -4069,7 +4114,12 @@ class Store:
             run = _run(db, row["run_id"], missing="conflict")
             _require(run["status"] == "awaiting_approval" and not _pause(db, run), "conflict")
             approval = _approval(db, run)
-            _require(approval_id == approval["id"] and digest == approval["digest"], "conflict")
+            _require(
+                not run["mcp_poll_at"]
+                and approval_id == approval["id"]
+                and digest == approval["digest"],
+                "conflict",
+            )
             _require(approval["effect"] != "input", "conflict")
             _require(
                 type(background) is bool
@@ -4204,6 +4254,74 @@ class Store:
             alias, rules.mcp[alias], mcp_client.credential(alias), rules.network, authorize
         )
 
+    def mcp_input(self, owner, run_id, by, body):
+        """Bind the requester's choice and a second credential's release to one prompt."""
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            _require(
+                run["status"] == "awaiting_approval" and run["mcp_poll_at"] and not _pause(db, run),
+                "conflict",
+            )
+            op = _outstanding(db, run_id)
+            approval = _approved(db, run)
+            _require(
+                op
+                and approval
+                and approval["id"] == op["approval_id"]
+                and approval["digest"] == op["digest"],
+                "conflict",
+            )
+            call = approval["call"]
+            recipient = approval["authority"]["subject"]
+            review = "approve" in body
+            _require((by != recipient) if review else (by == recipient), "recipient_mismatch")
+            _tool_authority(db, run, call, prior=approval, reviewer=by if review else None)
+            _, rules = authorization.current(db)
+            state = _remote_task(db, run, op)
+            pending = _interaction(db, run, op)
+            item = pending["prompt"]
+            _require(
+                state["taskId"] == item["taskId"] and state["status"] == "input_required",
+                "conflict",
+            )
+            actor = {**run, "worker": by}
+            _require(_time_remaining(db, run), "time_limit")
+            _require(
+                not _expired(db, approval) and _task_clock(db) < run["approval_until"], "expired"
+            )
+            if not review:
+                _require(body["digest"] == item["prompt_digest"], "conflict")
+                try:
+                    answer = mcp_tasks.response(item, body["action"], body.get("content"))
+                except mcp_client.Unavailable:
+                    raise StorageError("invalid_answer") from None
+                _clean_input(rules, answer)
+                data = {
+                    "call_id": call["id"],
+                    "by": by,
+                    "response": answer,
+                    "answer_digest": _digest([item, by, answer]),
+                }
+                if "answer" in pending:
+                    _require(data == pending["answer"], "conflict")
+                    return
+                self._append(db, actor, "mcp.answer", data)
+            else:
+                _require(
+                    "answer" in pending and pending["answer"]["answer_digest"] == body["digest"],
+                    "conflict",
+                )
+                self._append(db, actor, "mcp.decision", {"call_id": call["id"], "by": by, **body})
+                if body["approve"]:
+                    db.execute("UPDATE runs SET status='queued' WHERE id=%s", (run_id,))
+                else:
+                    db.execute("SET LOCAL ROLE polyagent_api")
+                    _release(db, run, "cancelled")
+                    self._append(db, actor, "run.cancelled", {})
+            _require(
+                _time_remaining(db, run) and _task_clock(db) < run["approval_until"], "expired"
+            )
+
     def mcp_menu(self, run_id, generation, messages):
         client = self._mcp_client(run_id, generation, messages)
         return mcp_calls.menu(client.review())
@@ -4230,6 +4348,8 @@ class Store:
         client = self._mcp_client(run_id, generation, call)
         args = mcp_calls.Request.model_validate(call["args"])
         entry = mcp_calls.select(client.review(), args)
+        if call.get("elicitation"):
+            client.input_tool = args.name
         _require(
             entry["sha256"] == call["definition_sha256"]
             and args.arguments() == call["arguments"]
@@ -4264,6 +4384,8 @@ class Store:
                     _require(not _expired(db, approval), "expired")
                     mcp_tasks.check(task, _task_clock(db))
                     _tool_authority(db, run, call, prior=approval)
+                    session = _interaction(db, run, op)
+                    _require("sending" not in session or "sent" in session, "mcp_update_unresolved")
                 key = task["taskId"]
                 try:
                     response = client.call("tasks/get", {"taskId": key}, key)
@@ -4273,6 +4395,20 @@ class Store:
                     )
                     raise mcp_tasks.Waiting from None
                 update = mcp_tasks.progress(response, task)
+                if task["status"] == "input_required" and "sent" not in session:
+                    _require(
+                        update["status"] in ("input_required", "failed", "cancelled"),
+                        "mcp_task_invalid",
+                    )
+                if update["status"] == "input_required" and call.get("elicitation"):
+                    prompt = mcp_tasks.prompt(response["inputRequests"], client.server, call)
+                    if session:
+                        self._send_answer(
+                            run_id, generation, approval, op, task, update, prompt, client
+                        )
+                        prompt = None
+                    self._record_task(run_id, generation, approval, op, update, task, prompt=prompt)
+                    raise mcp_tasks.Waiting
                 if update["status"] == "completed":
                     result = mcp_calls.decode(args, entry, response["result"])
                     _require(key not in result["content"], "mcp_task_echo")
@@ -4306,7 +4442,70 @@ class Store:
             self._append(db, run, "tool.completed", {**op, "result": result})
             return result
 
-    def _record_task(self, run_id, generation, approval, op, update, prior, *, interrupted=False):
+    def _send_answer(self, run_id, generation, approval, op, task, update, prompt, client):
+        call = approval["call"]
+
+        def verify(db, run):
+            _require(_approved(db, run) == approval and _outstanding(db, run_id) == op, "conflict")
+            _require(_remote_task(db, run, op) == task and not _expired(db, approval), "expired")
+            now = _task_clock(db)
+            mcp_tasks.check(task, now)
+            mcp_tasks.check(update, now)
+            records = _interaction(db, run, op)
+            _require("decision" in records and "sent" not in records, "mcp_update_unresolved")
+            item = records["prompt"]
+            answer = records["answer"]
+            decision = records["decision"]
+            by = approval["authority"]["subject"]
+            _require(
+                all(item[k] == v for k, v in {**op, **prompt}.items())
+                and item["taskId"] == task["taskId"]
+                and item["server"] == call["server"]
+                and answer["by"] == by
+                and decision["by"] != by
+                and decision["approve"] is True
+                and decision["digest"]
+                == answer["answer_digest"]
+                == _digest([item, by, answer["response"]]),
+                "mcp_input_changed",
+            )
+            _tool_authority(db, run, call, prior=approval, reviewer=decision["by"])
+            _, rules = authorization.current(db)
+            _clean_input(rules, [item, answer, update])
+            return records
+
+        def authorize_send():
+            with self._leased(run_id, generation, boundary=True) as (db, run):
+                _require(verify(db, run).get("sending") == evidence, "conflict")
+
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            records = verify(db, run)
+            _require("sending" not in records, "mcp_update_unresolved")
+            evidence = {
+                "call_id": op["call_id"],
+                "answer_digest": records["answer"]["answer_digest"],
+            }
+            self._append(db, run, "mcp.sending", evidence)
+        client.authorize = authorize_send
+        try:
+            reply = client.call(
+                "tasks/update",
+                {
+                    "taskId": task["taskId"],
+                    "inputResponses": {prompt["key"]: records["answer"]["response"]},
+                },
+                task["taskId"],
+            )
+            _require(reply.keys() <= {"resultType", "_meta"}, "mcp_update_unresolved")
+        except mcp_client.Unavailable:
+            raise StorageError("mcp_update_unresolved") from None
+        with self._leased(run_id, generation) as (db, run):
+            _require(verify(db, run).get("sending") == evidence, "conflict")
+            self._append(db, run, "mcp.sent", evidence)
+
+    def _record_task(
+        self, run_id, generation, approval, op, update, prior, *, interrupted=False, prompt=None
+    ):
         call = approval["call"]
         with self._leased(run_id, generation) as (db, run):
             _require(_approved(db, run) == approval and _outstanding(db, run_id) == op, "conflict")
@@ -4333,7 +4532,9 @@ class Store:
                 self._append(db, run, "mcp.progress" if prior else "mcp.created", data)
             except psycopg.errors.UniqueViolation:
                 raise StorageError("mcp_duplicate_task") from None
-            if update["status"] in ("failed", "cancelled", "input_required"):
+            if update["status"] in ("failed", "cancelled") or (
+                update["status"] == "input_required" and not call.get("elicitation")
+            ):
                 self._stop(db, run, "mcp_task_" + update["status"], {"usage": None})
                 return
             # Queue by database time. No worker sleeps on an open connection.
@@ -4347,7 +4548,33 @@ class Store:
                     run_id,
                 ),
             )
-            if pause := _pause(db, run):
+            if prompt:
+                _clean_input(rules, prompt)
+                item = {
+                    **op,
+                    **prompt,
+                    "untrusted": True,
+                    "server_name": rules.mcp[call["server"]].name,
+                    "server": call["server"],
+                    "destination": call["destination"],
+                    "taskId": update["taskId"],
+                    "tool": call["args"]["name"],
+                }
+                self._append(
+                    db,
+                    run,
+                    "mcp.prompt",
+                    {**item, "prompt_digest": _digest([run_id, run["session_id"], item])},
+                )
+                db.execute(
+                    """UPDATE runs SET approval_until=least(%s::timestamptz,%s::timestamptz)
+                    WHERE id=%s""",
+                    (approval["expires_at"], mcp_tasks.expiry(update), run_id),
+                )
+                _release(db, run, "awaiting_approval")
+                if pause := _pause(db, run):
+                    self._confirm_pause(db, {**run, "status": "awaiting_approval"}, pause)
+            elif pause := _pause(db, run):
                 self._confirm_pause(db, run, pause)
             else:
                 _release(db, run, "queued")

@@ -35,6 +35,7 @@ class Step(ws.Arguments):
     ]
     args: dict
     output: str | None
+    interaction: dict | None = None
 
 
 class Task(ws.Arguments):
@@ -48,6 +49,12 @@ class Task(ws.Arguments):
         )
         _require(len(self.steps) <= self.request.get("max_tool_calls", 1))
         for i, step in enumerate(self.steps):
+            if step.interaction is not None:
+                _require(
+                    step.tool == mcp_calls.NAME
+                    and step.output is not None
+                    and self.request.get("allow_questions")
+                )
             if step.tool == "ask_user":
                 _require(self.request.get("allow_questions") is True)
                 _require(step.args == {} and step.output is not None)
@@ -217,6 +224,34 @@ def _page(events, step):
     }
 
 
+def _response(stream, event, prompt, call, request, step, state):
+    item = {k: v for k, v in prompt.items() if k != "prompt_digest"}
+    digest = _digest([event["run_id"], event["session_id"], item])
+    _require(
+        prompt["prompt_digest"] == digest
+        and prompt["untrusted"] is True
+        and prompt["server_name"]
+        and item["server"] == call["server"]
+        and item["destination"] == call["destination"]
+        and item["tool"] == call["args"]["name"]
+        and item["taskId"] == state["taskId"]
+        and state["status"] == "input_required"
+    )
+    answer = _take(stream, "mcp.answer")
+    decision = _take(stream, "mcp.decision")
+    response = answer["response"]
+    binding = _digest([prompt, answer["by"], response])
+    _require(
+        answer["call_id"] == call["id"] == decision["call_id"]
+        and answer["by"] == request["recipient"] != decision["by"]
+        and binding == answer["answer_digest"] == decision["digest"]
+        and decision["approve"] is True
+        and response == mcp_tasks.response(item, response["action"], response.get("content"))
+        and step.interaction == {"key": item["key"], "params": item["params"], "response": response}
+    )
+    return {"call_id": call["id"], "answer_digest": binding}
+
+
 def _step(stream, index, step, request, files, seen, terminal, previous, events=()):
     question = step.tool == "ask_user"
     proposal = _take(stream, "input.requested" if question else "approval.requested")
@@ -318,14 +353,23 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
         _require(decision["by"] != request["recipient"])
         receipt("tool.started")
     event = next(stream)
-    prior = None
+    prior = answer = None
+    sent = needs_input = False
     if step.tool == mcp_calls.NAME and event["kind"] == "mcp.created":
         _require(call.get("tasks") is True and remote.kind == "tools")
         while True:
             record = receipt("mcp.progress" if prior else "mcp.created", event)
             state = record.get("task")
             mcp_tasks.verify(state, prior)
-            _require(state["status"] in ("working", "completed"))
+            if state["status"] == "input_required":
+                _require(
+                    call.get("elicitation") is True
+                    and request.get("allow_questions")
+                    and step.interaction
+                )
+                needs_input = True
+            else:
+                _require(state["status"] in ("working", "completed") and (not needs_input or sent))
             stamp = datetime.fromisoformat(event["created_at"])
             _require(stamp.tzinfo and stamp < datetime.fromisoformat(proposal["expires_at"]))
             mcp_tasks.check(state, stamp)
@@ -333,14 +377,30 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             if prior:
                 mcp_tasks.check(prior, stamp)
                 _require(
-                    state["status"] == "working"
+                    state["status"] in ("working", "input_required")
                     or record.get("interrupted") is True
                     and state == prior
                 )
             prior = state
             event = next(stream)
+            if event["kind"] == "mcp.prompt":
+                _require(answer is None)
+                answer = _response(
+                    stream, event, receipt("mcp.prompt", event), call, request, step, state
+                )
+                event = next(stream)
+            if event["kind"] == "mcp.sending":
+                _require(
+                    answer
+                    and not sent
+                    and event["data"] == answer
+                    and _take(stream, "mcp.sent") == answer
+                )
+                sent = True
+                event = next(stream)
             if event["kind"] != "mcp.progress":
                 break
+    _require(needs_input == sent == (step.interaction is not None))
     result = receipt("tool.completed", event)["result"]
     if prior:
         final = result.get("remote_task")
@@ -401,6 +461,7 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
 def _effects(events):
     """Check local checkpoint and resume pairs around an approved MCP task."""
     approval = pending = paused = None
+    waiting = False
     tags = set()
     for event in events:
         kind, data = event["kind"], event["data"]
@@ -416,11 +477,15 @@ def _effects(events):
             _require(
                 data.get("id") == pending
                 and data.get("approval_id") == approval
-                and data.get("return_to") == "queued"
+                and data.get("return_to") == ("awaiting_approval" if waiting else "queued")
                 and data.get("generation") == event["generation"]
             )
             paused = event["seq"]
         elif kind not in {"run.claimed", "policy.model"}:
+            if kind in ("approval.requested", "mcp.prompt"):
+                waiting = True
+            if kind in ("approval.granted", "mcp.decision"):
+                waiting = False
             if kind == "approval.requested":
                 _require(not pending)
                 call = data["call"]

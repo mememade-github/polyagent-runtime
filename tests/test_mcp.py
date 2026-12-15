@@ -66,6 +66,8 @@ def peer(tmp_path, monkeypatch):
             meta = req["params"]["_meta"]
             assert meta[mcp.PREFIX + "protocolVersion"] == mcp.VERSION
             capabilities = {"extensions": {mcp.TASKS: {}}} if p.server.get("tasks") else {}
+            if getattr(p, "allow", False) and method in ("tools/call", "tasks/get", "tasks/update"):
+                capabilities["elicitation"] = {"form": {}, "url": {}}
             assert meta[mcp.PREFIX + "clientCapabilities"] == capabilities
             info = {"name": "sample", "version": "2" if p.failure == "version" else "1"}
             result = {"_meta": {mcp.PREFIX + "serverInfo": info}, "resultType": "complete"}
@@ -108,9 +110,14 @@ def peer(tmp_path, monkeypatch):
                         self.close_connection = True
                         return
                     result = {**p.state, "resultType": "task"}
-            elif method in ("tasks/get", "tasks/cancel"):
+            elif method in ("tasks/get", "tasks/cancel", "tasks/update"):
                 assert req["params"]["taskId"] == self.headers["mcp-name"] == "server-id"
                 p.polls.append(method)
+                if method == "tasks/update":
+                    p.answers.append(req["params"]["inputResponses"])
+                    if p.failure == "lost_update":
+                        self.close_connection = True
+                        return
                 if p.on_poll:
                     p.on_poll()
                 if p.failure == "disconnect":
@@ -285,6 +292,22 @@ def connected(peer, instance, request):  # noqa: F811
         peer.polls = []
         peer.updates = []
         peer.on_poll = None
+        if request.param == "inputs":
+            peer.issuer = peer.server["issuer"] = "https://127.0.0.1/issuer"
+            peer.answers = []
+            peer.allow = True
+            peer.server["elicitation"] = [
+                {
+                    "tool": "lookup",
+                    "message": "Choose a shade",
+                    "choices": {"shade": ["navy", "coral"]},
+                },
+                {
+                    "tool": "lookup",
+                    "message": "Review this item",
+                    "url": "https://127.0.0.1/confirm",
+                },
+            ]
         peer.record["identity"] = mcp.Server.model_validate(peer.server).identity("project")
         peer.path.write_text(json.dumps({"project": peer.record}))
     config["classes"]["default"]["mcp"] = ["project"]
@@ -305,9 +328,27 @@ def call(item="pen", name="lookup"):
 def propose(connected):
     store, fake, worker, peer = connected
     fake.replies = [call(), text("received", usage={"total_tokens": 20})]
-    run = store.enqueue(OWNER, None, "start", "check", "agent", recipient="sender", mcp="project")
+    run = store.enqueue(
+        OWNER,
+        None,
+        "start",
+        "check",
+        "agent",
+        recipient="sender",
+        mcp="project",
+        allow_questions=getattr(peer, "allow", False),
+    )
     assert (
-        store.enqueue(OWNER, None, "start", "check", "agent", recipient="sender", mcp="project")
+        store.enqueue(
+            OWNER,
+            None,
+            "start",
+            "check",
+            "agent",
+            recipient="sender",
+            mcp="project",
+            allow_questions=getattr(peer, "allow", False),
+        )
         == run
     )
     with pytest.raises(StorageError, match="conflict"):
@@ -401,7 +442,15 @@ def test_unrequested_unregistered_and_ineligible(connected):
     assert worker.once()
     assert "mcp_request" not in str(fake.requests[0]) and not peer.events
     for key in ["other", "class", "type"]:
-        run = store.enqueue(OWNER, None, key, "check", "agent", recipient="sender", mcp="project")
+        run = store.enqueue(
+            OWNER,
+            None,
+            key,
+            "check",
+            "agent",
+            recipient="sender",
+            mcp="project",
+        )
         assert worker.once()
         state = store.get_run(OWNER, run)
         assert state["status"] == "failed" and not state["approval"] and not peer.writes
@@ -431,10 +480,13 @@ def due(store, run):
         db.execute("UPDATE polyagent.runs SET mcp_poll_at=clock_timestamp() WHERE id=%s", (run,))
 
 
-def compare_history(history):
+def compare_history(history, interaction=None):
     proposal = next(e["data"] for e in history if e["kind"] == "approval.requested")
     step = evaluation.Step(
-        tool="mcp_request", args=proposal["call"]["args"], output=json.dumps({"item": "teal"})
+        tool="mcp_request",
+        args=proposal["call"]["args"],
+        output=json.dumps({"item": "teal"}),
+        interaction=interaction,
     )
 
     stream = evaluation._effects(history[1:-1])
@@ -610,3 +662,164 @@ def test_task_initial_response(connected, initial):
     )
     assert not peer.polls and len(peer.writes) == len(fake.requests) == 1
     assert not worker.once()
+
+
+def request_input(*, link=False, key="which", method="elicitation/create"):
+    params = (
+        {"mode": "url", "message": "Review this item", "url": "https://127.0.0.1/confirm"}
+        if link
+        else {
+            "message": "Choose a shade",
+            "requestedSchema": {
+                "type": "object",
+                "required": ["shade"],
+                "properties": {"shade": {"type": "string", "enum": ["navy", "coral"]}},
+            },
+        }
+    )
+    return {
+        "status": "input_required",
+        "inputRequests": {key: {"method": method, "params": params}},
+    }
+
+
+def wait_for_input(connected, *, link=False):
+    store, fake, worker, peer = connected
+    run = queue_task(connected)
+    peer.updates = [request_input(link=link)]
+    due(store, run)
+    assert worker.once()
+    assert not worker.once()
+    view = store.get_run(OWNER, run)
+    assert view["status"] == "awaiting_mcp_input", view["error"]
+    assert not view["approval"] and not peer.answers and len(fake.requests) == 1
+    question = view["mcp_input"]["prompt"]
+    assert question["destination"] == peer.url and question["tool"] == "lookup"
+    assert question["untrusted"] is True and question["server_name"] == "sample"
+    assert question["params"]["mode"] == ("url" if link else "form")
+    return run, question
+
+
+@pytest.mark.parametrize("connected", ["inputs"], indirect=True)
+@pytest.mark.parametrize(
+    "mode", ["form", "url", "decline", "deny", "revoke", "changed", "lost_update"]
+)
+def test_mcp_input_review(connected, mode):
+    store, fake, worker, peer = connected
+    link = mode == "url"
+    run, question = wait_for_input(connected, link=link)
+    reply = {"action": "decline" if mode == "decline" else "accept"}
+    if not link and mode != "decline":
+        reply["content"] = {"shade": "navy"}
+    body = {**reply, "digest": question["prompt_digest"]}
+    if mode == "form":
+        tag = uuid4().hex
+        assert store.pause(OWNER, run, tag, "sender") == "paused"
+        with pytest.raises(StorageError, match="conflict"):
+            store.mcp_input(OWNER, run, "sender", body)
+        store.resume(OWNER, run, tag, "sender")
+    with pytest.raises(StorageError, match="recipient_mismatch"):
+        store.mcp_input(OWNER, run, "review", body)
+    with pytest.raises(StorageError):
+        store.mcp_input(OWNER, run, "sender", {**body, "content": {"shade": "something else"}})
+    with pytest.raises(StorageError):
+        store.decide(OWNER, question["approval_id"], question["digest"], True, "review")
+    store.mcp_input(OWNER, run, "sender", body)
+    store.mcp_input(OWNER, run, "sender", body)
+    assert not worker.once()
+    view = store.get_run(OWNER, run)
+    assert view["status"] == "awaiting_mcp_review" and not peer.answers
+    approval = {"approve": mode != "deny", "digest": view["mcp_input"]["answer"]["answer_digest"]}
+    with pytest.raises(StorageError):
+        store.mcp_input(OWNER, run, "sender", approval)
+    with pytest.raises(StorageError):
+        store.mcp_input(OWNER, run, "review", {**approval, "digest": question["prompt_digest"]})
+    store.mcp_input(OWNER, run, "review", approval)
+    if mode == "revoke":
+        store.install_policy(rules(fake.url), 1)
+    peer.updates = [
+        request_input(link=link, key="replacement" if mode == "changed" else "which"),
+        completed(),
+    ]
+    peer.failure = mode
+    due(store, run)
+    assert Worker(Store(store.dsn), worker.gateway, "agent").once()
+    if mode in ("deny", "revoke", "changed", "lost_update"):
+        view = store.get_run(OWNER, run)
+        assert view["status"] == ("cancelled" if mode == "deny" else "failed")
+        if mode == "lost_update":
+            assert view["error"] == "mcp_update_unresolved"
+        assert not worker.once()
+        assert len(fake.requests) == 1 and len(peer.answers) == int(mode == "lost_update")
+        return
+    assert peer.answers == [{"which": reply}]
+    assert len(fake.requests) == 1
+    due(store, run)
+    assert Worker(Store(store.dsn), worker.gateway, "agent").once()
+    assert store.get_run(OWNER, run)["status"] == "succeeded"
+    assert peer.polls == ["tasks/get", "tasks/get", "tasks/update", "tasks/get"]
+    assert len(peer.writes) == 1 and len(fake.requests) == 2
+    assert "navy" not in str(fake.requests) and "127.0.0.1/confirm" not in str(fake.requests)
+    events = store.events(OWNER, run)
+    expected = {"key": question["key"], "params": question["params"], "response": reply}
+    compare_history(events, expected)
+    with pytest.raises(ValueError):
+        compare_history(events)
+    next(e for e in events if e["kind"] == "mcp.decision")["data"]["by"] = "sender"
+    with pytest.raises(ValueError):
+        compare_history(events, expected)
+
+
+@pytest.mark.parametrize("connected", ["inputs"], indirect=True)
+@pytest.mark.parametrize(
+    "change", ["roots/list", "sampling/createMessage", "url", "choices", "disabled"]
+)
+def test_mcp_input_scope(connected, change):
+    store, fake, worker, peer = connected
+    if change == "disabled":
+        peer.allow = False
+    run = queue_task(connected)
+    update = request_input(
+        link=change == "url", method=change if "/" in change else "elicitation/create"
+    )
+    params = update["inputRequests"]["which"]["params"]
+    if change == "url":
+        params["url"] += "/other"
+    if change == "choices":
+        params["requestedSchema"]["properties"]["shade"] = {"type": "string"}
+    peer.updates = [update]
+    due(store, run)
+    assert worker.once()
+    view = store.get_run(OWNER, run)
+    assert view["status"] == "failed" and "mcp_input" not in view
+    assert not peer.answers and len(fake.requests) == 1 and peer.polls == ["tasks/get"]
+
+
+def test_reviewed_input_only(peer):
+    prompt = {"tool": "lookup", "message": "Pick a shade", "choices": {"shade": ["navy", "coral"]}}
+    server = {**peer.server, "tasks": True, "issuer": "https://127.0.0.1/issuer"}
+
+    def register(item):
+        return mcp.Server.model_validate({**server, "elicitation": [item]})
+
+    valid = register(prompt)
+    assert valid.identity("project") != peer.record["identity"]
+    for invalid in (
+        {**prompt, "message": "Enter a password"},
+        {**prompt, "choices": {"access_token": ["sample"]}},
+        {**prompt, "choices": {"shade": []}},
+        {**prompt, "choices": {"shade": ["navy", "navy"]}},
+        {**prompt, "url": "https://127.0.0.1/confirm"},
+    ):
+        with pytest.raises(ValueError):
+            register(invalid)
+    for url in (
+        "https://127.0.0.1/confirm?text=data",
+        "https://127.0.0.1:8443/confirm",
+        "https://different/confirm",
+        "http://127.0.0.1/confirm",
+        "https://127.0.0.1/confirm#part",
+    ):
+        with pytest.raises(ValueError):
+            register({"tool": "lookup", "message": "Review this item", "url": url})
+    assert not peer.events

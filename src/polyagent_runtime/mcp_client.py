@@ -41,7 +41,57 @@ class Entry(Record):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class Interaction(Record):
+    """A reviewed, literal prompt. No unrestricted text fields or server-supplied links."""
+
+    tool: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,256}$")
+    message: str = Field(min_length=1, max_length=256)
+    choices: dict[str, list[str]] | None = Field(default=None, max_length=8)
+    url: str | None = None
+
+    @model_validator(mode="after")
+    def validate_prompt(self):
+        if not self.message.isprintable() or (self.choices is None) == (self.url is None):
+            raise ValueError("invalid_interaction")
+        if self.choices and re.search(
+            r"pass[_ -]?(?:word|code)|api[_ -]?key|(?:access|auth|refresh)[_ -]?token|credential|secret|private[_ -]?key|credit[_ -]?card|\b(?:otp|pin|cvv)\b|비밀번호|인증번호|보안코드",
+            " ".join([self.message, *self.choices]),
+            re.IGNORECASE,
+        ):
+            raise ValueError("sensitive_form")
+        if self.choices is not None and (
+            not self.choices
+            or any(
+                not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,31}", field)
+                or not 1 <= len(options) <= 16
+                or len(set(options)) != len(options)
+                or any(not value.isprintable() or not 1 <= len(value) <= 64 for value in options)
+                for field, options in self.choices.items()
+            )
+        ):
+            raise ValueError("invalid_options")
+        return self
+
+    def request(self):
+        if self.url is not None:
+            return {"mode": "url", "message": self.message, "url": self.url}
+        return {
+            "mode": "form",
+            "message": self.message,
+            "requestedSchema": {
+                "type": "object",
+                "required": sorted(self.choices),
+                "properties": {
+                    key: {"type": "string", "enum": values} for key, values in self.choices.items()
+                },
+            },
+        }
+
+
 class Server(Record):
+    elicitation: list[Interaction] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda v: not v
+    )
     tasks: bool = Field(default=False, exclude_if=lambda v: not v)
     result: str = Field(min_length=1, max_length=64)
     tenant: str = Field(min_length=1, max_length=64)
@@ -68,6 +118,21 @@ class Server(Record):
                 or (self.external and url.scheme != "https")
             ):
                 raise ValueError("invalid_mcp_address")
+        for prompt in self.elicitation:
+            if not self.tasks:
+                raise ValueError("tasks_required")
+            if prompt.url is not None:
+                target = _service_url(prompt.url)
+                issuer = _service_url(self.issuer)
+                if (
+                    not target
+                    or target.scheme != "https"
+                    or issuer.scheme != "https"
+                    or str(target) != prompt.url
+                    or (target.host, target.port) != (issuer.host, issuer.port)
+                    or not re.fullmatch(r"/[a-zA-Z0-9/_-]{1,256}", target.path)
+                ):
+                    raise ValueError("invalid_interaction_url")
         if len({(e.kind, e.name) for e in self.entries}) != len(self.entries):
             raise ValueError("duplicate_mcp_entry")
         return self
@@ -139,6 +204,19 @@ class Discovery:
         self.server = server
         self._token = credential.token
         self.deadline = monotonic() + 12
+        self.input_tool = None
+
+    def capabilities(self, method):
+        caps = {"extensions": {TASKS: {}}} if self.server.tasks else {}
+        if self.input_tool and method in ("tools/call", "tasks/get", "tasks/update"):
+            modes = {
+                p.request()["mode"]: {}
+                for p in self.server.elicitation
+                if p.tool == self.input_tool
+            }
+            if modes:
+                caps["elicitation"] = modes
+        return caps
 
     def _request(self, url, method=None, params=None, name=None):
         headers = {"accept": "application/json", "accept-encoding": "identity"}
@@ -165,9 +243,7 @@ class Discovery:
                     "_meta": {
                         PREFIX + "protocolVersion": VERSION,
                         PREFIX + "clientInfo": {"name": "polyagent-runtime", "version": "0.1.0"},
-                        PREFIX + "clientCapabilities": {"extensions": {TASKS: {}}}
-                        if self.server.tasks
-                        else {},
+                        PREFIX + "clientCapabilities": self.capabilities(method),
                     },
                     **(params or {}),
                 },
