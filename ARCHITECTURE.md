@@ -148,6 +148,10 @@ All new workspace submissions pin their input revision and digest. An [independe
 
 For these bounded workflows the session events supply the input, decision, tool result and response. The queue supplies scheduling state. There is no independent LangGraph checkpoint database. Restart reconstructs a step from these records. Arbitrary SDK state, interrupted streams and reconstruction of the entire database from events alone are outside this recovery mechanism. Making SDK checkpoints authoritative would require a separate decision and a consistency protocol.
 
+## Owner Git checkout
+
+The [owner command](REFERENCE.md#commit-a-reviewed-workspace-locally) replays the run's approval-bound edits from the imported Git selection, checks every imported blob against the owner's baseline and follows moves to preserve executable modes. A disposable Git index preserves all unselected paths. The operator reviews both the workspace digest and the Git tree ID. The two hashes describe different data. No repository path, Git identity, credential or commit authority is given to the model. The new branch and worktree form a local effect, independent of publishing, review requests and deployment.
+
 ## Dedicated display execution
 
 A [display run](REFERENCE.md#dedicated-display) has its own tool set and no workspace. Its queue entry pins a digest of the complete registration. The requester selects an alias. The app supervisor generates a fresh device identity. The trusted device binds to one session and run on the first approved observation. Every input cites the previous receipt. The approval digest includes the current screen, history, transition and device scope. A change of focus invalidates the instance. The device checks the target, registration, held inputs, serial and screen under an X server grab before dispatch. A failed postcondition leaves the device blocked. The worker sees screen hashes and the model receives only registered labels and a reference.

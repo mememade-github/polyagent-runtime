@@ -529,6 +529,28 @@ The upload records the optional owner-supplied `git_source` on that revision. Th
 
 For a workspace run, `workspace_symbols` takes a Python file path and a zero-based offset. It returns up to five lexical class or function declarations in source order. These names can include nested declarations and are limited to 128 characters. Tokenization can fail on incomplete source. It does no type analysis. Match its one-based line number and SHA-256 to a literal `workspace_list` search. The line digest omits the line ending, while the file digest covers all UTF-8 bytes. Review each request and [recover](ARCHITECTURE.md#workspace-operations) it like any other workspace read.
 
+### Commit a reviewed workspace locally
+
+Use a trusted, exclusive Linux checkout with its own Git directory and a configured local author. Review the baseline, repository configuration, filters and hooks first. Use hooks that cannot execute generated files on the workstation or send data. Keep the checkout and its parent directory private. Worktree creation materializes the remainder of the baseline as well as the approved changes. Run generated programs only in the isolated executor.
+
+Start with a [Git import](#import-selected-git-files) and a workspace run that starts on that exact revision. Use a successful terminal run with no unconfirmed operation. Stop other writers for the review and commit. Give the owner process a scoped API credential in `RUNTIME_REVIEW_TOKEN`. Keep the API on loopback. The credential permits reading the run. Local Git authority belongs to the operator.
+
+```bash
+polyagent-runtime commit-git "$CHECKOUT" "$RUN_ID" --port 8787
+```
+
+Inspect the returned JSON in private. Check the complete before and after text, deleted paths, modes, baseline ref and commit, workspace digest, proposed Git tree and destination. The owner client uses `GET /runs/{run_id}/git-handoff` to retrieve the verified input, ordered edits and current terminal revision. It replays each edit and compares the final files. The proposal includes every change from the imported selection to the final revision. Compare the original and proposed modes. A move keeps the source mode, even after editing. A new file begins at 100644. A new file cannot replace an unselected baseline file. The command uses a disposable index and object store for review. The original worktree must be clean. Stop on an unexpected path, filter, hook or executable effect. A successful run can have no tests. Even a tested workspace covers only the selected files. `full_tree_tested` stays false.
+
+Only after review, supply that proposal's exact digest. This is an owner decision on the workstation. No agent tool has this authority.
+
+```bash
+polyagent-runtime commit-git "$CHECKOUT" "$RUN_ID" --port 8787 --approve "$DIGEST"
+```
+
+The command rechecks the session revision, original Git blobs and local checkout. It creates a sibling worktree and a new branch, both named `polyagent-<run-id>`. It preserves the original branch as the restore point. It checks the resulting parent, tree, branch and approval trailer. The session check and the local Git transaction use separate systems. Later session edits cannot change the approved tree.
+
+If a reply is lost, repeat the same command with the original digest. An existing destination can only return a matching clean commit. On any conflict or hook failure, inspect both worktrees and the branch before doing further work. An incomplete checkout or a rejected or altered commit can remain for inspection. Keep unrelated edits. The command never resets a branch, removes a worktree or publishes anything.
+
 ### Required command outputs
 
 Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.

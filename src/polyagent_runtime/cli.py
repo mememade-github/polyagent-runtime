@@ -19,6 +19,7 @@ from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .git_snapshot import SnapshotError, prepare
 from .grading import grade
+from .handoff import handoff
 from .runner import Worker
 from .storage import StorageError, Store
 from .submissions import Receiver
@@ -63,6 +64,13 @@ def main():
     snapshot.add_argument("commit")
     snapshot.add_argument("paths", nargs="+")
     snapshot.add_argument("--if-version", required=True, type=int)
+    transfer = commands.add_parser(
+        "commit-git", help="Review or commit a Git-backed run in a new local worktree"
+    )
+    transfer.add_argument("repository")
+    transfer.add_argument("run_id")
+    transfer.add_argument("--port", type=int, default=8787)
+    transfer.add_argument("--approve")
     verify = commands.add_parser(
         "grade", help="Review or grade a terminal revision on the control host"
     )
@@ -96,6 +104,26 @@ def main():
             raise SystemExit(
                 "Review failed. Check the target, suite, approvals and report."
             ) from None
+
+    if args.action == "commit-git":
+        try:
+            print(json.dumps(handoff(args, required("RUNTIME_REVIEW_TOKEN")), sort_keys=True))
+        except SnapshotError as exc:
+            raise SystemExit(f"Git handoff refused ({exc})") from None
+        except (
+            httpx.HTTPError,
+            ValueError,
+            OSError,
+            subprocess.SubprocessError,
+            KeyError,
+            IndexError,
+            TypeError,
+            RecursionError,
+        ):
+            raise SystemExit(
+                "Git handoff unconfirmed. Inspect the owner checkout, worktree and branch before retrying."
+            ) from None
+        return
 
     if args.action == "prepare-git":
         try:

@@ -399,6 +399,10 @@ def create_app(
     def run_workspace(run_id: UUID, caller: Caller):
         return store.run_workspace(caller.owner, str(run_id))
 
+    @app.get("/runs/{run_id}/git-handoff")
+    def git_handoff(run_id: UUID, caller: Caller):
+        return store.run_workspace(caller.owner, str(run_id), git=True)
+
     @app.get("/runs/{run_id}/branch-points")
     def branch_points(run_id: UUID, caller: Caller, after: int = 0, limit: int = 20):
         return store.branch_points(caller.owner, str(run_id), after, limit)

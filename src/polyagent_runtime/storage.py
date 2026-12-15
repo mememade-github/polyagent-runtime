@@ -1389,17 +1389,44 @@ class Store:
             _require(run, "not_found")
             yield db, run
 
-    def run_workspace(self, owner: Owner, run_id: str) -> dict:
+    def run_workspace(self, owner: Owner, run_id: str, *, git=False) -> dict:
         """Export the revision produced by this run, even after a later upload."""
         _require(self.workspace_image, "workspace_disabled")
         with self._observe_run(owner, run_id) as (db, run):
             _require(run["status"] in ("succeeded", "failed", "cancelled"), "conflict")
             request = _event(db, run, "run.queued")
             _require(run["workspace_image"] and "input_revision" in request, "not_found")
-            version, digest, _ = _workspace_chain(db, run, request)
+            version, digest, _ = _workspace_chain(db, run, request, revisions=[] if git else None)
             snapshot = _snapshot(db, run["session_id"], version)
             _require(snapshot["digest"] == digest, "conflict")
+            selection = {}
+            if git:
+                _require(
+                    run["status"] == "succeeded"
+                    and not _outstanding(db, run_id)
+                    and run["request_digest"] == _digest(request),
+                    "conflict",
+                )
+                current = _snapshot(db, run["session_id"], body=False)
+                _require(
+                    current["version"] == version and current["digest"] == digest,
+                    "workspace_advanced",
+                )
+                initial = _snapshot(db, run["session_id"], request["input_revision"])
+                _require(
+                    "git_source" in initial and initial["digest"] == request["input_digest"],
+                    "git_source_required",
+                )
+                selection = {
+                    "initial": initial,
+                    "edits": [
+                        call["args"]["changes"]
+                        for call, _, _ in _completed(db, run)
+                        if call["name"] == "workspace_patch"
+                    ],
+                }
             return {
+                **selection,
                 "run_id": run_id,
                 "session_id": run["session_id"],
                 "run_status": run["status"],
