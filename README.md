@@ -8,9 +8,9 @@ Polyagent Runtime runs the agent and owns that history. [Polyagent Inference](ht
 | --- | --- | --- |
 | `demo` | A scripted model proposes one versioned read. The SDK pauses for approval. Other messages are echoed. | State goes to PostgreSQL. No model endpoint is called. |
 | `local` | A text model answers through a keyed LiteLLM proxy in front of the inference service. | The system prompt, current question and recent successful local turns go to the proxy. No tools are offered. |
-| `agent` | The model proposes at most one versioned read per reply. Each read needs its own approval. The [request limit](REFERENCE.md#http-example) defaults to one read per run. With the pinned inference service these runs end with `strict_unsupported`, because it refuses the required [generation guarantee](ARCHITECTURE.md#tool-generation-decision). | The system prompt, current question, recent successful agent turns and the tool definition go to the proxy. After approval the call and the document content go there too. |
+| `agent` | The model may request a document read or an enabled [workspace operation](REFERENCE.md#session-workspaces). Every call requires its own approval. The [limit](REFERENCE.md#http-example) defaults to one call per run. With the pinned inference service these runs end with `strict_unsupported`, because it refuses the required [generation guarantee](ARCHITECTURE.md#tool-generation-decision). | The system prompt, current question, recent successful agent turns and the selected tool definitions go to the proxy. After approval the call and its result can go there too, including file contents, patches and command output. |
 
-This is an initial single-host implementation. Keep the API on loopback and use synthetic data. Shell access, workspace file operations, external actions and cloud model routes are disabled. The optional development container has access to the host Docker daemon.
+This is an initial single-host implementation. Keep the API on loopback and use synthetic data. Workspaces and offline commands require an explicitly configured external worker and a run that requests them. The standard stack leaves them disabled. External actions and cloud model routes are unavailable. The optional development container has access to the host Docker daemon.
 
 ## Try an approval
 
@@ -32,7 +32,7 @@ To run the HTTP service with a persistent database, a model or the container sta
 uv run --locked --python 3.11 --group demo python scripts/demo.py --test
 ```
 
-The suite uses a new PostgreSQL cluster and a scripted model service behind a key. It exercises model-proposed reads with argument checks, approval and resumption by a separate worker process, workers killed before approval and after the read, competing workers and writers, access control, cancellation, malformed streams, refused tool fields, migration by an owner without superuser rights and trace content. No real model or proxy runs. The [verification guide](REFERENCE.md#verification) adds the opt-in proxy test and a live check.
+The suite uses a new PostgreSQL cluster and a scripted model service behind a key. It exercises model-proposed reads with argument checks, approval and resumption by a separate worker process, workers killed before approval and after the read, competing workers and writers, access control, cancellation, malformed streams, refused tool fields, migration by an owner without superuser rights and trace content. By default these tests use scripted responses and skip the real proxy and KVM trials. The [verification guide](REFERENCE.md#verification) adds the opt-in proxy test and a live check.
 
 ## Read the implementation
 

@@ -88,6 +88,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS completed_id ON events (run_id, (data->>'appro
     WHERE kind='tool.completed';
 CREATE UNIQUE INDEX IF NOT EXISTS completed_call ON events (run_id, (data->>'call_id'))
     WHERE kind='tool.completed';
+CREATE UNIQUE INDEX IF NOT EXISTS started_call ON events (run_id, (data->>'call_id'))
+    WHERE kind='tool.started';
 CREATE INDEX IF NOT EXISTS event_order ON events (run_id, seq);
 
 -- A worker claims only runs of its own mode. Earlier runs take the mode of their
@@ -130,6 +132,20 @@ UPDATE runs r SET approval_until=(
 ) WHERE status='awaiting_approval' AND approval_until IS NULL;
 CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
     WHERE status='awaiting_approval';
+
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_image text CHECK (
+    mode='agent' AND workspace_image ~ '^sha256:[0-9a-f]{64}$' OR workspace_image IS NULL);
+CREATE TABLE IF NOT EXISTS workspace_revisions (
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    version bigint NOT NULL CHECK (version > 0),
+    digest text NOT NULL,
+    files jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (session_id, version),
+    FOREIGN KEY (session_id, tenant_id, user_id) REFERENCES sessions(id, tenant_id, user_id)
+);
 
 -- Start the clock at first claim. Neither a review nor reclaim resets it.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
@@ -180,7 +196,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -252,7 +268,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.status='awaiting_approval' AND r.deadline <= r.approval_until
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
-            'run.claimed', 'approval.requested', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'run.claimed', 'approval.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))
@@ -270,6 +286,9 @@ GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker;
+GRANT SELECT, INSERT ON workspace_revisions TO polyagent_api, polyagent_worker;
+GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revisions
+    TO polyagent_approver;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
 GRANT SELECT(path, version, tenant_id, user_id) ON memories TO polyagent_approver;
 

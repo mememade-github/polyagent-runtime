@@ -1,4 +1,4 @@
-"""One PostgreSQL transaction per operation. Only read_document is replayable."""
+"""One PostgreSQL transaction per operation. Recover effects from their approval-bound receipts."""
 
 import json
 import re
@@ -10,7 +10,10 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from . import workspace as ws
+from .executor import IMAGE, ExecutionError, Executor, payload
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -33,11 +36,6 @@ class Limits(BaseModel):
 
 DEFAULT_LIMITS = Limits()
 MODES = ("demo", "local", "agent")
-SECRET = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_)[\w-]{20,}|"
-    r"""\b(?:api[_-]?key|access[_-]?token|password)["']?\s*[:=]\s*\S+|\bBearer\s+\S+""",
-    re.IGNORECASE,
-)
 
 
 class StorageError(ValueError):
@@ -112,6 +110,34 @@ def _document(db, path, *, body=False):
     return row
 
 
+def _snapshot(db, session_id, version=None, *, body=True):
+    columns = sql.SQL("version,digest,files" if body else "version,digest")
+    row = db.execute(
+        sql.SQL("""SELECT {} FROM workspace_revisions WHERE session_id=%s
+               AND (%s::bigint IS NULL OR version=%s) ORDER BY version DESC LIMIT 1""").format(
+            columns
+        ),
+        (session_id, version, version),
+    ).fetchone()
+    if not row:
+        _require(not version, "not_found")
+        row = {"version": 0, "digest": _digest({}), "files": {}}
+    if body:
+        _require(row["digest"] == _digest(row["files"]), "conflict")
+    return row
+
+
+def _publish(db, owner, session_id, tree, base):
+    digest = _digest(tree)
+    row = db.execute(
+        """INSERT INTO workspace_revisions(session_id,tenant_id,user_id,version,digest,files)
+           VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING version,digest""",
+        (session_id, *owner, base + 1, digest, Jsonb(tree)),
+    ).fetchone()
+    _require(row, "conflict")
+    return row
+
+
 def _event(db, run, kind):
     event = db.execute(
         "SELECT data FROM events WHERE run_id=%s AND kind=%s", (run["id"], kind)
@@ -141,7 +167,7 @@ def _approval(db, run):
         **row,
         "call": data["call"],
         "step": data.get("step", 1),
-        "effect": "read",
+        "effect": data.get("effect", "read"),
         "expires_at": row["expires_at"].isoformat(),
     }
 
@@ -287,10 +313,12 @@ def _release(db, run, status):
 
 
 class Store:
-    def __init__(self, dsn: str, *, policy: str = "read-v1"):
+    def __init__(self, dsn: str, *, policy: str = "read-v1", workspace_image: str | None = None):
         _require(_text(policy))
         self.dsn = dsn
         self.policy = policy
+        _require(workspace_image is None or IMAGE.fullmatch(workspace_image))
+        self.workspace_image = workspace_image
 
     def migrate(self) -> None:
         with psycopg.connect(self.dsn) as db:
@@ -317,6 +345,12 @@ class Store:
                 )
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
+                          AND to_regclass('polyagent.started_call') IS NOT NULL
+                          AND has_column_privilege('runs','workspace_image','SELECT')
+                          AND has_column_privilege('workspace_revisions','digest','SELECT')
+                          AND (current_user='polyagent_approver' OR (
+                            has_table_privilege('workspace_revisions','SELECT')
+                            AND has_table_privilege('workspace_revisions','INSERT')))
                           AND has_table_privilege('events', 'INSERT')
                           AND has_column_privilege('sessions','seq','UPDATE')
                           AND has_column_privilege('runs','status','UPDATE')
@@ -341,11 +375,41 @@ class Store:
                 "INSERT INTO sessions(tenant_id, user_id) VALUES (%s,%s) RETURNING id", owner
             ).fetchone()["id"]
 
+    def workspace(self, owner, session_id, version=None):
+        _require(self.workspace_image, "workspace_disabled")
+        _require(version is None or type(version) is int and 0 <= version < 2**63)
+        with self._transaction("api", owner) as db:
+            row = db.execute("SELECT id FROM sessions WHERE id=%s", (session_id,)).fetchone()
+            _require(row, "not_found")
+            return _snapshot(db, session_id, version)
+
+    def put_workspace(self, owner, session_id, tree, version):
+        _require(self.workspace_image, "workspace_disabled")
+        _require(type(version) is int and 0 <= version < 2**63 - 1)
+        try:
+            ws.validate(tree)
+        except ws.WorkspaceError as exc:
+            raise StorageError(str(exc)) from None
+        with self._transaction("api", owner) as db:
+            row = db.execute(
+                "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
+            ).fetchone()
+            _require(row, "not_found")
+            busy = db.execute(
+                """SELECT id FROM runs WHERE session_id=%s
+                    AND status IN ('queued','running','awaiting_approval')""",
+                (session_id,),
+            ).fetchone()
+            _require(
+                not busy and _snapshot(db, session_id, body=False)["version"] == version, "conflict"
+            )
+            return _publish(db, owner, session_id, tree, version)
+
     def put_memory(self, owner: Owner, path: str, content: str, version: int) -> int:
         _path(path)
         _require(type(version) is int and 0 <= version < 2**63 - 1)
         _require(isinstance(content, str) and len(content) <= 8192 and "\x00" not in content)
-        _require(not SECRET.search(content))
+        _require(not ws.SECRET.search(content))
         with self._transaction("api", owner) as db:
             # Concurrent writers can observe the same max; only one can insert its successor.
             row = db.execute(
@@ -409,12 +473,17 @@ class Store:
         mode: str,
         *,
         max_tool_calls: int = 1,
+        workspace: bool = False,
         required_reads: list[dict] | None = None,
         limits: Limits = DEFAULT_LIMITS,
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
         _require(type(max_tool_calls) is int and 1 <= max_tool_calls <= MAX_TOOL_CALLS)
+        _require(type(workspace) is bool)
+        if workspace:
+            _require(mode == "agent" and self.workspace_image, "workspace_disabled")
+            request["workspace_image"] = self.workspace_image
         if max_tool_calls != 1:
             _require(mode == "agent")
             request["max_tool_calls"] = max_tool_calls
@@ -452,9 +521,9 @@ class Store:
             ).fetchone()
             _require(not busy, "conflict")
             run = db.execute(
-                """INSERT INTO runs(session_id, tenant_id, user_id, request_key, request_digest, mode)
-                   VALUES (%s,%s,%s,%s,%s,%s) RETURNING *""",
-                (session_id, *owner, key, digest, mode),
+                """INSERT INTO runs(session_id, tenant_id, user_id, request_key, request_digest, mode, workspace_image)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                (session_id, *owner, key, digest, mode, request.get("workspace_image")),
             ).fetchone()
             self._append(db, run, "run.queued", request)
             return run["id"]
@@ -464,6 +533,12 @@ class Store:
             run = _run(db, run_id)
             success = _event(db, run, "run.succeeded")
             failure = _event(db, run, "run.failed")
+            outstanding = db.execute(
+                """SELECT s.data FROM events s WHERE s.run_id=%s AND s.kind='tool.started'
+                     AND NOT EXISTS (SELECT 1 FROM events t WHERE t.run_id=s.run_id
+                         AND t.kind='tool.completed' AND t.data->>'call_id'=s.data->>'call_id')""",
+                (run_id,),
+            ).fetchone()
             return {
                 "id": run_id,
                 "session_id": run["session_id"],
@@ -471,6 +546,7 @@ class Store:
                 "result": success and success["result"],
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
+                "unconfirmed_command": outstanding and outstanding["data"],
                 "limits": _limits(db, run).model_dump(),
                 "deadline": run["deadline"] and run["deadline"].isoformat(),
                 "model_usage": _meter(db, run),
@@ -488,7 +564,7 @@ class Store:
                 (run_id, after),
             ).fetchall()
 
-    def history(self, owner: Owner, session_id: str, mode: str) -> list[dict]:
+    def history(self, owner: Owner, session_id: str, mode: str, workspace_image=None) -> list[dict]:
         _require(mode in MODES)
         with self._transaction("worker", owner) as db:
             session = db.execute("SELECT id FROM sessions WHERE id=%s", (session_id,)).fetchone()
@@ -497,9 +573,10 @@ class Store:
                 """SELECT q.data->>'prompt' AS prompt, s.data->>'result' AS result
                    FROM events q JOIN events s USING(run_id)
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
+                     AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
                      AND s.kind='run.succeeded'
                    ORDER BY s.seq DESC LIMIT 3""",
-                (session_id, mode),
+                (session_id, mode, workspace_image),
             ).fetchall()
             messages = []
             for pair in reversed(pairs):
@@ -548,14 +625,15 @@ class Store:
         with self._transaction("worker") as db:
             run = db.execute(
                 """WITH picked AS (
-                        SELECT id FROM runs WHERE mode=%s AND (status='queued'
+                        SELECT id FROM runs WHERE mode=%s
+                           AND (workspace_image IS NULL OR workspace_image=%s) AND (status='queued'
                            OR (status='running' AND lease_until <= clock_timestamp()))
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
                    )
                    UPDATE runs SET status='running', worker=%s, generation=generation+1,
                        lease_until=clock_timestamp()+%s * interval '1 second'
                    FROM picked WHERE runs.id=picked.id RETURNING runs.*""",
-                (mode, worker, lease_seconds),
+                (mode, self.workspace_image, worker, lease_seconds),
             ).fetchone()
             if not run:
                 return None
@@ -564,6 +642,7 @@ class Store:
             request = _event(db, run, "run.queued")
             _require(request and _digest(request) == run["request_digest"], "conflict")
             _require(request["mode"] == run["mode"], "conflict")
+            _require(request.get("workspace_image") == run["workspace_image"], "conflict")
             if run["deadline"] is None:
                 db.execute(
                     """UPDATE runs SET deadline=clock_timestamp()+%s * interval '1 second'
@@ -580,6 +659,7 @@ class Store:
                 "mode": request["mode"],
                 "generation": run["generation"],
                 "approved": approved and approved["call"],
+                "workspace_image": run["workspace_image"],
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
                 "step": approved["step"] if approved else 0,
@@ -682,6 +762,45 @@ class Store:
                         raise
                     self._stop(db, {**run, "worker": "model-accounting"}, str(exc), {"usage": None})
 
+    def _workspace_target(self, db, run, call):
+        _require(
+            self.workspace_image
+            and self.workspace_image == run["workspace_image"]
+            and call["policy"] == ws.POLICY
+            and run["mode"] == "agent",
+            "conflict",
+        )
+        tree = _snapshot(db, run["session_id"])
+        args = call["args"]
+        bound = {
+            **call,
+            "image": self.workspace_image,
+            "version": tree["version"],
+            "workspace_sha256": tree["digest"],
+        }
+        name = call["name"]
+        updated = None
+        try:
+            ws.TOOLS[name].model_validate(args)
+            encoded = json.dumps(args)
+            _require(len(encoded) <= 4096 and r"\u0000" not in encoded, "invalid_arguments")
+            _require(
+                not ws.SECRET.search(json.dumps(args, ensure_ascii=False)), "sensitive_content"
+            )
+            ws.validate(tree["files"])
+            if name == "workspace_patch":
+                updated, diff = ws.preview(tree["files"], args["changes"])
+                bound.update(changes=diff, next_sha256=_digest(updated))
+            elif name == "run_command":
+                bound["input_sha256"] = sha256(payload(tree["files"], args["argv"])).hexdigest()
+            else:
+                ws.observe(tree["files"], name, args)
+        except (KeyError, ValidationError, ExecutionError):
+            raise StorageError("invalid_arguments") from None
+        except ws.WorkspaceError as exc:
+            raise StorageError(str(exc)) from None
+        return bound, tree["files"], updated
+
     def request_approval(
         self,
         run_id: str,
@@ -696,12 +815,14 @@ class Store:
         _duration(ttl_seconds)
         tokens = _usage(usage, usage_partial)
         _require(type(attempts) is int and 0 <= attempts <= 3)
-        _require(
-            isinstance(call, dict) and set(call) == {"id", "name", "path", "version", "policy"}
-        )
-        _require(call["name"] == "read_document" and _text(call["id"]))
-        _require(type(call["version"]) is int and call["version"] > 0)
-        _require(call["policy"] == self.policy, "conflict")
+        _require(isinstance(call, dict) and _text(call.get("id")))
+        document = call.get("name") == "read_document"
+        if document:
+            _require(set(call) == {"id", "name", "path", "version", "policy"})
+            _require(type(call["version"]) is int and call["version"] > 0)
+            _require(call["policy"] == self.policy, "conflict")
+        else:
+            _require(set(call) == {"id", "name", "args", "policy"} and call["name"] in ws.TOOLS)
         with self._leased(run_id, generation) as (db, run):
             request = _event(db, run, "run.queued")
             _require(request["mode"] in ("demo", "agent"), "conflict")
@@ -718,7 +839,14 @@ class Store:
                     (run_id, call["id"]),
                 ).fetchone()
                 _require(not replay, "conflict")
-            _require(_document(db, call["path"])["version"] == call["version"], "conflict")
+            effect = "read"
+            if document:
+                _require(_document(db, call["path"])["version"] == call["version"], "conflict")
+            else:
+                call, _, _ = self._workspace_target(db, run, call)
+                effect = {"workspace_patch": "edit", "run_command": "execute"}.get(
+                    call["name"], "read"
+                )
             row = db.execute(
                 """INSERT INTO approvals(run_id, session_id, tenant_id, user_id, digest, expires_at)
                    VALUES (%s,%s,%s,%s,%s,clock_timestamp()+%s * interval '1 second')
@@ -738,7 +866,7 @@ class Store:
                 **row,
                 "call": call,
                 "step": step,
-                "effect": "read",
+                "effect": effect,
                 **tokens,
                 "attempts": attempts,
             }
@@ -771,8 +899,20 @@ class Store:
                 decision = "approval.expired"
             elif approve:
                 call = approval["call"]
-                _require(call["policy"] == self.policy, "conflict")
-                _require(_document(db, call["path"])["version"] == call["version"], "conflict")
+                if call["name"] == "read_document":
+                    _require(call["policy"] == self.policy, "conflict")
+                    _require(_document(db, call["path"])["version"] == call["version"], "conflict")
+                else:
+                    snapshot = _snapshot(db, run["session_id"], body=False)
+                    _require(
+                        call["name"] in ws.TOOLS
+                        and call["policy"] == ws.POLICY
+                        and self.workspace_image
+                        and self.workspace_image == call["image"] == run["workspace_image"]
+                        and snapshot["digest"] == call["workspace_sha256"]
+                        and snapshot["version"] == call["version"],
+                        "conflict",
+                    )
                 decision = "approval.granted"
             else:
                 decision = "approval.rejected"
@@ -791,7 +931,9 @@ class Store:
             approved = _approved(db, run)
             _require(approved and call == approved["call"], "conflict")
             _require(
-                call["policy"] == self.policy and _binding(run, call) == approved["digest"],
+                call["name"] == "read_document"
+                and call["policy"] == self.policy
+                and _binding(run, call) == approved["digest"],
                 "conflict",
             )
             if run["mode"] == "agent":
@@ -822,6 +964,109 @@ class Store:
                 },
             )
             return result
+
+    def execute_workspace(self, run_id, generation, call, executor: Executor):
+        """One atomic observation or edit, or one non-replayable offline launch."""
+        with self._leased(run_id, generation) as (db, run):
+            approved = _approved(db, run)
+            _require(
+                approved
+                and call == approved["call"]
+                and call["name"] in ws.TOOLS
+                and call["policy"] == ws.POLICY
+                and self.workspace_image == executor.image == call["image"]
+                and call["image"] == run["workspace_image"],
+                "conflict",
+            )
+            receipt = _receipt(db, run, approved)
+            if receipt:
+                return receipt["result"]
+            started = db.execute(
+                """SELECT 1 FROM events WHERE run_id=%s AND kind='tool.started'
+                        AND data->>'call_id'=%s""",
+                (run_id, call["id"]),
+            ).fetchone()
+            _require(not started, "command_unresolved")
+            _capacity(db, run)
+            _require(not _expired(db, approved), "expired")
+            raw = {key: call[key] for key in ("id", "name", "args", "policy")}
+            bound, tree, updated = self._workspace_target(db, run, raw)
+            _require(bound == call, "conflict")
+            operation = {
+                "approval_id": approved["id"],
+                "call_id": call["id"],
+                "digest": approved["digest"],
+                "step": approved["step"],
+            }
+            result = {"version": call["version"]}
+            if call["name"] != "run_command":
+                if updated is not None:
+                    result["published"] = _publish(
+                        db,
+                        (run["tenant_id"], run["user_id"]),
+                        run["session_id"],
+                        updated,
+                        call["version"],
+                    )
+                else:
+                    result.update(ws.observe(tree, call["name"], call["args"]))
+                try:
+                    result["content"] = ws.content(result)
+                except ws.WorkspaceError as exc:
+                    raise StorageError(str(exc)) from None
+                self._append(db, run, "tool.completed", {**operation, "result": result})
+                _require(not _expired(db, approved), "expired")
+                return result
+
+        # Provision without a database lock. Authorize again immediately before boot.
+        def dispatch():
+            with self._leased(run_id, generation) as (db, run):
+                _require(_approved(db, run) == approved, "conflict")
+                snapshot = _snapshot(db, run["session_id"], body=False)
+                _require(
+                    snapshot["version"] == call["version"]
+                    and snapshot["digest"] == call["workspace_sha256"],
+                    "conflict",
+                )
+                _capacity(db, run)
+                self._append(
+                    db, run, "tool.started", {**operation, "input_sha256": call["input_sha256"]}
+                )
+                _require(not _expired(db, approved), "expired")
+
+        def active():
+            with self._leased(run_id, generation):
+                pass
+
+        try:
+            command = executor.run(tree, call["args"]["argv"], before_start=dispatch, check=active)
+        except ExecutionError as exc:
+            raise StorageError(str(exc)) from None
+        _require(
+            command["input_sha256"] == call["input_sha256"] and command["image"] == call["image"],
+            "invalid_receipt",
+        )
+        if any(ws.SECRET.search(command.get(key, "")) for key in ("stdout", "stderr")):
+            command = {k: v for k, v in command.items() if k not in ("stdout", "stderr")}
+            command["output_withheld"] = True
+        result["command"] = command
+        try:
+            result["content"] = ws.content(result)
+        except ws.WorkspaceError as exc:
+            raise StorageError(str(exc)) from None
+        with self._leased(run_id, generation) as (db, run):
+            _require(_approved(db, run) == approved, "conflict")
+            started = db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='tool.started'
+                     AND data->>'call_id'=%s AND generation=%s""",
+                (run_id, call["id"], generation),
+            ).fetchone()
+            _require(
+                started and started["data"] == {**operation, "input_sha256": call["input_sha256"]},
+                "conflict",
+            )
+            self._append(db, run, "tool.completed", {**operation, "result": result})
+        return result
 
     def finish(
         self,

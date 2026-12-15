@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from .gateway import Gateway, GatewayError
 from .harness import Read
 from .runner import Worker
-from .storage import MAX_TOOL_CALLS, Limits, StorageError, Store
+from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
 
 
 def unique_fields(pairs):
@@ -75,10 +75,16 @@ class Principal(Input):
 
 
 class Start(Input):
+    workspace: bool = False
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
     required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
+
+
+class Workspace(Input):
+    if_version: int = Field(ge=0, lt=2**63 - 1)
+    files: dict[str, str]
 
 
 class Document(Input):
@@ -110,7 +116,12 @@ def create_app(
     ):
         raise ValueError("Invalid or duplicate runtime credential")
     stop = Event()
-    worker = Thread(target=Worker(store, gateway, mode).serve, args=(stop,), daemon=True)
+    if mode not in MODES or (gateway is None) != (mode == "demo"):
+        raise ValueError("Mode and model gateway disagree")
+    if store and store.workspace_image and (embedded_worker or mode != "agent"):
+        raise ValueError("Workspaces require a separate agent worker")
+    if embedded_worker:
+        worker = Thread(target=Worker(store, gateway, mode).serve, args=(stop,), daemon=True)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -184,6 +195,14 @@ def create_app(
     def create_session(caller: Caller):
         return {"id": store.create_session(caller.owner)}
 
+    @app.get("/sessions/{session_id}/workspace")
+    def snapshot(session_id: UUID, caller: Caller, version: int | None = None):
+        return store.workspace(caller.owner, str(session_id), version)
+
+    @app.put("/sessions/{session_id}/workspace")
+    def upload(session_id: UUID, body: Workspace, caller: Caller):
+        return store.put_workspace(caller.owner, str(session_id), body.files, body.if_version)
+
     @app.put("/memories/{filename}")
     def put(filename: str, doc: Document, caller: Caller):
         version = store.put_memory(
@@ -210,6 +229,7 @@ def create_app(
                 body.prompt,
                 mode,
                 max_tool_calls=body.max_tool_calls,
+                workspace=body.workspace,
                 limits=body.limits,
                 required_reads=[item.model_dump() for item in body.required_reads],
             )

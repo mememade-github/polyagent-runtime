@@ -52,7 +52,7 @@ def _docker(*args):
     ).strip()
 
 
-def _exchange(container, data):
+def _exchange(container, data, check):
     # The Docker CLI can detach from the output stream on input EOF. Keep stdin
     # open until we receive a complete reply. Bound both directions and elapsed time.
     with (
@@ -72,9 +72,12 @@ def _exchange(container, data):
         reply = bytearray()
         try:
             while b"\n" not in reply:
-                ready = poll.select(max(0, end - time.monotonic()))
-                if not ready or time.monotonic() >= end:
+                remaining = end - time.monotonic()
+                ready = poll.select(max(0, min(remaining, 0.5) if check else remaining))
+                if time.monotonic() >= end:
                     raise ExecutionError("executor_timeout")
+                if not ready and check:
+                    check()
                 for key, _ in ready:
                     if key.fileobj is proc.stdin:
                         data = data[os.write(key.fd, data[:4096]) :]
@@ -107,10 +110,10 @@ class Executor:
         ):
             raise ExecutionError("invalid_executor")
 
-    def run(self, files: dict[str, str], argv: list[str]) -> dict:
+    def run(self, files: dict[str, str], argv: list[str], *, before_start=None, check=None) -> dict:
         data = payload(files, argv)
         try:
-            return self._launch(data)
+            return self._launch(data, before_start, check)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -121,7 +124,7 @@ class Executor:
         ):
             raise ExecutionError("executor_unavailable") from None
 
-    def _launch(self, data):
+    def _launch(self, data, before_start, check):
         user = f"65532:{self.kvm_gid}"
         container = _docker(
             "create",
@@ -182,7 +185,9 @@ class Executor:
                 or cfg["LogConfig"]["Type"] != "none"
             ):
                 raise ExecutionError("unsafe_executor")
-            result = _exchange(container, data)
+            if before_start:
+                before_start()
+            result = _exchange(container, data, check)
             if not isinstance(result, dict) or result.get("status") not in (
                 "exited",
                 "signalled",

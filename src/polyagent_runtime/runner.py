@@ -7,6 +7,7 @@ from uuid import uuid4
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
+from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .harness import Usage, invoke
 from .storage import MODES, LimitExceeded, StorageError, Store
@@ -38,9 +39,23 @@ class _RunGateway:
 
 
 class Worker:
-    def __init__(self, store: Store, gateway: Gateway | None, mode: str = "demo"):
+    def __init__(
+        self,
+        store: Store,
+        gateway: Gateway | None,
+        mode: str = "demo",
+        *,
+        executor: Executor | None = None,
+    ):
         if mode not in MODES or (gateway is None) != (mode == "demo"):
             raise ValueError("Mode and model gateway disagree")
+        if store and (
+            store.workspace_image != (executor.image if executor else None)
+            or executor
+            and mode != "agent"
+        ):
+            raise ValueError("Workspace image and executor disagree")
+        self.executor = executor
         self.store = store
         self.gateway = gateway
         self.mode = mode
@@ -54,8 +69,12 @@ class Worker:
         run, generation = job["id"], job["generation"]
         usage = Usage()
 
-        def read(call):
-            return self.store.execute_read(run, generation, call)
+        def execute(call):
+            if call["name"] == "read_document":
+                return self.store.execute_read(run, generation, call)
+            if not self.executor or not job["workspace_image"]:
+                raise StorageError("workspace_disabled")
+            return self.store.execute_workspace(run, generation, call, self.executor)
 
         def renew():
             self.store.renew(run, generation, 120)
@@ -70,12 +89,14 @@ class Worker:
                     "runtime.mode": job["mode"],
                 },
             ):
-                history = self.store.history(job["owner"], job["session_id"], self.mode)
+                history = self.store.history(
+                    job["owner"], job["session_id"], self.mode, job["workspace_image"]
+                )
                 renew()
                 gateway = (
                     _RunGateway(self.gateway, self.store, run, generation) if self.gateway else None
                 )
-                response, _, attempts = invoke(job, history, gateway, read, renew, usage=usage)
+                response, _, attempts = invoke(job, history, gateway, execute, renew, usage=usage)
                 if isinstance(response, dict):
                     self.store.request_approval(
                         run,

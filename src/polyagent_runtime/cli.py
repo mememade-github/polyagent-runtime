@@ -11,6 +11,7 @@ import uvicorn
 from pydantic import TypeAdapter
 
 from .api import Principal, create_app, unique_fields
+from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .runner import Worker
 from .storage import StorageError, Store
@@ -49,12 +50,16 @@ def main():
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
 
-    store = Store(required("DATABASE_URL"))
     try:
+        image = os.getenv("RUNTIME_KVM_IMAGE")
+        store = Store(required("DATABASE_URL"), workspace_image=image)
         if args.action == "migrate":
             store.migrate()
             return
         mode, gateway = route()
+        executor = None
+        if image and args.action in ("work", "once"):
+            executor = Executor(image, int(required("RUNTIME_KVM_GID")))
         embedded = args.action == "serve" and not args.external_worker
         if args.action in ("serve", "work"):
             store.check(worker=args.action == "work" or embedded, api=args.action == "serve")
@@ -71,13 +76,17 @@ def main():
             raise SystemExit(f"Tracing setup failed ({exc})") from None
         try:
             if args.action == "once":
-                print("processed" if Worker(store, gateway, mode).once() else "idle")
+                print(
+                    "processed"
+                    if Worker(store, gateway, mode, executor=executor).once()
+                    else "idle"
+                )
                 return
             if args.action == "work":
                 stop = Event()
                 for number in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(number, lambda *_: stop.set())
-                Worker(store, gateway, mode).serve(stop)
+                Worker(store, gateway, mode, executor=executor).serve(stop)
                 return
             principals = TypeAdapter(list[Principal]).validate_python(
                 json.loads(required("RUNTIME_IDENTITIES"), object_pairs_hook=unique_fields)
