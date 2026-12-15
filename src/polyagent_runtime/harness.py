@@ -64,21 +64,43 @@ TOOL = {
         "strict": True,
     },
 }
+
+
+def _generation_schema(model):
+    """Project the current workspace models into the inference service's strict subset."""
+    schema = model.model_json_schema()
+    properties = schema["properties"]
+    if model is ws.ListFiles:
+        properties["query"].pop("maxLength")
+    if model is ws.Patch:
+        changes = properties["changes"]
+        if changes["items"] != {"$ref": "#/$defs/Change"}:
+            raise ValueError("Unexpected patch schema")
+        changes["items"] = schema.pop("$defs")["Change"]
+    if model in (ws.Patch, ws.Command, ws.Terminal):
+        items = properties["changes" if model is ws.Patch else "argv"]
+        items.pop("minItems")
+        items.pop("maxItems")
+    return schema
+
+
 WORKSPACE_TOOLS = [
     {
         "type": "function",
         "function": {
             "name": name,
             "description": schema.__doc__,
-            "parameters": schema.model_json_schema(),
+            "parameters": _generation_schema(schema),
             "strict": True,
         },
     }
     for name, schema in ws.TOOLS.items()
 ]
+# Validate against the original contract, including cardinalities and query
+# length, before an SDK interrupt can create an approval.
 _SCHEMAS = {
-    item["function"]["name"]: Draft202012Validator(item["function"]["parameters"])
-    for item in (TOOL, *WORKSPACE_TOOLS)
+    "read_document": Draft202012Validator(TOOL_SCHEMA),
+    **{name: Draft202012Validator(model.model_json_schema()) for name, model in ws.TOOLS.items()},
 }
 # Pydantic error types reported as the JSON Schema keyword they enforce.
 _KEYWORDS = {"int_type": "type", "string_type": "type", "string_pattern_mismatch": "pattern"}

@@ -1177,3 +1177,40 @@ def test_grade_export_replays_granted_edits_and_ignores_later_uploads(db):
     store.cancel(owner, ordinary)
     with pytest.raises(StorageError, match="not_found"):
         store.run_workspace(owner, ordinary)
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "code"),
+    [
+        ("workspace_list", {"offset": 0, "query": "가" * 257}, "maxLength:#/query"),
+        ("workspace_patch", {"changes": []}, "minItems:#/changes"),
+        ("workspace_patch", {"changes": [change("delete", "a")] * 17}, "maxItems:#/changes"),
+        ("run_command", {"argv": []}, "minItems:#/argv"),
+        ("run_command", {"argv": ["a"] * 65}, "maxItems:#/argv"),
+        ("open_terminal", {"argv": [], "rows": 24, "columns": 80}, "minItems:#/argv"),
+        ("open_terminal", {"argv": ["a"] * 65, "rows": 24, "columns": 80}, "maxItems:#/argv"),
+    ],
+)
+def test_workspace_bounds_survive_generation_schema(db, name, args, code):
+    from jsonschema import Draft202012Validator
+
+    store, owner, sid = db
+    run = store.enqueue(owner, sid, "bounds", "test", "agent", workspace=True)
+    with FakeInference(KEY, replies=[scripted(name, args)] * 3) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        worker = Worker(store, gateway, "agent", executor=Executor(store.workspace_image, 991))
+        assert worker.once()
+    assert len(fake.requests) == 3
+    for request in fake.requests:
+        assert request["parallel_tool_calls"] is False and request["tool_choice"] == "auto"
+        offered = {t["function"]["name"]: t["function"] for t in request["tools"]}
+        assert all(t["strict"] is True for t in offered.values())
+        # This is precisely the gap between generation and admission.
+        Draft202012Validator(offered[name]["parameters"]).validate(args)
+    assert code in fake.requests[1]["messages"][-1]["content"]
+    assert store.get_run(owner, run)["error"] == "invalid_arguments"
+    assert [e["kind"] for e in store.events(owner, run)] == [
+        "run.queued",
+        "run.claimed",
+        "run.failed",
+    ]
