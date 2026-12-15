@@ -2,8 +2,11 @@
 
 import json
 import re
+import tokenize
 from difflib import unified_diff
 from hashlib import sha256
+from io import StringIO
+from itertools import islice
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -43,6 +46,13 @@ class ListFiles(Arguments):
 
 class ReadFile(Arguments):
     """Read up to 2048 characters of a workspace file from a zero-based offset."""
+
+    path: str
+    offset: int = Field(ge=0, le=262144)
+
+
+class Symbols(Arguments):
+    """Locate Python class and function declarations by file, five per page."""
 
     path: str
     offset: int = Field(ge=0, le=262144)
@@ -112,6 +122,7 @@ def assess(expected, command):
 TOOLS = {
     "workspace_list": ListFiles,
     "workspace_read": ReadFile,
+    "workspace_symbols": Symbols,
     "workspace_patch": Patch,
     "run_command": Command,
 }
@@ -165,6 +176,13 @@ def preview(tree, changes):
     for change in changes:
         _change(updated, change)
         validate(updated)
+    diff = compare(tree, updated)
+    if not diff:
+        raise WorkspaceError("empty_patch")
+    return updated, diff
+
+
+def compare(tree, updated):
     diff = {}
     for path in sorted(tree.keys() | updated.keys()):
         old, new = tree.get(path), updated.get(path)
@@ -176,13 +194,50 @@ def preview(tree, changes):
                 tofile=path if new is not None else "/dev/null",
             )
             diff[path] = {"before": _hash(old), "after": _hash(new), "diff": list(lines)}
-    if not diff:
-        raise WorkspaceError("empty_patch")
-    return updated, diff
+    return diff
+
+
+def _symbols(text, offset):
+    """Lexical Python declarations, including nested functions. Never load the module."""
+    hits = []
+    declaration = None
+    try:
+        for token in tokenize.generate_tokens(StringIO(text, newline=None).readline):
+            if token.type != tokenize.NAME:
+                declaration = None
+                continue
+            if declaration:
+                if offset:
+                    offset -= 1
+                elif len(hits) == 5:
+                    return hits, True
+                else:
+                    hits.append(
+                        {
+                            "kind": declaration,
+                            "name": token.string[:128],
+                            "line": token.start[0],
+                            "line_sha256": _hash(token.line.rstrip("\n")),
+                        }
+                    )
+            declaration = token.string if token.string in ("def", "class") else None
+    except (tokenize.TokenError, SyntaxError, UnicodeError):
+        raise WorkspaceError("invalid_python_tokens") from None
+    return hits, False
 
 
 def observe(tree, name, args):
     offset = args["offset"]
+    if name == "workspace_symbols":
+        text = tree.get(args["path"])
+        if text is None or not args["path"].endswith(".py"):
+            raise WorkspaceError("range_unavailable")
+        symbols, more = _symbols(text, offset)
+        return {
+            "sha256": _hash(text),
+            "symbols": symbols,
+            "next": offset + len(symbols) if more else None,
+        }
     if name == "workspace_read":
         text = tree.get(args["path"])
         if text is None or offset > len(text):
@@ -193,21 +248,26 @@ def observe(tree, name, args):
             "sha256": _hash(text),
             "next": end if end < len(text) else None,
         }
-    query = args["query"]
-    hits = []
+    hits = list(islice(_search(tree, args["query"]), offset, offset + 6))
+    return {"matches": hits[:5], "next": offset + 5 if len(hits) > 5 else None}
+
+
+def _search(tree, query):
     for path in sorted(tree):
+        digest = _hash(tree[path])
         if not query:
-            hits.append({"path": path, "sha256": _hash(tree[path])})
-        else:
-            for n, line in enumerate(tree[path].splitlines(), 1):
-                if query in line:
-                    hits.append({"path": path, "line": n, "text": line[:160]})
-        if len(hits) > offset + 5:
-            break
-    return {
-        "matches": hits[offset : offset + 5],
-        "next": offset + 5 if len(hits) > offset + 5 else None,
-    }
+            yield {"path": path, "sha256": digest}
+            continue
+        for n, line in enumerate(StringIO(tree[path], newline=None), 1):
+            line = line.rstrip("\n")
+            if query in line:
+                yield {
+                    "path": path,
+                    "line": n,
+                    "text": line[:160],
+                    "line_sha256": _hash(line),
+                    "sha256": digest,
+                }
 
 
 def content(result):

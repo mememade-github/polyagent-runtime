@@ -147,6 +147,8 @@ CREATE TABLE IF NOT EXISTS workspace_revisions (
     FOREIGN KEY (session_id, tenant_id, user_id) REFERENCES sessions(id, tenant_id, user_id)
 );
 
+ALTER TABLE workspace_revisions ADD COLUMN IF NOT EXISTS git_source jsonb;
+
 -- Register the inspected container before boot. A replacement worker can
 -- reconcile a lost launcher only on the original Docker daemon.
 CREATE TABLE IF NOT EXISTS guests (

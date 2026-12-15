@@ -15,6 +15,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from .gateway import Gateway, GatewayError
+from .git_snapshot import GitSource
 from .harness import Read
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
@@ -87,6 +88,7 @@ class Start(Input):
 class Workspace(Input):
     if_version: int = Field(ge=0, lt=2**63 - 1)
     files: dict[str, str]
+    git_source: GitSource | None = None
 
 
 class Document(Input):
@@ -201,9 +203,15 @@ def create_app(
     def snapshot(session_id: UUID, caller: Caller, version: int | None = None):
         return store.workspace(caller.owner, str(session_id), version)
 
+    @app.get("/sessions/{session_id}/workspace/diff")
+    def compare(session_id: UUID, caller: Caller, base: int, target: int):
+        return store.workspace_diff(caller.owner, str(session_id), base, target)
+
     @app.put("/sessions/{session_id}/workspace")
     def upload(session_id: UUID, body: Workspace, caller: Caller):
-        return store.put_workspace(caller.owner, str(session_id), body.files, body.if_version)
+        return store.put_workspace(
+            caller.owner, str(session_id), body.files, body.if_version, body.git_source
+        )
 
     @app.put("/memories/{filename}")
     def put(filename: str, doc: Document, caller: Caller):

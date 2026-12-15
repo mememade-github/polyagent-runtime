@@ -7,7 +7,7 @@
 
 Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
 
-The CLI has four commands. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
+[`prepare-git`](#import-selected-git-files) prepares a local upload. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
 
 ### Persistent database
 
@@ -244,6 +244,24 @@ Use synthetic inputs on a dedicated test installation. Provision and qualify the
 4. Read the events and inspect the published version, command status, input hash, exit code and streams. The model gets a shortened copy of long streams. A final answer alone establishes no specific edit or test outcome. A non-null `unconfirmed_command` identifies a dispatch without a receipt. Check the worker and launcher before deciding on any fresh run. See [recovery](ARCHITECTURE.md#workspace-operations).
 
 The HTTP body limit is 100,000 bytes. A snapshot holds up to 128 text files. The serialized guest job including arguments must fit in 262,144 bytes. Use relative ASCII paths with letters, digits, underscores, hyphens and non-leading dots in each component. Links and hidden paths are unavailable. The serialized workspace tool arguments are limited to 4,096 characters after JSON encoding. `workspace_list` lists five files or literal line matches per page. `workspace_read` returns up to 2,048 characters from a zero-based offset. `workspace_patch` takes up to 16 ordered creates, unique text replacements, moves or deletes. It rejects ambiguous matches, collisions and changes to the [protected names](src/polyagent_runtime/workspace.py). `run_command` takes one argument vector, for example `["python","-m","unittest","-v"]`.
+
+### Import selected Git files
+
+Run `prepare-git` from the installed runtime on the owner's trusted Linux workstation. Use an authorized standalone checkout with trusted Git metadata and a complete local object store. Use a Git executable supporting `--no-lazy-fetch` under `/usr/local/bin`, `/usr/bin` or `/bin`. The service never opens a repository on the caller's behalf. The CLI needs no model, runtime credential or database.
+
+```bash
+umask 077
+request=$(mktemp)
+polyagent-runtime prepare-git --if-version 0 "$CHECKOUT" "$FULL_COMMIT_ID" lib/task.py tests/test_task.py > "$request"
+```
+
+Check the exit status. Review the selected paths, text, commit and blob IDs in the private JSON file. Send the reviewed bytes as the [workspace PUT](#session-workspaces) body using the owner's credential. The version is a precondition for replacing the **whole** snapshot. Keep the request out of logs and Git. On conflict inspect the latest snapshot and recalculate the proposed changes before making a new request.
+
+Use the full lowercase SHA-1 or SHA-256 commit ID and explicit UTF-8 text files. Raw blobs preserve line endings. No worktree, index or filter supplies the file contents. The reader rejects linked worktrees, alternates, symlink entries, submodule entries, directories, hidden paths and [selected sensitive names](src/polyagent_runtime/git_snapshot.py). These rules and content patterns cannot recognize every secret. Inspect every selected file. Submodules require a separately reviewed checkout. Large trees, binary data, links and executable modes are outside this text format.
+
+The upload records the optional owner-supplied `git_source` on that revision. The API verifies the file set and recomputes each blob ID. It cannot verify repository access or commit membership. Compare against the trusted checkout before relying on attribution. A subsequent patch has its own revision. Retrieve `GET /sessions/{session_id}/workspace/diff?base=1&target=2` with positive stored version numbers to compare their digests, source attributions where available, changed file hashes and unified differences.
+
+For a workspace run, `workspace_symbols` takes a Python file path and a zero-based offset. It returns up to five lexical class or function declarations in source order. These names can include nested declarations and are limited to 128 characters. Tokenization can fail on incomplete source. It does no type analysis. Match its one-based line number and SHA-256 to a literal `workspace_list` search. The line digest omits the line ending, while the file digest covers all UTF-8 bytes. Review each request and [recover](ARCHITECTURE.md#workspace-operations) it like any other workspace read.
 
 ### Required command outputs
 

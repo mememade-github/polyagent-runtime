@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
+from .git_snapshot import GitSource, SnapshotError
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -111,7 +112,7 @@ def _document(db, path, *, body=False):
 
 
 def _snapshot(db, session_id, version=None, *, body=True):
-    columns = sql.SQL("version,digest,files" if body else "version,digest")
+    columns = sql.SQL("version,digest,files,git_source" if body else "version,digest")
     row = db.execute(
         sql.SQL("""SELECT {} FROM workspace_revisions WHERE session_id=%s
                AND (%s::bigint IS NULL OR version=%s) ORDER BY version DESC LIMIT 1""").format(
@@ -124,15 +125,24 @@ def _snapshot(db, session_id, version=None, *, body=True):
         row = {"version": 0, "digest": _digest({}), "files": {}}
     if body:
         _require(row["digest"] == _digest(row["files"]), "conflict")
+        if row.get("git_source") is None:
+            row.pop("git_source", None)
     return row
 
 
-def _publish(db, owner, session_id, tree, base):
+def _publish(db, owner, session_id, tree, base, source=None):
     digest = _digest(tree)
     row = db.execute(
-        """INSERT INTO workspace_revisions(session_id,tenant_id,user_id,version,digest,files)
-           VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING version,digest""",
-        (session_id, *owner, base + 1, digest, Jsonb(tree)),
+        """INSERT INTO workspace_revisions(session_id,tenant_id,user_id,version,digest,files,git_source)
+           VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING version,digest""",
+        (
+            session_id,
+            *owner,
+            base + 1,
+            digest,
+            Jsonb(tree),
+            Jsonb(source.model_dump()) if source else None,
+        ),
     ).fetchone()
     _require(row, "conflict")
     return row
@@ -409,6 +419,9 @@ class Store:
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND has_column_privilege('runs','workspace_image','SELECT')
                           AND has_column_privilege('workspace_revisions','digest','SELECT')
+                          AND EXISTS (SELECT 1 FROM pg_attribute
+                                      WHERE attrelid='workspace_revisions'::regclass
+                                        AND attname='git_source' AND NOT attisdropped)
                           AND (current_user='polyagent_approver' OR (
                             has_table_privilege('workspace_revisions','SELECT')
                             AND has_table_privilege('workspace_revisions','INSERT')))
@@ -447,12 +460,22 @@ class Store:
             _require(row, "not_found")
             return _snapshot(db, session_id, version)
 
-    def put_workspace(self, owner, session_id, tree, version):
+    def workspace_diff(self, owner, session_id, base, target):
+        _require(type(base) is int and type(target) is int and base > 0 and target > 0)
+        before = self.workspace(owner, session_id, base)
+        after = self.workspace(owner, session_id, target)
+        changes = ws.compare(before.pop("files"), after.pop("files"))
+        return {"base": before, "target": after, "changes": changes}
+
+    def put_workspace(self, owner, session_id, tree, version, source: GitSource | None = None):
         _require(self.workspace_image, "workspace_disabled")
         _require(type(version) is int and 0 <= version < 2**63 - 1)
         try:
             ws.validate(tree)
-        except ws.WorkspaceError as exc:
+            if source is not None:
+                _require(isinstance(source, GitSource))
+                source.check(tree)
+        except (ws.WorkspaceError, SnapshotError) as exc:
             raise StorageError(str(exc)) from None
         with self._transaction("api", owner) as db:
             row = db.execute(
@@ -467,7 +490,7 @@ class Store:
             _require(
                 not busy and _snapshot(db, session_id, body=False)["version"] == version, "conflict"
             )
-            return _publish(db, owner, session_id, tree, version)
+            return _publish(db, owner, session_id, tree, version, source)
 
     def put_memory(self, owner: Owner, path: str, content: str, version: int) -> int:
         _path(path)

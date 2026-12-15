@@ -1024,3 +1024,119 @@ print('built')
     assert records[0] == records[1]
     assert records[0]["artifact"] == {"sha256": expected, "bytes": 6}
     assert records[2]["artifact"]["sha256"] == sha256(b"1.3rc1").hexdigest()
+
+
+def test_import_git_revision_then_inspect_and_compare(db, tmp_path):
+    import subprocess
+    from hashlib import sha256
+
+    from polyagent_runtime.git_snapshot import prepare
+
+    def git(*args):
+        return (
+            subprocess.check_output(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    *args,
+                ],
+                cwd=tmp_path,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null"},
+            )
+            .decode()
+            .strip()
+        )
+
+    git("init", "-q")
+    path = "lib/a.py"
+    (tmp_path / "lib").mkdir()
+    code = "# def no():\r\nclass A:\r\n    async def f(self): return 1\r\n"
+    (tmp_path / path).write_bytes(code.encode())
+    (tmp_path / "unselected.txt").write_text("other")
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    first = git("rev-parse", "HEAD")
+    (tmp_path / path).write_text("not committed")
+    data = json.loads(prepare(tmp_path, first, [path], 0))
+    assert data["files"] == {path: code}
+    assert data["git_source"] == {
+        "commit": first,
+        "blobs": {path: git("rev-parse", first + ":" + path)},
+    }
+    (tmp_path / path).write_bytes(code.replace("return 1", "return 2").encode())
+    git("commit", "-qam", "change")
+    second = git("rev-parse", "HEAD")
+    assert json.loads(prepare(tmp_path, first, [path], 0)) == data
+    store, owner, sid = db
+    p = Principal(tenant=owner[0], user=owner[1], id="reader", token=token_urlsafe(), approve=True)
+    url = f"/sessions/{sid}/workspace"
+    replies = [
+        scripted("workspace_symbols", {"path": path, "offset": 0}),
+        scripted("workspace_list", {"query": "def f", "offset": 0}),
+        text("found"),
+    ]
+    with FakeInference(KEY, replies=replies) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gateway, mode="agent", embedded_worker=False)
+        with TestClient(
+            app, headers={"Authorization": "Bearer " + p.token.get_secret_value()}
+        ) as c:
+            for bad in ({path: "changed"}, {**data["files"], "other": "x"}):
+                assert c.put(url, json={**data, "files": bad}).status_code == 422
+            assert c.put(url, json=data).status_code == 200
+            state = c.get(url).json()
+            assert state["git_source"] == data["git_source"] and state["version"] == 1
+            run = store.enqueue(
+                owner, sid, "locate", "locate", "agent", workspace=True, max_tool_calls=2
+            )
+
+            def step():
+                fresh = Store(store.dsn, workspace_image=store.workspace_image)
+                assert Worker(
+                    fresh, gateway, "agent", executor=Executor(store.workspace_image, 991)
+                ).once()
+                return store.get_run(owner, run)
+
+            for name in ("workspace_symbols", "workspace_list"):
+                approval = step()["approval"]
+                assert approval["call"]["name"] == name and approval["effect"] == "read"
+                assert approval["call"]["workspace_sha256"] == state["digest"]
+                assert (
+                    c.post(
+                        "/approvals/" + approval["id"] + "/decision",
+                        json={"digest": approval["digest"], "approve": True},
+                    ).status_code
+                    == 204
+                )
+            assert step()["status"] == "succeeded"
+            syms, search = [
+                e["data"]["result"]
+                for e in store.events(owner, run)
+                if e["kind"] == "tool.completed"
+            ]
+            assert [s["name"] for s in syms["symbols"]] == ["A", "f"]
+            line = syms["symbols"][1]
+            hit = search["matches"][0]
+            assert line["line"] == hit["line"] == 3
+            assert (
+                line["line_sha256"]
+                == hit["line_sha256"]
+                == sha256(code.splitlines()[2].encode()).hexdigest()
+            )
+            assert syms["sha256"] == hit["sha256"] == sha256(code.encode()).hexdigest()
+            assert c.put(url, json=data).status_code == 409
+            data2 = json.loads(prepare(tmp_path, second, [path], 1))
+            assert c.put(url, json=data2).status_code == 200
+            result = c.get(url + "/diff?base=1&target=2").json()
+            assert result["base"]["git_source"] == data["git_source"]
+            assert result["target"]["git_source"] == data2["git_source"]
+            assert result["changes"][path]["before"] == syms["sha256"]
+            assert "+    async def f(self): return 2\r\n" in result["changes"][path]["diff"]
+            assert c.get(url + "/diff?base=1&target=1").json()["changes"] == {}
+            assert c.get(url + "/diff?base=0&target=1").status_code == 422
+            assert c.get(url + "/diff?base=1&target=3").status_code == 404
+            with pytest.raises(StorageError, match="not_found"):
+                store.workspace_diff((owner[0], "other"), sid, 1, 2)

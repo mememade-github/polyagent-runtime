@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import signal
+import subprocess
 from threading import Event
 
 import psycopg
@@ -13,9 +14,11 @@ from pydantic import TypeAdapter
 from .api import Principal, create_app, unique_fields
 from .executor import Executor
 from .gateway import Gateway, GatewayError
+from .git_snapshot import SnapshotError, prepare
 from .runner import Worker
 from .storage import StorageError, Store
 from .telemetry import configure_tracing
+from .workspace import WorkspaceError
 
 
 def required(name: str) -> str:
@@ -44,11 +47,27 @@ def main():
     commands.add_parser("migrate")
     commands.add_parser("once")
     commands.add_parser("work")
+    snapshot = commands.add_parser(
+        "prepare-git", help="Print a reviewed selection for workspace PUT"
+    )
+    snapshot.add_argument("repository")
+    snapshot.add_argument("commit")
+    snapshot.add_argument("paths", nargs="+")
+    snapshot.add_argument("--if-version", required=True, type=int)
     serving = commands.add_parser("serve")
     serving.add_argument("--host", default="127.0.0.1")
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
+
+    if args.action == "prepare-git":
+        try:
+            print(prepare(args.repository, args.commit, args.paths, args.if_version))
+        except (WorkspaceError, SnapshotError) as exc:
+            raise SystemExit(f"Snapshot refused ({exc})") from None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise SystemExit("Cannot read the selected Git snapshot") from None
+        return
 
     try:
         image = os.getenv("RUNTIME_KVM_IMAGE")
