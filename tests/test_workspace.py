@@ -1214,3 +1214,44 @@ def test_workspace_bounds_survive_generation_schema(db, name, args, code):
         "run.claimed",
         "run.failed",
     ]
+
+
+def test_workspace_file_and_versioned_memory_keep_their_own_grants(db):
+    store, owner, sid = db
+    path = "/memories/note.txt"
+    store.put_memory(owner, path, "memory marker", 0)
+    store.put_workspace(owner, sid, {"note.txt": "file marker"}, 0)
+    target = {"path": path, "version": 1}
+    run = store.enqueue(
+        owner,
+        sid,
+        "mixed",
+        "Compare the file and the document",
+        "agent",
+        workspace=True,
+        max_tool_calls=2,
+        required_reads=[target],
+    )
+    replies = [
+        scripted("workspace_read", {"path": "note.txt", "offset": 0}),
+        scripted("read_document", target),
+        text("both"),
+    ]
+    with FakeInference(KEY, replies=replies) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        executor = Executor(store.workspace_image, 991)
+        for name in ("workspace_read", "read_document"):
+            assert Worker(store, gateway, "agent", executor=executor).once()
+            approval = store.get_run(owner, run)["approval"]
+            assert approval["call"]["name"] == name
+            store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+        assert Worker(store, gateway, "agent", executor=executor).once()
+    assert store.get_run(owner, run)["status"] == "succeeded"
+    for request in fake.requests:
+        names = [tool["function"]["name"] for tool in request["tools"]]
+        assert names.index("workspace_read") < names.index("read_document")
+        system = next(m["content"] for m in request["messages"] if m["role"] == "system")
+        assert "workspace_read" in system and "read_document" in system
+    assert "file marker" in fake.requests[1]["messages"][-1]["content"]
+    assert "memory marker" not in json.dumps(fake.requests[1])
+    assert fake.requests[2]["messages"][-1]["content"] == "memory marker"
