@@ -17,7 +17,7 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 
 ## Development scope
 
-Start with the [demo and tests](README.md#try-an-approval). The [runtime guide](REFERENCE.md#run-the-api) describes the persistent service. [Architecture](ARCHITECTURE.md) records the decisions that constrain additions.
+Start with the [demo and tests](README.md#try-an-approval). The [runtime guide](REFERENCE.md#run-the-api) describes the persistent service. [Architecture](ARCHITECTURE.md) describes current behavior and the [target service contracts](ARCHITECTURE.md#target-service-contracts) for future capabilities.
 
 Hosted inference needs an approved provider, data classification and independently enforced egress policy. Command execution needs a separately provisioned per-session sandbox. Neither has an active route in this release. The one model-proposed tool needs generation guarantees that the pinned inference service does not provide yet ([tool generation](ARCHITECTURE.md#tool-generation-decision)). There is no production identity service, external MCP integration, project-wide shared memory, long-context compaction, distributed deployment or certified offline installation.
 

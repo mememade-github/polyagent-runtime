@@ -65,3 +65,67 @@ The `agent` tests use scripted responses, including the tests through LiteLLM. T
 - Session content and documents are durable and sensitive. Tracing is off by default. When enabled the runtime exports its own metadata spans with run and session references. Trace retention and database retention are independent.
 - The proxy and the inference service can themselves call other services. Operators must control their routes, logs and network before using sensitive data. Running a proxy in offline mode alone cannot establish network isolation. In the container stack only the proxy joins the network that reaches the inference service.
 - Any future shell, arbitrary file tool or untrusted program needs an isolated execution environment per session, a resource budget and enforced network policy. Development containers have host privileges. Neither user approval nor a tool schema supplies this isolation.
+
+## Target service contracts
+
+These are implementation requirements for extending the [current release](PROJECT.md#development-scope). A deployment can select a subset of capabilities. An absent capability stays unavailable. The API must tell the caller which part of a request it cannot perform. This section adds no endpoints, privileges or model routes.
+
+### Where state belongs
+
+The server accepts interactive, scheduled and API requests through the same identity and admission checks. A workstation client can run the loop for one user. Its local executor needs a working sandbox before it can run commands. A handoff creates a new server session from an explicit manifest of authorized file versions and hashes. A link to the result carries no authority. Check the current viewer's rights to the result and its history separately from editing and approving. Replicate only session data the destination is permitted to hold.
+
+```mermaid
+flowchart LR
+  client[Client] --> ingress[Identity and admission]
+  ingress --> db[(Sessions and queue)]
+  db <--> worker[Replaceable worker]
+  worker --> model[Keyed model gateway]
+  model --> eligible[Eligible deployments]
+  worker --> tools[Authorized tools]
+  tools --> memory[(Versioned memory)]
+  tools --> box[Session executor]
+  tools --> business[Business service adapter]
+  box --> exit[Controlled egress]
+  business --> exit
+  eligible -->|Hosted requests| exit
+  worker --> traces[Internal telemetry]
+```
+
+| Owner | Durable obligation | What may be replaced |
+| --- | --- | --- |
+| Session store | Bind each request key to an owner, session and request digest. Commit a state transition and its ordered event together. Keep pending grants, task deadlines, operation IDs, receipts and the session's environment generation. | Any API instance or worker can return the committed state. A queue entry alone cannot authorize a tool. |
+| Execution loop | Rebuild from the last eligible summary, subsequent events and current policy. Keep the engine behind a turn interface that returns proposals, text and reported usage. | Replace the engine between supported steps. A suspended framework object is not a portable session. |
+| Model gateway | Resolve an allowed role to a deployment. Record request identity, effective settings, capability evidence and measured usage for each attempt. | Replace or scale a deployment only within its verified capability and data policy. |
+| Memory and artifacts | Store scoped versions, provenance, visibility and revocation. Use an immutable artifact reference and hash in the session, publish it only after the object is readable. | Rebuild a cache, summary or search index from authorized sources. Recheck access even on a cache hit. |
+| Executor and remote tools | Maintain a stable environment binding or a durable external operation receipt. Reject a mismatched owner, resource version or generation. | A warm executor may be assigned while clean. A retained volume needs its own ownership check before reattachment. |
+| Operations | Record unresolved faults independently of the failed write path. Keep references for tracing and restrict access to content separately. | A trace store can be replaced without becoming a second record of execution. |
+
+Keep the session queue and its state in one PostgreSQL transaction while this provides the required scheduling semantics. Introduce a separate broker only for a measured or required delivery property. Then publish committed work from a transactional outbox and deduplicate each delivery against the session store. Increasing the number of consumers cannot resolve a pending grant, recover missing state or create inference capacity.
+
+### Admission, time and recovery
+
+1. Authenticate before resolving the owner. Return the previous run for an identical retry even when admission is full. Reject reuse with a different digest. Serialize new work within a session. Bound outstanding work per tenant and pool. At capacity, reject new work with a retry indication before accepting responsibility. Preserve a way to query, cancel and resolve existing work.
+2. Claim with a new generation and a finite lease. Check the generation under lock before each commit and before starting a new effect. A lost lease invalidates further commits by that worker. A worker must never wait for a human while holding a lease or database lock.
+3. Persist a root deadline and cumulative turn and token allowances. Reserve the next attempt against that root in one transaction, including retries and child work. An existing reservation does not authorize another send. Account for a sent attempt with missing usage as unresolved. Keep its reservation until reconciled. On exhaustion, record the reason, stop new work and reconcile effects already sent. A child has its own session, parent ID and narrower or equal permissions. Only its summary enters the parent context.
+4. Present the full operation and impact for approval. Irreversible changes always require human review. Bind the decision to identity, arguments, resource version, policy, expiry and operation ID. Record the deciding principal and time. Recheck current rights and the binding at execution. A changed target requires a fresh proposal. Approval cannot override isolation or a denied destination.
+5. Resolve unattended expiry independently of user input. An expiry task and a decision must lock the same run and check its current status and the database clock. Only the winner records the terminal transition. A delayed timer cannot undo an accepted decision. A grant must still be live before a first read. The current release's expiry behavior is described [above](#where-a-read-pauses).
+6. Before an external change, persist intent and a stable operation ID. A subject, effect or payload change must never reuse that ID. The recipient should commit the effect and its receipt atomically. If acknowledgement is lost, query by ID. Reuse confirmed results. Resend the same input only when the recipient guarantees deduplication and policy still allows it. If the outcome cannot be established, expose an unresolved operation and stop automatic replay. Cancellation cannot erase an external effect.
+7. On emergency stop, revoke new claims and credentials, signal the active executor, fence late results and confirm resource reclamation. Idle suspension preserves an authorized return path for that session. Terminal disposal permits no reuse of its working state. Retain approved artifacts under their own lifecycle.
+
+### Authorization across calls
+
+Make the decision from trusted identity, current resource labels, task, operation, destination and environment. Record the policy revision and outcome. Treat missing permission as a denial. Classify the first input before sending it. Recompute the effective restrictions after each tool result, before returning it to a model. Apply them to retries, summaries, children, memory, artifacts and telemetry. Never accept a route, trust label or approval assertion from the model.
+
+Build context in order from system policy, project instructions, available skills, a scoped memory index, a validated summary with later events, and eligible tools. Keep mandatory constraints independently of compressed text. Treat repository instructions and tool output as lower-trust material. Exclude disallowed hosted tools at construction. Reauthorize a selected action at the resource. Validate the registered tool version, schema, authorization issuer and resource scope. Stage untrusted memory changes outside retrieval until approved. Revoke dependent summaries and indexes when access to a source is lost.
+
+Generate the effective profile from the model deployment list, egress allowlist and component outbound switches. Derive eligible tool servers from those inputs and the trusted registry. For a disconnected deployment remove remote dependencies, including downloads, telemetry and indirect fallbacks. Supply pinned model files, templates, software, images and pricing data locally. A connected internal network alone confers no external permission. Enforce outbound destinations at the network boundary, keep credentials in trusted services and verify which recipients actually received a test payload.
+
+### Model admission and completion evidence
+
+For a proposed read, verify the exact schema keywords together with strict generation, single-call behavior, active choice, parser and guard settings. Check the follow-up with calls disabled independently. Preserve the full definition. Neither a successful text call nor support for a smaller schema qualifies this route. A rejection must identify the stage and field when known. Never retry by removing a requested guarantee.
+
+When evaluating [inference 6baae12](https://github.com/mememade-github/polyagent-inference/blob/6baae12cf05ddc0804ad0852452da088724f846b/knowledge/api/chat-completions.md#strict-function-arguments) as an upgrade from the pinned version, check the path pattern and both integer bounds individually. Its active strict subset excludes all three. The read proposal fails on the path pattern before inference. The worker records `http_400` in this case. A follow-up with `none` can be prepared independently because no tool may be generated there. That does not qualify the proposal.
+
+A proxy can preserve usage and discard upstream checks. Require a trusted, request-bound verification record where those checks are needed. Bind it to the attempt, effective deployment and request digest. A missing, conflicting or unrelated record leaves the guarantee unverified. Never authorize execution from an empty stream envelope. Keep protocol failure, unsupported schema, incompatible choices and output truncation distinguishable. A truncated call must release no executable proposal.
+
+Report the execution state, verified effects, answer quality and evidence gaps separately. For a document task apply the [read test](#what-a-successful-answer-establishes). Report timeouts, missing measurements and evaluation failures in the original request population. Reconcile attempts with provider charges and compute time without charging the same work twice. A deployment supplies its own quality targets, retention periods, concurrency limits, recovery objectives and resource sizes. Verify these under representative load, interrupted execution and restoration before making an operating guarantee.
