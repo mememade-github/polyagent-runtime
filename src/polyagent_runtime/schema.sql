@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 -- Only a submission that opens a session reserves an owner-wide key.
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS opening text;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS history_after bigint NOT NULL DEFAULT 0;
+GRANT UPDATE(history_after) ON sessions TO polyagent_api;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS handling text[];
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS origins text[] NOT NULL DEFAULT '{}';
 CREATE TABLE IF NOT EXISTS model_policies (
@@ -90,6 +92,9 @@ CREATE TABLE IF NOT EXISTS events (
 -- A legacy request has no ordinal and represents step one.
 CREATE UNIQUE INDEX IF NOT EXISTS run_event ON events (run_id, kind)
     WHERE kind IN ('run.queued','run.succeeded','run.failed','run.cancelled');
+CREATE INDEX IF NOT EXISTS memory_read_proposals ON events (session_id, seq)
+    WHERE kind IN ('approval.requested','approval.revised')
+      AND data#>>'{call,name}'='read_document';
 CREATE UNIQUE INDEX IF NOT EXISTS requested_step ON events
     (run_id, (coalesce((data->>'step')::integer, 1))) WHERE kind='approval.requested';
 -- A correction consumes the old decision slot and proposes a new call in

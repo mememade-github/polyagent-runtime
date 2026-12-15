@@ -1135,7 +1135,8 @@ def test_plan_confirmation_needs_approval_and_complete_replacement(store):
             assert updated["draft"] == board["draft"] and not fake.requests
 
 
-def test_role_scoped_verification_returns_only_selected_summaries(store):
+@pytest.mark.parametrize("changed", [None, "before", "after", "other"])
+def test_role_scoped_verification_returns_only_selected_summaries(store, changed):
     lead = person(uuid4().hex, approve=True, id="lead")
     reader = person(lead.tenant, approve=True, id="reader")
     reviewer = person(lead.tenant, approve=True, id="reviewer")
@@ -1230,7 +1231,28 @@ def test_role_scoped_verification_returns_only_selected_summaries(store):
                 )
                 with TestClient(rotated) as new_client:
                     assert new_client.post(route, json=submit, headers=headers).status_code == 403
+                if k == "join" and changed in ("before", "other"):
+                    source = "source" if changed == "before" else "parallel"
+                    c.put(
+                        f"/memories/{source}.txt", json={"if_version": 1, "content": "corrected"}
+                    ).raise_for_status()
+                    if changed == "before":
+                        response = c.post(route, json=submit, headers=headers)
+                        assert (
+                            response.status_code == 409
+                            and response.json()["detail"] == "memory_changed"
+                        )
+                        return
                 rid = c.post(route, json=submit, headers=headers).raise_for_status().json()["id"]
+                if k == "join" and changed == "after":
+                    c.put(
+                        "/memories/source.txt", json={"if_version": 1, "content": "corrected"}
+                    ).raise_for_status()
+                    before = len(fake.requests)
+                    assert Worker(store, gateway, "agent").once()
+                    assert len(fake.requests) == before
+                    assert c.get(f"/runs/{rid}").json()["error"] == "memory_changed"
+                    return
                 fake.replies.extend(
                     [tool_call(json.dumps(read), usage=USAGE), text("raw-" + k, usage=USAGE)]
                 )

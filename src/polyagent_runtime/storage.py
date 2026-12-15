@@ -129,6 +129,61 @@ def _owns_lease(db, run, generation):
     _require(valid.fetchone()["valid"], "conflict")
 
 
+def _memory_lock(db, owner, *, write=False):
+    # Serialize a revision with admission, without holding locks over HTTP.
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s,4))"
+        if write
+        else "SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,4))",
+        (_digest(owner),),
+    )
+
+
+def _stale_history(db, session):
+    # Later answers can repeat an earlier read after the original turn has
+    # fallen out of the context window. Include only completed, granted reads.
+    return db.execute(
+        """SELECT 1 FROM sessions s
+             JOIN events p ON p.session_id=s.id AND p.seq>s.history_after
+             JOIN events t ON t.run_id=p.run_id AND t.kind='tool.completed'
+                          AND t.data->>'approval_id'=p.data->>'id'
+             JOIN events a ON a.run_id=p.run_id AND a.kind='run.succeeded'
+            WHERE s.id=%s AND p.kind IN ('approval.requested','approval.revised')
+              AND p.data#>>'{call,name}'='read_document'
+              AND NOT EXISTS (
+                  SELECT FROM memories m WHERE m.path=p.data#>>'{call,path}'
+                   AND m.version=(p.data#>>'{call,version}')::bigint
+                   AND NOT EXISTS (SELECT FROM memories n WHERE n.path=m.path AND n.version>m.version))
+            LIMIT 1""",
+        (session,),
+    ).fetchone()
+
+
+def _check_summaries(db, request):
+    """Follow only reviews selected for delivery, including their own inputs."""
+    pending = [request]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        for label in current.get("summaries", {}):
+            source = current["prerequisites"][label]["run_id"]
+            if source in visited:
+                continue
+            visited.add(source)
+            row = db.execute(
+                """SELECT run_id AS id, session_id, tenant_id, user_id, data FROM events
+                   WHERE run_id=%s AND kind='run.queued'""",
+                (source,),
+            ).fetchone()
+            _require(row, "conflict")
+            for call, _, _ in _completed(db, row):
+                if call["name"] == "read_document":
+                    _require(
+                        _document(db, call["path"])["version"] == call["version"], "memory_changed"
+                    )
+            pending.append(row["data"])
+
+
 def _memory_labels(db, path, version):
     row = db.execute(
         "SELECT handling FROM memories WHERE path=%s AND version=%s", (path, version)
@@ -910,7 +965,7 @@ class Store:
             with self._transaction(role) as db:
                 db.execute("SELECT version,body FROM model_policies LIMIT 0")
                 db.execute(
-                    "SELECT s.seq, s.opening, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version,m.handling "
+                    "SELECT s.seq, s.opening, s.history_after, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version,m.handling "
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
                 if role == "api":
@@ -1196,7 +1251,8 @@ class Store:
                     ),
                     "policy_access",
                 )
-            # Concurrent writers can observe the same max; only one can insert its successor.
+            _memory_lock(db, owner, write=True)
+            # Keep the expected version check after acquiring the lock.
             row = db.execute(
                 """INSERT INTO memories
                        (tenant_id, user_id, path, content, content_hash, policy_version, handling, version)
@@ -1892,6 +1948,13 @@ class Store:
                         ),
                     )
                 authorization.remember(db, session_id, labels, origins)
+            if request.get("summaries"):
+                _memory_lock(db, owner)
+                _check_summaries(db, request)
+            if not opening and _stale_history(db, session_id):
+                # The session lock and single active run place this boundary
+                # after all prior turns and before the newly queued one.
+                db.execute("UPDATE sessions SET history_after=seq WHERE id=%s", (session_id,))
             self._append(db, run, "run.queued", request)
             return run["id"]
 
@@ -2218,8 +2281,12 @@ class Store:
     def history(self, owner: Owner, session_id: str, mode: str, workspace_image=None) -> list[dict]:
         _require(mode in MODES)
         with self._transaction("worker", owner) as db:
-            session = db.execute("SELECT id FROM sessions WHERE id=%s", (session_id,)).fetchone()
+            session = db.execute(
+                "SELECT history_after FROM sessions WHERE id=%s", (session_id,)
+            ).fetchone()
             _require(session, "not_found")
+            if _stale_history(db, session_id):
+                return []
             pairs = db.execute(
                 """SELECT q.data->>'prompt' AS prompt, s.data->>'result' AS result
                    FROM events q JOIN events s USING(run_id)
@@ -2228,9 +2295,9 @@ class Store:
                      AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop')
                      AND q.data #> '{channel,speech}' IS NULL
                      AND q.data #> '{channel,frame}' IS NULL
-                     AND s.kind='run.succeeded'
+                     AND s.kind='run.succeeded' AND s.seq>%s
                    ORDER BY s.seq DESC LIMIT 3""",
-                (session_id, mode, workspace_image),
+                (session_id, mode, workspace_image, session["history_after"]),
             ).fetchall()
             messages = []
             for pair in reversed(pairs):
@@ -2692,6 +2759,10 @@ class Store:
         """Take a single policy snapshot for admission, audit and cost reservation."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
             version, rules = authorization.current(db)
+            _memory_lock(db, (run["tenant_id"], run["user_id"]))
+            _require(not _stale_history(db, run["session_id"]), "memory_changed")
+            if run["plan_id"]:
+                _check_summaries(db, _event(db, run, "run.queued"))
             reason = None
             visual = None
             if rules:

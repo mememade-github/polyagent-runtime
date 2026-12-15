@@ -139,6 +139,12 @@ runtime_request "$base/runs/$rid/events"
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
+### Correct a document used in a conversation
+
+Migrate the database before upgrading the API and workers together. Use the current version for a replacement. Start a new request with a fresh idempotency key and name the corrected version. The affected session no longer supplies earlier turns automatically. Other sessions that read the same version also start fresh. The private event log remains available under its existing access checks.
+
+If the document changes between queuing and model admission, the run can fail with `memory_changed` before making that model request. Inspect any earlier effects before submitting again. A delegated task can also return HTTP 409 with that code if a selected review depends on a corrected source. Prepare a new plan and rerun the affected reviews against the current version. A replacement does not withdraw a completed read from an active run. Cancel that run separately when needed.
+
 ### Single-user workstation
 
 Use a trusted Linux controller with a dedicated, initially empty local database and a working [KVM executor](#disposable-kvm-executor). Run the API as `serve --workstation pc --external-worker` and the separate agent worker as `work`. Use separate database roles and keep the controller, its ports and file policy private. Configure exactly one tenant and user with separate requester and approver credentials. Use the same pinned image, keyed gateway URL and model alias on both services. Disable receivers and desktop devices. The workstation accepts only IPv4 loopback. Check the gateway's real upstream and its data policy before use.
