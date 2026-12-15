@@ -6,11 +6,11 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 
 | Component | Current boundary |
 | --- | --- |
-| [API](src/polyagent_runtime/api.py) | HTTP on loopback unless configured otherwise, server-configured identities, session creation, document versions, run submission, status, cancellation, approval and bounded event replay |
+| [API](src/polyagent_runtime/api.py) | HTTP on loopback unless configured otherwise, server-configured identities, session creation, document versions, run submission, status, cancellation, approval, bounded event replay and [result receipts](REFERENCE.md#results-inbox) |
 | [Worker](src/polyagent_runtime/runner.py) | Claims of runs in its own mode, lease checks, dispatch and terminal results |
 | [Harness](src/polyagent_runtime/harness.py) | Deep Agents with a restricted tool surface. A versioned read waits for approval and can resume on another worker. The pinned inference service rejects the tool definition in `agent` mode. |
 | [Gateway](src/polyagent_runtime/gateway.py) | One model alias behind a keyed LiteLLM proxy, streaming Chat Completions with at most one strict tool call, response validation and the token totals each response reports |
-| [Storage](src/polyagent_runtime/storage.py) | PostgreSQL session events, queues, approvals, workspace revisions and owner-scoped documents in [one schema](src/polyagent_runtime/schema.sql) |
+| [Storage](src/polyagent_runtime/storage.py) | PostgreSQL session events, delivery receipts, queues, approvals, workspace revisions and owner-scoped documents in [one schema](src/polyagent_runtime/schema.sql) |
 | [KVM executor](REFERENCE.md#disposable-kvm-executor) | A separate agent worker can launch a fresh offline guest on a trusted Linux host for each approved command. [Workspace tools](src/polyagent_runtime/workspace.py) inspect and edit immutable session revisions. |
 | [Tracing](src/polyagent_runtime/telemetry.py) | Optional OpenTelemetry spans at worker, model and tool boundaries |
 | [Image and stack](deploy/compose.yaml) | One CLI image and a single-host Compose stack with the database, migration, API, worker, proxy and optional Jaeger |

@@ -111,12 +111,25 @@ runtime_request "$base/runs/$rid/events"
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
-| `GET /runs/{id}` | Returns status and an approval, result or error code when available. |
+| `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
+| `GET /inbox` | Lists terminal runs awaiting a [receipt](#results-inbox) from this credential ID. |
+| `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `POST /runs/{id}/terminal` | Accepts one [interactive control](#interactive-terminals) for a live call, with an approval-enabled owner credential. |
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+### Results inbox
+
+For each new HTTP submission the configured credential ID identifies the receiving client. Preserve the ID across token rotation for that client. Never reassign the ID to a different recipient. Another credential of the same owner can still inspect the run, but cannot acknowledge it. An earlier run without a named recipient has `delivery: null`. Retrying submission leaves it unassigned. Retrieve it by its original run ID.
+
+1. Poll `GET /inbox?limit=50` for unconfirmed outcomes. Follow a non-null `next` run ID with `?after={next}`. Each page is ordered by run ID and accepts a limit from 1 to 100. Start each new scan from the beginning because another run may have finished behind the last page.
+2. Read `GET /runs/{id}/events`. Save the SSE sequence as a replay position. If a local event is missing, replay from the last saved position or from zero. A closed connection has no effect on the run or its receipt.
+3. After saving the outcome, send `{"event_id":"<id>"}` to `POST /runs/{id}/receipt`. Use the JSON event's `id` from `run.succeeded`, `run.failed`, `run.cancelled`, `approval.rejected` or `approval.expired`. The SSE `id:` line carries the numeric replay position.
+4. On a lost response check `delivery.receipt` in `GET /runs/{id}` or repeat the exact confirmation. A different destination returns 403, another owner gets 404 and a mismatched event returns 409. For a retired recipient the outcome remains unconfirmed. This inbox uses client polling and supplies no push notification or external forwarding.
+
+### Request limits
 
 A run accepts an optional `limits` object. The service defaults below also set the maximum values for this single-host release. Use positive integers. Any omitted field takes its default. The same request key requires the same effective limits.
 

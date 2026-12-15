@@ -2,7 +2,7 @@
 
 ## What survives a worker restart
 
-A session belongs to a tenant and a user. The API resolves both from the bearer credential and issues session and run IDs. A request key is unique inside a session. Retrying the same key with the same prompt, mode, workspace image, limits and ordered list of required reads returns the first run ID. Changing any of them conflicts. A partial unique index admits one active run per session.
+A session belongs to a tenant and a user. The API resolves both from the bearer credential and issues session and run IDs. A request key is unique inside a session. Retrying the same key with the same recipient, prompt, mode, workspace image, limits, tool budget, required checks and ordered list of required reads returns the first run ID. Changing any of them conflicts. A partial unique index admits one active run per session.
 
 The `runs` table is the queue. A worker claims only runs submitted in its own mode; runs of another mode stay queued. When a worker claims a job it locks the row, increments the generation, sets a 120-second lease and appends `run.claimed`. The input and any approved call come from recorded events. The worker checks its lease again after loading history. State changes and events share a PostgreSQL transaction. Appending compares the session cursor with the latest event and increments it for the next insert. Events are ordered **within a session**. A subscriber to a single run can therefore see gaps. Each status, event replay or run workspace request sees a single read-only database snapshot. Polling acquires no lock on the run row. A worker can claim the job during that read, so the next poll can show later events.
 
@@ -21,6 +21,8 @@ stateDiagram-v2
     running --> failed : error
     running --> succeeded : result
 ```
+
+The [results inbox](REFERENCE.md#results-inbox) uses the submitting credential ID inside its tenant and user. Each new HTTP submission binds that ID to the request digest. Terminal runs stay pending for that recipient until the API stores a receipt for the exact outcome event. The database checks the event and destination and allows a single insert per run. The API is trusted to supply the authenticated identity. Acknowledging an outcome changes neither the event sequence nor execution state. A receipt records the client’s assertion of receipt. It cannot establish that a human saw the result or that an interrupted tool stopped.
 
 A cancellation prevents the worker from advancing the run. It can still settle an earlier model request. An HTTP call already in progress can still finish. Losing the connection after a model request can lead to another generation on reclaim. A durable tool receipt lets a later worker reuse a completed document read. This says nothing about repeating a payment, deletion or other external write. These tools are unavailable.
 

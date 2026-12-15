@@ -828,3 +828,66 @@ def test_report_above_run_budget_is_retained(store):
     assert state["error"] == "token_limit"
     assert state["model_usage"]["reported_tokens"] == 8195
     assert state["model_usage"]["reserved_tokens"] == 0
+
+
+def test_inbox_is_independent_of_replay_and_recipient(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    tenant = uuid4().hex
+    author = person(tenant, id="desktop")
+    other = person(tenant, id="second")
+    foreign = person(uuid4().hex, id=author.id)
+    people = [author, other, foreign]
+    with TestClient(create_app(store, people, embedded_worker=False), headers=auth(author)) as c:
+        sid = c.post("/sessions").json()["id"]
+        route = f"/sessions/{sid}/runs"
+        submit = {"json": {"prompt": "hello"}, "headers": {"Idempotency-Key": "first"}}
+        first = c.post(route, **submit).raise_for_status().json()["id"]
+        assert c.post(route, **submit).json()["id"] == first
+        changed = {**auth(other), **submit["headers"]}
+        assert c.post(route, json=submit["json"], headers=changed).status_code == 409
+        assert c.get("/inbox").json()["items"] == []
+        url = f"/runs/{first}"
+        initial = store.events(author.owner, first)[0]
+        assert c.post(url + "/receipt", json={"event_id": initial["id"]}).status_code == 409
+        assert Worker(store, None).once()
+        stream = c.get(url + "/events", headers={"Last-Event-ID": str(initial["seq"])})
+        last = json.loads(stream.text.split("data: ")[-1])
+        assert last["kind"] == "run.succeeded" and last["data"]["result"] == "Demo echo: hello"
+        assert not c.get(url + "/events", headers={"Last-Event-ID": str(last["seq"])}).text
+        assert c.get(url).json()["delivery"] == {"recipient": "desktop", "receipt": None}
+
+    # The same named recipient can reconnect with a rotated bearer token.
+    fresh = person(tenant, id=author.id)
+    app = create_app(Store(store.dsn), [fresh, other, foreign], embedded_worker=False)
+    with TestClient(app, headers=auth(fresh)) as c:
+        second = c.post(route, headers={"Idempotency-Key": "second"}, json=submit["json"]).json()
+        cancel = "/runs/" + second["id"]
+        assert c.post(cancel + "/cancel").status_code == 204
+        assert c.get("/inbox", headers=auth(author)).status_code == 401
+        for p in (other, foreign):
+            assert c.get("/inbox", headers=auth(p)).json()["items"] == []
+        assert c.get("/inbox?limit=101").status_code == 422
+        page = c.get("/inbox?limit=1").json()
+        assert len(page["items"]) == 1 and page["next"] == page["items"][0]["id"]
+        more = c.get("/inbox", params={"after": page["next"]}).json()
+        assert more["next"] is None
+        assert {r["id"] for r in page["items"] + more["items"]} == {first, second["id"]}
+        data = {"event_id": last["id"]}
+        assert c.post(url + "/receipt", json=data, headers=auth(other)).status_code == 403
+        assert c.post(url + "/receipt", json=data, headers=auth(foreign)).status_code == 404
+        assert c.post(cancel + "/receipt", json=data).status_code == 409
+        assert c.post(url + "/receipt", json={"event_id": initial["id"]}).status_code == 409
+        before = c.get(url + "/events").text
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(lambda _: c.post(url + "/receipt", json=data), range(2)))
+        assert [r.status_code for r in replies] == [204, 204]
+        receipt = c.get(url).json()["delivery"]["receipt"]
+        assert receipt["event_id"] == last["id"] and receipt["received_at"]
+        assert c.post(url + "/receipt", json=data).status_code == 204
+        assert receipt == c.get(url).json()["delivery"]["receipt"]
+        assert c.get(url + "/events").text == before
+        assert [r["id"] for r in c.get("/inbox").json()["items"]] == [second["id"]]
+        event = store.events(author.owner, second["id"])[-1]
+        assert c.post(cancel + "/receipt", json={"event_id": event["id"]}).status_code == 204
+        assert not c.get("/inbox").json()["items"]

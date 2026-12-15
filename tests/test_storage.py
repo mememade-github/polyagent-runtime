@@ -736,3 +736,56 @@ def test_observer_does_not_hide_ready_run_from_worker(store, owner, monkeypatch,
         assert store.get_run(owner, run)["result"] == "answer"
     with pytest.raises(StorageError, match="not_found"):
         getattr(store, view)((owner[0], "other"), run)
+
+
+@pytest.mark.parametrize("outcome", ["run.failed", "approval.expired", "approval.rejected"])
+def test_final_receipt_dispositions_and_database_scope(store, owner, outcome):
+    store.put_memory(owner, PATH, "test", 0)
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "key", "test", "demo", recipient="desktop")
+    job = store.claim("worker", 60, "demo")
+    if outcome == "run.failed":
+        store.fail(run, job["generation"], "failure")
+    else:
+        expired = outcome == "approval.expired"
+        store.request_approval(run, job["generation"], CALL, 1 if expired else 60)
+        if expired:
+            time.sleep(1.1)
+            assert store.expire_one("timer", "demo")
+        else:
+            vote = store.get_run(owner, run)["approval"]
+            store.decide(owner, vote["id"], vote["digest"], False, "reviewer")
+    rows = store.events(owner, run)
+    assert rows[-1]["kind"] == outcome
+    assert store.pending_delivery(owner, "desktop")["items"][0]["id"] == run
+    for recipient, event in (("wrong", rows[-1]), ("desktop", rows[0])):
+        with (
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+            store._transaction("api", owner) as db,
+        ):
+            db.execute(
+                "INSERT INTO delivery_receipts(run_id,session_id,tenant_id,user_id,recipient,event_id)"
+                " VALUES (%s,%s,%s,%s,%s,%s)",
+                (run, session, *owner, recipient, event["id"]),
+            )
+    store.acknowledge(owner, run, "desktop", rows[-1]["id"])
+    assert not store.pending_delivery(owner, "desktop")["items"]
+    with store._transaction("api", (owner[0], "other")) as db:
+        assert not db.execute("SELECT 1 FROM delivery_receipts WHERE run_id=%s", (run,)).fetchone()
+    with (
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+        store._transaction("api", owner) as db,
+    ):
+        db.execute("UPDATE delivery_receipts SET recipient='other' WHERE run_id=%s", (run,))
+
+
+def test_replaying_a_legacy_run_does_not_redirect_it(store, owner):
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "legacy", "example", "demo")
+    store.cancel(owner, run)
+    event = store.events(owner, run)[-1]
+    assert store.enqueue(owner, session, "legacy", "example", "demo", recipient="cli") == run
+    assert store.get_run(owner, run)["delivery"] is None
+    assert not store.pending_delivery(owner, "cli")["items"]
+    with pytest.raises(StorageError, match="recipient_mismatch"):
+        store.acknowledge(owner, run, "cli", event["id"])

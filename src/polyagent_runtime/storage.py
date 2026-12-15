@@ -436,6 +436,8 @@ class Store:
                           AND has_column_privilege('runs','status','UPDATE')
                           AND CASE current_user
                               WHEN 'polyagent_api' THEN has_table_privilege('sessions','INSERT')
+                                  AND has_table_privilege(to_regclass('delivery_receipts'),'SELECT')
+                                  AND has_table_privilege(to_regclass('delivery_receipts'),'INSERT')
                                   AND has_table_privilege('runs','INSERT')
                                   AND has_table_privilege('memories','INSERT')
                               WHEN 'polyagent_worker' THEN has_table_privilege('approvals','INSERT')
@@ -568,6 +570,7 @@ class Store:
         prompt: str,
         mode: str,
         *,
+        recipient: str | None = None,
         max_tool_calls: int = 1,
         workspace: bool = False,
         required_checks: list[ws.Check] | None = None,
@@ -576,6 +579,9 @@ class Store:
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
+        if recipient is not None:
+            _require(_text(recipient) and len(recipient) <= 64)
+            request["recipient"] = recipient
         _require(type(max_tool_calls) is int and 1 <= max_tool_calls <= MAX_TOOL_CALLS)
         _require(type(workspace) is bool)
         if workspace:
@@ -607,7 +613,6 @@ class Store:
         _require(isinstance(limits, Limits))
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
-        digest = _digest(request)
         with self._transaction("api", owner) as db:
             session = db.execute(
                 "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
@@ -618,21 +623,22 @@ class Store:
                 (session_id, key),
             ).fetchone()
             if existing:
-                if workspace:
-                    before = _event(db, existing, "run.queued")
-                    # Replays use the original pin. Older uploads had no input pin.
-                    if "input_revision" in before:
-                        request.update(
-                            input_revision=before["input_revision"],
-                            input_digest=before["input_digest"],
-                        )
-                        digest = _digest(request)
-                _require(existing["request_digest"] == digest, "conflict")
+                before = _event(db, existing, "run.queued")
+                # A retry cannot assign an old run to a new recipient.
+                if "recipient" not in before:
+                    request.pop("recipient", None)
+                # Replays use the original pin. Older uploads had no input pin.
+                if workspace and "input_revision" in before:
+                    request.update(
+                        input_revision=before["input_revision"],
+                        input_digest=before["input_digest"],
+                    )
+                _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
             if workspace:
                 initial = _snapshot(db, session_id, body=False)
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
-                digest = _digest(request)
+            digest = _digest(request)
             busy = db.execute(
                 """SELECT id FROM runs WHERE session_id=%s
                    AND status IN ('queued','running','awaiting_approval')""",
@@ -687,6 +693,11 @@ class Store:
 
     def get_run(self, owner: Owner, run_id: str) -> dict:
         with self._observe_run(owner, run_id) as (db, run):
+            recipient = _event(db, run, "run.queued").get("recipient")
+            receipt = db.execute(
+                """SELECT event_id,received_at FROM delivery_receipts WHERE run_id=%s""",
+                (run_id,),
+            ).fetchone()
             success = _event(db, run, "run.succeeded")
             failure = _event(db, run, "run.failed")
             outstanding = db.execute(
@@ -699,6 +710,7 @@ class Store:
                 "id": run_id,
                 "session_id": run["session_id"],
                 "status": run["status"],
+                "delivery": {"recipient": recipient, "receipt": receipt} if recipient else None,
                 "result": success and success["result"],
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
@@ -714,6 +726,58 @@ class Store:
                 "model_usage": _meter(db, run),
                 "approval": _approval(db, run) if run["status"] == "awaiting_approval" else None,
             }
+
+    def pending_delivery(self, owner, recipient, after=None, limit=50):
+        """One page of terminal runs with no receipt from their destination."""
+        _require(type(limit) is int and 1 <= limit <= 100)
+        with self._transaction("api", owner) as db:
+            rows = db.execute(
+                """SELECT r.id,r.session_id,r.status FROM runs r
+                   JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
+                   WHERE r.status IN ('succeeded','cancelled','failed')
+                     AND q.data->>'recipient'=%s AND r.id>%s
+                     AND NOT EXISTS (SELECT FROM delivery_receipts d WHERE d.run_id=r.id)
+                   ORDER BY r.id LIMIT %s""",
+                (recipient, after or "", limit + 1),
+            ).fetchall()
+            return {
+                "items": rows[:limit],
+                "next": rows[limit - 1]["id"] if len(rows) > limit else None,
+            }
+
+    def acknowledge(self, owner, run_id, recipient, event_id):
+        """Acknowledge an exact terminal event without advancing the event cursor."""
+        _require(_text(event_id) and _text(recipient))
+        with self._transaction("api", owner) as db:
+            # The target event and its queued recipient are immutable. A unique
+            # receipt serializes retries, including a retry after a lost response.
+            row = db.execute(
+                """SELECT r.*, q.data->>'recipient' AS recipient FROM runs r
+                   JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
+                   WHERE r.id=%s""",
+                (run_id,),
+            ).fetchone()
+            _require(row, "not_found")
+            _require(row["recipient"] == recipient, "recipient_mismatch")
+            event = db.execute(
+                "SELECT kind FROM events WHERE id=%s AND run_id=%s", (event_id, run_id)
+            ).fetchone()
+            outcomes = {
+                "succeeded": ("run.succeeded",),
+                "failed": ("run.failed",),
+                "cancelled": ("run.cancelled", "approval.expired", "approval.rejected"),
+            }
+            _require(event and event["kind"] in outcomes.get(row["status"], ()), "conflict")
+            db.execute(
+                """INSERT INTO delivery_receipts
+                    (run_id,session_id,tenant_id,user_id,recipient,event_id)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (run_id) DO NOTHING""",
+                (run_id, row["session_id"], *owner, recipient, event_id),
+            )
+            saved = db.execute(
+                "SELECT recipient,event_id FROM delivery_receipts WHERE run_id=%s", (run_id,)
+            ).fetchone()
+            _require(saved == {"recipient": recipient, "event_id": event_id}, "conflict")
 
     def events(self, owner: Owner, run_id: str, after: int = 0) -> list[dict]:
         _require(type(after) is int and 0 <= after < 2**63)

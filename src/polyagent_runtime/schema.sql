@@ -214,6 +214,36 @@ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
+-- Reading events never consumes a result. A receipt is immutable and cannot
+-- advance the session cursor or contend with a new run for an event number.
+CREATE TABLE IF NOT EXISTS delivery_receipts (
+    run_id text PRIMARY KEY,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    recipient text NOT NULL,
+    event_id text NOT NULL REFERENCES events(id),
+    received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (run_id, session_id, tenant_id, user_id)
+        REFERENCES runs(id, session_id, tenant_id, user_id)
+);
+DO $$
+BEGIN
+    CREATE POLICY terminal_receipt ON delivery_receipts AS RESTRICTIVE FOR INSERT
+        WITH CHECK (EXISTS (
+            SELECT FROM events q JOIN events e ON e.run_id=q.run_id
+                JOIN runs r ON r.id=q.run_id
+             WHERE q.run_id=delivery_receipts.run_id AND q.kind='run.queued'
+               AND q.data->>'recipient'=delivery_receipts.recipient
+               AND e.id=delivery_receipts.event_id
+               AND ((r.status='succeeded' AND e.kind='run.succeeded')
+                 OR (r.status='failed' AND e.kind='run.failed')
+                 OR (r.status='cancelled' AND e.kind IN (
+                       'run.cancelled','approval.rejected','approval.expired')))
+        ));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 -- A direct user upload creates a new, independently addressable revision.
 CREATE TABLE IF NOT EXISTS memories (
     tenant_id text NOT NULL,
@@ -232,7 +262,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -317,6 +347,7 @@ GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_wo
 GRANT UPDATE(seq) ON sessions TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON sessions, runs, memories TO polyagent_api;
+GRANT SELECT, INSERT ON delivery_receipts TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;

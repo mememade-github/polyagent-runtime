@@ -96,6 +96,10 @@ class Document(Input):
     if_version: int = Field(ge=0)
 
 
+class Receipt(Input):
+    event_id: str = Field(min_length=1, max_length=64)
+
+
 class Decision(Input):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     approve: bool
@@ -166,9 +170,13 @@ def create_app(
 
     @app.exception_handler(StorageError)
     async def denied(request, exc):
-        status = {"not_found": 404, "conflict": 409, "time_limit": 410, "expired": 410}.get(
-            str(exc), 422
-        )
+        status = {
+            "not_found": 404,
+            "conflict": 409,
+            "recipient_mismatch": 403,
+            "time_limit": 410,
+            "expired": 410,
+        }.get(str(exc), 422)
         return JSONResponse({"detail": str(exc)}, status_code=status)
 
     @app.exception_handler(DatabaseError)
@@ -238,6 +246,7 @@ def create_app(
                 idempotency_key,
                 body.prompt,
                 mode,
+                recipient=caller.id,
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
                 required_checks=body.required_checks,
@@ -245,6 +254,14 @@ def create_app(
                 required_reads=[item.model_dump() for item in body.required_reads],
             )
         }
+
+    @app.get("/inbox")
+    def inbox(caller: Caller, after: UUID | None = None, limit: int = 50):
+        return store.pending_delivery(caller.owner, caller.id, str(after) if after else None, limit)
+
+    @app.post("/runs/{run_id}/receipt", status_code=204)
+    def acknowledge(run_id: UUID, body: Receipt, caller: Caller):
+        store.acknowledge(caller.owner, str(run_id), caller.id, body.event_id)
 
     @app.get("/runs/{run_id}")
     def run(run_id: UUID, caller: Caller):
