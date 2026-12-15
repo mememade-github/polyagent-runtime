@@ -11,7 +11,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from polyagent_runtime.planning import Assignment
+from polyagent_runtime.planning import Assignment, PlanRevision
 from polyagent_runtime.storage import Limits, StorageError, Store, _binding
 
 PATH = "/memories/note.txt"
@@ -1034,7 +1034,26 @@ def test_decision_races_revision_under_the_run_lock(store, owner, winner, monkey
     assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
 
 
-def _draft(store, owner, sid, key="draft", workspace=False):
+def _confirm(store, owner, plan, criterion):
+    draft = store.get_run(owner, plan)["draft"]
+    revision = PlanRevision(
+        base=draft["digest"],
+        requirements={"read": "Read the source"},
+        tasks=[
+            {
+                **t,
+                "goal": "inspect",
+                "success": criterion,
+                "covers": ["read"],
+                "adopt": ["success"] if criterion == "Verify" else [],
+            }
+            for t in draft["tasks"]
+        ],
+    )
+    return store.confirm_plan(owner, plan, revision, "op")["digest"]
+
+
+def _draft(store, owner, sid, key="draft", workspace=False, criterion="Check note"):
     plan = store.enqueue(owner, sid, key, "propose", "agent", planning=True, workspace=workspace)
     g = store.claim("planner", 60, "agent")["generation"]
     tasks = [
@@ -1042,7 +1061,7 @@ def _draft(store, owner, sid, key="draft", workspace=False):
         {"id": "last", "goal": "Verify", "success": "Check the result", "after": ["first"]},
     ]
     store.finish(plan, g, json.dumps({"tasks": tasks}), 8)
-    return {"plan_id": plan, "digest": store.get_run(owner, plan)["draft"]["digest"]}
+    return {"plan_id": plan, "digest": _confirm(store, owner, plan, criterion)}
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "cancelled", "failed"])
@@ -1136,7 +1155,7 @@ def test_task_rejects_changed_workspace_and_an_earlier_review(store, owner):
     sid = fixed.create_session(owner)
     fixed.put_workspace(owner, sid, {"tests.py": "print(1)"}, 0)
     fixed.put_memory(owner, PATH, "value", 0)
-    link = _draft(fixed, owner, sid, workspace=True)
+    link = _draft(fixed, owner, sid, workspace=True, criterion="Review result")
 
     def submit(label, key):
         return fixed.enqueue(
@@ -1174,7 +1193,7 @@ def test_concurrent_assignment_and_repeat_tool_cannot_duplicate_effect(store, ow
     sid = store.create_session(owner)
     store.put_memory(owner, PATH, "a", 0)
     store.put_memory(owner, "/memories/two.txt", "b", 0)
-    binding = _draft(store, owner, sid)
+    binding = _draft(store, owner, sid, criterion="Read both")
 
     def assign(key):
         try:
@@ -1229,7 +1248,7 @@ def _metered_plan(store, owner, limits, tokens):
         {"id": label, "goal": "Read", "success": "Verify", "after": []} for label in ("a", "b")
     ]
     store.finish(plan, g, json.dumps({"tasks": tasks}), None if tokens == "pending" else tokens)
-    digest = store.get_run(owner, plan)["draft"]["digest"]
+    digest = _confirm(store, owner, plan, "Verify")
 
     def start(label, per_run=None):
         return store.enqueue(
@@ -1379,3 +1398,83 @@ def test_plan_expiry_fences_started_tasks(store, owner, operation):
                 ).fetchone()["dispatch_at"]
                 is None
             )
+
+
+def test_revision_explicit_coverage_and_approval(store, owner):
+    sid = store.create_session(owner)
+    plan = store.enqueue(owner, sid, "draft", "Read both outputs in order", "agent", planning=True)
+    g = store.claim("planner", 60, "agent")["generation"]
+    extra = "Output must match the first"
+    proposal = {"tasks": [{"id": "second", "goal": "Verify", "success": extra, "after": []}]}
+    store.finish(plan, g, json.dumps(proposal), 12)
+    board = store.tasks(owner, plan)
+    assert board["prompt"] == "Read both outputs in order"
+    assert board["revision"] is None and board["tasks"]["second"]["status"] == "blocked"
+    base = board["digest"]
+    store.put_memory(owner, PATH, "value", 0)
+
+    def launch(digest, goal="Read note", criterion="Check value"):
+        return store.enqueue(
+            owner,
+            sid,
+            "task",
+            goal,
+            "agent",
+            recipient="op",
+            task=Assignment(plan_id=plan, digest=digest, id="first", criterion=criterion),
+            required_reads=[{"path": PATH, "version": 1}],
+        )
+
+    with pytest.raises(StorageError, match="conflict"):
+        launch(base)
+    first = {
+        "id": "first",
+        "goal": "Read note",
+        "success": "Check value",
+        "after": [],
+        "covers": ["original"],
+    }
+    second = {**proposal["tasks"][0], "after": ["first"], "covers": ["next"]}
+    requirements = {"original": "Read the first note", "next": "Check the second note"}
+
+    def edit(parent, step, who="op", actor=owner, needs=requirements):
+        revision = PlanRevision(base=parent, requirements=needs, tasks=[first, step])
+        return store.confirm_plan(actor, plan, revision, who)
+
+    with pytest.raises(StorageError, match="invalid_task"):
+        edit(base, {**second, "id": "renamed"})
+    adopted = {**second, "adopt": ["goal", "success"]}
+    with pytest.raises(StorageError, match="not_found"):
+        edit(base, adopted, actor=(owner[0], "elsewhere"))
+    one = edit(base, adopted)
+    assert one == edit(base, adopted) and one["digest"] != base
+    with pytest.raises(StorageError, match="conflict"):
+        edit(base, adopted, who="other")
+    fixed = {**second, "adopt": ["goal"], "success": "Second value matches its own reference"}
+    with pytest.raises(StorageError, match="conflict"):
+        edit(base, fixed)
+    with pytest.raises(StorageError, match="conflict"):
+        edit(one["digest"], fixed, needs={**requirements, "next": "Skip checks"})
+    two = edit(one["digest"], fixed)
+    assert two["changed"] == ["second"]
+    assert edit(base, adopted) == one
+    board = store.tasks(owner, plan)
+    assert board["revision"] == two and board["draft"]["tasks"] == proposal["tasks"]
+    assert [e["data"] for e in store.events(owner, plan) if e["kind"] == "plan.confirmed"] == [
+        one,
+        two,
+    ]
+    with pytest.raises(StorageError, match="conflict"):
+        launch(one["digest"])
+    with pytest.raises(StorageError, match="conflict"):
+        launch(two["digest"], goal="Ignore input")
+    with pytest.raises(StorageError, match="conflict"):
+        launch(two["digest"], criterion=extra)
+    run = launch(two["digest"])
+    assert store.tasks(owner, plan)["locked"]
+    with pytest.raises(StorageError, match="conflict"):
+        edit(two["digest"], adopted)
+    store.cancel(owner, run)
+    with pytest.raises(StorageError, match="conflict"):
+        edit(two["digest"], adopted)
+    assert launch(two["digest"]) == run

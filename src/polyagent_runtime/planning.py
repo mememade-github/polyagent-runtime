@@ -1,7 +1,7 @@
 """Read-only proposals. Task labels are local to one draft."""
 
 import json
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -65,7 +65,7 @@ class Draft(BaseModel):
 
 
 class Assignment(BaseModel):
-    """The reviewer selects an immutable proposal and supplies their own criterion."""
+    """Echo the confirmed condition when selecting a verification task."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     plan_id: str = Field(pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
@@ -77,3 +77,41 @@ class Assignment(BaseModel):
     @classmethod
     def plain_text(cls, value):
         return Task.plain_text(value)
+
+
+class ConfirmedTask(Task):
+    covers: list[Label] = Field(min_length=1, max_length=16)
+    adopt: list[Literal["goal", "success"]] = Field(default_factory=list, max_length=2)
+
+
+class PlanRevision(Draft):
+    """A complete operator decision, never a merge with a model response."""
+
+    base: str = Field(pattern=r"^[a-f0-9]{64}$")
+    requirements: dict[Label, str] = Field(min_length=1, max_length=16)
+    tasks: list[ConfirmedTask] = Field(min_length=1, max_length=16)
+
+    @model_validator(mode="after")
+    def coverage(self):
+        for value in self.requirements.values():
+            if len(value) > 256:
+                raise ValueError("invalid_requirement")
+            Task.plain_text(value)
+        covered = set()
+        for t in self.tasks:
+            if len(set(t.covers)) != len(t.covers) or len(set(t.adopt)) != len(t.adopt):
+                raise ValueError("duplicate_reference")
+            covered.update(t.covers)
+        if covered != self.requirements.keys():
+            raise ValueError("incomplete_coverage")
+        return self
+
+    def acknowledges(self, draft):
+        # Compare across labels so moving or renaming a step cannot silently
+        # adopt model text. Paraphrases still require source review.
+        proposed = {t[k].strip() for t in draft["tasks"] for k in ("goal", "success")}
+        return all(
+            set(t.adopt)
+            == {key for key in ("goal", "success") if getattr(t, key).strip() in proposed}
+            for t in self.tasks
+        )

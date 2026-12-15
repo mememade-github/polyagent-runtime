@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
-from .planning import Assignment
+from .planning import Assignment, PlanRevision
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
 from .workspace import Check, Control, Preview
@@ -308,6 +308,12 @@ def create_app(
     @app.get("/runs/{run_id}/tasks")
     def tasks(run_id: UUID, caller: Caller):
         return store.tasks(caller.owner, str(run_id))
+
+    @app.post("/runs/{run_id}/revisions")
+    def confirm_plan(run_id: UUID, body: PlanRevision, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        return store.confirm_plan(caller.owner, str(run_id), body, caller.id)
 
     @app.post("/runs/{run_id}/review", status_code=204)
     def review_task(run_id: UUID, body: TaskReview, caller: Caller):

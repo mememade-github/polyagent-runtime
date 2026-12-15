@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from polyagent_runtime.planning import Draft
+from polyagent_runtime.planning import Draft, PlanRevision
 
 TASK = {"id": "a", "goal": "Check a source", "success": "A source is identified", "after": []}
 
@@ -31,3 +31,11 @@ TASK = {"id": "a", "goal": "Check a source", "success": "A source is identified"
 def test_invalid_draft(tasks):
     with pytest.raises(ValueError):
         Draft.parse_answer(json.dumps({"tasks": tasks}))
+
+
+@pytest.mark.parametrize("covers", [[], ["a"], ["a", "a", "b"], ["a", "c"], ["a", "b", "c"]])
+def test_revision_requires_every_declared_requirement(covers):
+    with pytest.raises(ValueError):
+        PlanRevision(
+            base="a" * 64, requirements={"a": "one", "b": "two"}, tasks=[{**TASK, "covers": covers}]
+        )

@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
-from .planning import OBSERVATIONS, Assignment, Draft
+from .planning import OBSERVATIONS, Assignment, Draft, PlanRevision
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -518,6 +518,12 @@ def _tasks(db, session_id, plan_id):
     ).fetchone()
     _require(original, "not_found")
     draft, source = original["draft"], original["request"]
+    revision = db.execute(
+        """SELECT data FROM events WHERE run_id=%s AND kind='plan.confirmed'
+           ORDER BY seq DESC LIMIT 1""",
+        (plan_id,),
+    ).fetchone()
+    current = revision["data"] if revision else draft
     newer = db.execute(
         """SELECT 1 FROM events WHERE session_id=%s AND kind='run.succeeded'
            AND data ? 'draft' AND seq>%s LIMIT 1""",
@@ -541,18 +547,22 @@ def _tasks(db, session_id, plan_id):
     ).fetchall()
     assigned = {r["assignment"]["id"]: r for r in rows}
     items = {}
-    for task in draft["tasks"]:
+    for task in current["tasks"]:
         label = task["id"]
         missing = [i for i in task["after"] if items[i]["status"] != "accepted"]
         item = items[label] = {**task, "waiting_for": missing}
         if row := assigned.get(label):
-            _require(row["assignment"]["digest"] == draft["digest"], "conflict")
+            _require(row["assignment"]["digest"] == current["digest"], "conflict")
             state = row["status"]
             if state == "succeeded":
                 digest = _result_digest(db, row["id"])
                 item["result_digest"] = digest
                 if review := row["review"]:
-                    _require(review["digest"] == digest, "conflict")
+                    _require(
+                        review["digest"] == digest
+                        and review.get("plan_digest", current["digest"]) == current["digest"],
+                        "conflict",
+                    )
                     state = "accepted" if review["accept"] else "rejected"
                 else:
                     state = "awaiting_review"
@@ -567,11 +577,15 @@ def _tasks(db, session_id, plan_id):
                 review=row["review"],
             )
         else:
-            item["status"] = "blocked" if stale or missing else "ready"
+            item["status"] = "blocked" if (stale or missing or not revision) else "ready"
     return {
         "plan_id": plan_id,
         "budget": _budget(db, plan_id),
-        "digest": draft["digest"],
+        "prompt": source["prompt"],
+        "draft": draft,
+        "revision": revision and current,
+        "locked": bool(assigned),
+        "digest": current["digest"],
         "inactive": stale,
         "workspace_image": source.get("workspace_image"),
         "tasks": items,
@@ -632,6 +646,7 @@ class Store:
                           AND to_regclass('polyagent.cell_result') IS NOT NULL
                           AND to_regclass('polyagent.command_handoff') IS NOT NULL
                           AND to_regclass('polyagent.plan_task') IS NOT NULL
+                          AND to_regclass('polyagent.plan_revision') IS NOT NULL
                           AND to_regclass('polyagent.task_review') IS NOT NULL
                           AND to_regclass('polyagent.plan_members') IS NOT NULL
                           AND (current_user='polyagent_api' OR
@@ -879,6 +894,7 @@ class Store:
         ).fetchone()
         _require(row, "conflict")
         if kind in (
+            "plan.confirmed",
             "task.reviewed",
             "input.answered",
             "terminal.input",
@@ -910,6 +926,45 @@ class Store:
         with self._observe_run(owner, plan_id) as (db, run):
             return _tasks(db, run["session_id"], plan_id)
 
+    def confirm_plan(self, owner, plan_id, revision: PlanRevision, by):
+        """Serialize replacement and first assignment on the session."""
+        _require(isinstance(revision, PlanRevision) and _text(by))
+        with self._transaction("api", owner) as db:
+            # Assignment holds the session while inserting a child that
+            # references this completed run. Never lock the plan ahead of it.
+            run = db.execute(
+                """SELECT r.* FROM runs r JOIN sessions s ON r.session_id=s.id
+                   WHERE r.id=%s AND r.status='succeeded' FOR UPDATE OF s""",
+                (plan_id,),
+            ).fetchone()
+            _require(run, "not_found")
+            decision = {**revision.model_dump(), "by": by, "basis": "approve_flag"}
+            digest = _digest([plan_id, decision])
+            if previous := db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='plan.confirmed'
+                   AND data->>'base'=%s""",
+                (plan_id, revision.base),
+            ).fetchone():
+                _require(previous["data"]["digest"] == digest, "conflict")
+                return previous["data"]
+            board = _tasks(db, run["session_id"], plan_id)
+            _require(
+                not board["inactive"] and not board["locked"] and board["digest"] == revision.base,
+                "conflict",
+            )
+            _require(revision.acknowledges(board["draft"]), "invalid_task")
+            if current := board["revision"]:
+                _require(current["requirements"] == revision.requirements, "conflict")
+            before = {t["id"]: t for t in (current or board["draft"])["tasks"]}
+            after = {t["id"]: t for t in decision["tasks"]}
+            changed = sorted(
+                k for k in before.keys() | after.keys() if before.get(k) != after.get(k)
+            )
+            _require(changed, "conflict")
+            data = {**decision, "digest": digest, "changed": changed}
+            self._append(db, {**run, "worker": by}, "plan.confirmed", data)
+            return data
+
     def review_task(self, owner, run_id, digest, accept, by):
         """Record the exact output seen by an authorized reviewer, once."""
         _require(type(accept) is bool and _text(by))
@@ -919,7 +974,8 @@ class Store:
             _require(task and run["status"] == "succeeded", "conflict")
             data = {"digest": digest, "accept": accept, "by": by, "basis": "approve_flag"}
             if previous := _event(db, run, "task.reviewed"):
-                _require(previous == data, "conflict")
+                # Reviews recorded before plan confirmation lacked a version field.
+                _require(previous in (data, {**data, "plan_digest": task["digest"]}), "conflict")
                 return
             db.execute("SELECT id FROM sessions WHERE id=%s FOR UPDATE", (run["session_id"],))
             board = _tasks(db, run["session_id"], task["plan_id"])
@@ -931,7 +987,9 @@ class Store:
                 and entry["run_id"] == run_id,
                 "conflict",
             )
-            self._append(db, {**run, "worker": by}, "task.reviewed", data)
+            self._append(
+                db, {**run, "worker": by}, "task.reviewed", {**data, "plan_digest": task["digest"]}
+            )
 
     def enqueue(
         self,
@@ -1030,11 +1088,16 @@ class Store:
                 return existing["id"]
             if task:
                 board = _tasks(db, session_id, task.plan_id)
+                entry = board["tasks"].get(task.id)
                 _require(
                     not board["inactive"]
                     and board["digest"] == task.digest
                     and board["workspace_image"] == request.get("workspace_image")
-                    and board["tasks"].get(task.id, {}).get("status") == "ready",
+                    and board["revision"]
+                    and entry
+                    and entry["status"] == "ready"
+                    and entry["goal"] == prompt
+                    and entry["success"] == task.criterion,
                     "conflict",
                 )
             if workspace:

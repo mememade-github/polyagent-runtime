@@ -1085,3 +1085,47 @@ def test_question_cancellation_or_worker_loss(store, when):
         assert kinds.count("input.answered") == int(when != "before")
         assert kinds.count("tool.completed") == int(when == "reclaim")
         assert "approval.granted" not in kinds
+
+
+def test_plan_confirmation_needs_approval_and_complete_replacement(store):
+    caller = person(uuid4().hex)
+    reviewer = person(caller.tenant, approve=True)
+    owner = caller.owner
+    sid = store.create_session(owner)
+    plan = store.enqueue(owner, sid, "draft", "Check the result", "agent", planning=True)
+    generation = store.claim("planner", 60, "agent")["generation"]
+    draft = {"id": "check", "goal": "Compare results", "success": "Equal", "after": []}
+    store.finish(plan, generation, json.dumps({"tasks": [draft]}), 5)
+    with FakeInference(None, MODEL) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(store, [caller, reviewer], gateway, mode="agent", embedded_worker=False)
+        with TestClient(app) as client:
+            route = f"/runs/{plan}"
+            board = client.get(route + "/tasks", headers=auth(caller)).raise_for_status().json()
+            edit = {
+                "base": board["digest"],
+                "requirements": {"goal": "Inspect the output"},
+                "tasks": [
+                    {
+                        **draft,
+                        "goal": "Check value",
+                        "success": "Value matches reference",
+                        "covers": ["goal"],
+                    }
+                ],
+            }
+            path = route + "/revisions"
+            assert client.post(path, json=edit, headers=auth(caller)).status_code == 403
+            assert (
+                client.post(
+                    path, json={**edit, "tasks": [draft]}, headers=auth(reviewer)
+                ).status_code
+                == 422
+            )
+            revision = (
+                client.post(path, json=edit, headers=auth(reviewer)).raise_for_status().json()
+            )
+            updated = client.get(route + "/tasks", headers=auth(caller)).raise_for_status().json()
+            assert updated["revision"] == revision and revision["by"] == reviewer.id
+            assert updated["tasks"]["check"]["status"] == "ready"
+            assert updated["draft"] == board["draft"] and not fake.requests

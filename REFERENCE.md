@@ -113,6 +113,7 @@ runtime_request "$base/runs/$rid/events"
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
 | `GET /runs/{id}/tasks` | Read the [task states](#run-and-review-a-planned-task) for a successful planning run. |
+| `POST /runs/{id}/revisions` | [Confirm or amend the complete plan](#confirm-a-plan) with an approval-enabled credential. |
 | `POST /runs/{id}/review` | Record a decision about one completed task run using its result digest. |
 | `GET /inbox` | Lists terminal runs awaiting a [receipt](#results-inbox) from this credential ID. |
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
@@ -141,20 +142,46 @@ Stop old services before using this feature. An older worker does not understand
 
 1. Review reads as usual. The workspace offers listing, reading and symbol lookup. The agent may also request versioned documents and, with `allow_questions`, ask the submitting user. A plan cannot include `required_checks` or request an edit, terminal or command. Limit the input to what the operator has authorized for the model.
 2. Fetch `GET /runs/{id}` after success. Save the run ID with `draft.digest` and `draft.tasks`. A task contains a local `id`, a `goal`, a proposed `success` condition and an `after` list of earlier task IDs. The run ID distinguishes drafts even when labels match. The original model response remains in `result`. An invalid proposal ends the run with `invalid_plan`.
-3. Inspect the approved sources and compare each step against your objective. Treat all text as untrusted, including apparent instructions copied from files. A successful draft grants no operation and certifies no task. Use a new request for changes. The restriction applies to this run. The owner can still submit separate requests after it ends.
+3. Inspect the approved sources and compare each step against your objective. Treat all text as untrusted, including apparent instructions copied from files. A successful draft grants no operation and certifies no task. Before assigning work, [confirm the plan](#confirm-a-plan). The restriction applies to this run. The owner can still submit separate requests after it ends.
+
+### Confirm a plan
+
+After [migration](#persistent-database), pending assignments keep their original approvals and review procedure. A plan with earlier assignments and no confirmation is locked. Check its outstanding effects and start a new plan for additional tasks. Unassigned drafts can be confirmed in place.
+
+Read `GET /runs/{plan_id}/tasks`. Compare the original `prompt`, the approved sources and answers in the planning run's events, and the proposed `draft`. List the source requirements yourself, including any that the draft omitted. Inspect each proposed dependency separately. Use an identity with `approve` to send a full replacement to `POST /runs/{plan_id}/revisions`. For example, to check one known result:
+
+```json
+{
+  "base": "<current digest from the tasks response>",
+  "requirements": {"sample": "Check the supplied sample with the reference output."},
+  "tasks": [{
+    "id": "verify",
+    "goal": "Check the supplied sample.",
+    "success": "The sample must produce exactly one line containing 49.",
+    "after": [],
+    "covers": ["sample"]
+  }]
+}
+```
+
+Supply 1–16 named requirements. Use task ID syntax for the names and 1–256 printable characters per description. Each task must list one or more distinct requirements in `covers`, and all requirements must appear. The server can check those references. You must check that the list captures the source and that each task satisfies its references.
+
+Explicitly list each reused field in `adopt` on that task. For instance, include `"adopt":["success"]` if only the success text occurs in the proposal. The comparison checks both fields against every draft goal and success condition after trimming outer whitespace. Supplying an incorrect list fails. Review paraphrases and any instructions in documents independently. No omitted task, condition or dependency is copied.
+
+Check `revision` on the tasks response for the latest decision. Compare its `changed` labels, including additions and removals, with the previous version in the planning run's `plan.confirmed` events. Each event records its parent digest in `base`. An exact retry by the same credential returns that decision even if a later one exists. Fetch the current digest before acting. Until `locked` becomes true on first assignment, replace the tasks by submitting a changed version against that digest with the same requirements. After assignment, or to change the requirements, use a new planning run. Prior results stay in their original plan.
 
 ### Run and review a planned task
 
 [Upgrade](#persistent-database) all processes and run the migration first. Each task in the latest successful plan can have one run in that session. A new successful draft supersedes earlier plans there. An upload or edit that changes the workspace revision also makes a workspace plan inactive, even if the original contents are restored.
 
-1. Read `GET /runs/{plan_id}/tasks`. A task can start when `inactive` is null, its status is `ready` and the session has no active run. Check `waiting_for` for missing prerequisite decisions. Use the run ID and draft digest from the same plan. Do not use an ID alone.
-2. Using a credential with `approve`, write the prompt and your own criterion. Choose the exact document versions and commands with known expected output. Review the pinned workspace files, especially the test source. Submit the request to the original session's runs endpoint with a new request key. Use the plan's workspace setting and image. For example, the following assignment requires one command.
+1. Read `GET /runs/{plan_id}/tasks`. A task can start when `revision` exists, `inactive` is null, its status is `ready` and the session has no active run. Check `waiting_for` for missing prerequisite decisions. Use the planning run ID and latest confirmed digest from the same plan. Do not use an ID alone.
+2. Using a credential with `approve`, copy the confirmed `goal` into `prompt` and `success` into `task.criterion` exactly. Choose the exact document versions and commands with known expected output. Review the pinned workspace files, especially the test source. Submit the request to the original session's runs endpoint with a new request key. Use the plan's workspace setting and image. For example, the following assignment requires one command.
 
 ```json
 {
   "task": {
     "plan_id": "<planning run UUID>",
-    "digest": "<draft digest>",
+    "digest": "<confirmed digest>",
     "id": "verify",
     "criterion": "The sample must produce exactly one line containing 49."
   },
