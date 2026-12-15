@@ -7,7 +7,7 @@
 
 Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
 
-The CLI has four commands. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` processes at most one claim and prints `processed` or `idle`.
+The CLI has four commands. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals. A timer can run late while the worker is busy.
 
 ### Persistent database
 
@@ -22,7 +22,7 @@ export PGPASSWORD="$POSTGRES_PASSWORD"
 export DATABASE_URL='host=127.0.0.1 port=55432 dbname=runtime user=postgres'
 ```
 
-For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event. For a database that limits approvals to one per run, review the [upgrade procedure](#upgrading-a-single-step-database). Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
+For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event and restores waiting deadlines from the latest approval. For a database that limits approvals to one per run, review the [upgrade procedure](#upgrading-a-single-step-database). Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
 
 Initialize or migrate the schema using the owner connection.
 

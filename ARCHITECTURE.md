@@ -13,7 +13,7 @@ stateDiagram-v2
     running --> running : reclaim expired lease
     running --> awaiting_approval : propose read
     awaiting_approval --> queued : grant
-    awaiting_approval --> cancelled : reject or decide after expiry
+    awaiting_approval --> cancelled : reject or expire
     queued --> cancelled : cancel
     awaiting_approval --> cancelled : cancel
     running --> cancelled : cancel
@@ -29,7 +29,7 @@ A read is proposed with an exact path and version. In `demo` mode the scripted m
 
 Deep Agents interrupts before execution. The worker validates that the SDK request matches the proposal and records it in `approval.requested`, with the token totals of the proposal requests and the number of attempts. The proposed call has not run. Earlier receipts remain in the log. The worker is then free to take another job.
 
-The digest covers the owner, session, run, call ID, tool name, path, version and policy identifier. The decision is the point of authorization. The API accepts it only from an approval-enabled credential belonging to the owner. The server loads the recorded request. The client supplies its digest and decision. The decision event records `by`, the credential's required `id`, and `basis`, the permission it relied on. The five-minute expiry is checked when deciding and again before a new read. An unattended expired request occupies the session until a decision or cancellation arrives.
+The digest covers the owner, session, run, call ID, tool name, path, version and policy identifier. The decision is the point of authorization. The API accepts it only from an approval-enabled credential belonging to the owner. The server loads the recorded request. The client supplies its digest and decision. The decision event records `by`, the credential's required `id`, and `basis`, the permission it relied on. The five-minute expiry is checked when deciding and again before a new read. The queue keeps the current deadline while a run waits. A worker checks one due request of its own mode before each claim. It locks the run, loads the outstanding request under its owner, then checks the original expiry on the database clock. It records `approval.expired` with the worker ID and `basis: deadline`, cancels the run and frees the session in one transaction. An approval and a timer serialize on the run. A grant that has already won cannot be revoked by the timer. Without a matching worker an unattended request can occupy the session past its deadline. A late decision or an explicit cancellation also releases the slot.
 
 A fresh worker reconstructs the proposed call using the recorded ID, without asking the model again. It checks equality with the grant and runs the same SDK with this call enabled. The tool checks the current lease, policy and document version at execution. It reads the scoped document and appends the receipt `tool.completed`, with the approval, digest, call ID and result, in one transaction. In `agent` mode the next model request includes the approved calls and results in step order. Earlier receipts supply context and evidence of completed reads. These calls never re-enter the execution graph. Approval never grants general file access.
 

@@ -120,6 +120,17 @@ CREATE TABLE IF NOT EXISTS approvals (
 ALTER TABLE approvals DROP CONSTRAINT IF EXISTS approvals_run_id_key;
 DROP INDEX IF EXISTS polyagent.one_per_run;
 
+-- The queue exposes only a deadline to the worker before it binds an owner.
+-- Look up the exact approval again after locking the run, including on upgrades.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS approval_until timestamptz;
+ALTER TABLE approvals NO FORCE ROW LEVEL SECURITY;
+UPDATE runs r SET approval_until=(
+    SELECT a.expires_at FROM events e JOIN approvals a ON a.id=e.data->>'id' AND a.run_id=e.run_id
+    WHERE e.run_id=r.id AND e.kind='approval.requested' ORDER BY e.seq DESC LIMIT 1
+) WHERE status='awaiting_approval' AND approval_until IS NULL;
+CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
+    WHERE status='awaiting_approval';
+
 -- A direct user upload creates a new, independently addressable revision.
 CREATE TABLE IF NOT EXISTS memories (
     tenant_id text NOT NULL,
@@ -168,28 +179,37 @@ BEGIN
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
     BEGIN
-        CREATE POLICY state_update ON runs AS RESTRICTIVE FOR UPDATE WITH CHECK (
-            CASE current_user
-                WHEN 'polyagent_api' THEN status = 'cancelled'
-                WHEN 'polyagent_approver' THEN status IN ('queued','cancelled')
-                WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
-                ELSE false
-            END);
+        CREATE POLICY state_update ON runs AS RESTRICTIVE FOR UPDATE WITH CHECK (false);
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
     BEGIN
-        CREATE POLICY event_writer ON events AS RESTRICTIVE FOR INSERT WITH CHECK (
-            CASE current_user
-                WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled')
-                WHEN 'polyagent_approver' THEN kind IN (
-                    'approval.granted', 'approval.rejected', 'approval.expired')
-                WHEN 'polyagent_worker' THEN kind IN (
-                    'run.claimed', 'approval.requested', 'tool.completed', 'run.succeeded', 'run.failed')
-                ELSE false
-            END);
+        CREATE POLICY event_writer ON events AS RESTRICTIVE FOR INSERT WITH CHECK (false);
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
 END $$;
+
+-- Apply these changes to existing service roles as well as new installations.
+ALTER POLICY state_update ON runs WITH CHECK (
+    CASE current_user
+        WHEN 'polyagent_api' THEN status = 'cancelled'
+        WHEN 'polyagent_approver' THEN status IN ('queued','cancelled')
+        WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
+            OR (status='cancelled' AND approval_until <= clock_timestamp() AND EXISTS (
+                SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='approval.expired'))
+        ELSE false
+    END);
+ALTER POLICY event_writer ON events WITH CHECK (
+    CASE current_user
+        WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled')
+        WHEN 'polyagent_approver' THEN kind IN (
+            'approval.granted', 'approval.rejected', 'approval.expired')
+        WHEN 'polyagent_worker' THEN kind IN (
+            'run.claimed', 'approval.requested', 'tool.completed', 'run.succeeded', 'run.failed')
+            OR (kind='approval.expired' AND EXISTS (
+                SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
+                  AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))
+        ELSE false
+    END);
 
 GRANT USAGE ON SCHEMA polyagent TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_worker, polyagent_approver;
@@ -198,7 +218,7 @@ GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON sessions, runs, memories TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
-GRANT UPDATE(generation) ON runs TO polyagent_worker;
+GRANT UPDATE(generation, approval_until) ON runs TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
 GRANT SELECT(path, version, tenant_id, user_id) ON memories TO polyagent_approver;

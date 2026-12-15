@@ -268,6 +268,7 @@ class Store:
                                   AND has_table_privilege('memories','INSERT')
                               WHEN 'polyagent_worker' THEN has_table_privilege('approvals','INSERT')
                                   AND has_column_privilege('runs','generation','UPDATE')
+                                  AND has_column_privilege('runs','approval_until','UPDATE')
                               ELSE true
                           END AS ready"""
                 ).fetchone()
@@ -445,6 +446,30 @@ class Store:
             _release(db, run, "cancelled")
             self._append(db, {**run, "worker": None}, "run.cancelled", {})
 
+    def expire_one(self, worker: str, mode: str) -> bool:
+        """Sweep one waiting run. Never compete for ownership of a granted job."""
+        _require(_text(worker) and mode in MODES)
+        with self._transaction("worker") as db:
+            run = db.execute(
+                """SELECT * FROM runs WHERE status='awaiting_approval' AND mode=%s
+                   AND approval_until <= statement_timestamp()
+                   ORDER BY approval_until FOR UPDATE SKIP LOCKED LIMIT 1""",
+                (mode,),
+            ).fetchone()
+            if not run:
+                return False
+            _scope(db, (run["tenant_id"], run["user_id"]))
+            approval = _approval(db, run)
+            _require(approval and _expired(db, approval), "conflict")
+            self._append(
+                db,
+                {**run, "worker": worker},
+                "approval.expired",
+                {"id": approval["id"], "digest": approval["digest"], "basis": "deadline"},
+            )
+            _release(db, run, "cancelled")
+            return True
+
     def claim(self, worker: str, lease_seconds: int, mode: str) -> dict | None:
         """Claim only runs submitted in this worker's mode. Others stay queued."""
         _duration(lease_seconds)
@@ -561,7 +586,11 @@ class Store:
                 "attempts": attempts,
             }
             self._append(db, run, "approval.requested", data)
-            _release(db, run, "awaiting_approval")
+            db.execute(
+                """UPDATE runs SET status='awaiting_approval', worker=NULL, lease_until=NULL,
+                   approval_until=%s WHERE id=%s""",
+                (row["expires_at"], run_id),
+            )
 
     def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool, by: str) -> None:
         """Record the decision, the deciding credential and the permission it relied on."""

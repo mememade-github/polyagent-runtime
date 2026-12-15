@@ -25,9 +25,10 @@ class Worker:
         self.identity = str(uuid4())
 
     def once(self) -> bool:
+        expired = self.store.expire_one(self.identity, self.mode)
         job = self.store.claim(self.identity, 120, self.mode)
         if not job:
-            return False
+            return expired
         run, generation = job["id"], job["generation"]
         usage = Usage()
 

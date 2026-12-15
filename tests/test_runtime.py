@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from secrets import token_urlsafe
 from uuid import UUID, uuid4
 
@@ -722,3 +723,32 @@ def test_required_reads_are_checked_against_this_run(store, observed):
                 assert store.events(p.owner, run)[-1]["data"]["usage"] == 35
             else:
                 assert state["status"] == "succeeded" and state["result"] == "a b"
+
+
+def test_worker_expires_an_unattended_step_without_calling_a_model(store):
+    owner = (uuid4().hex, "alex")
+    sid = store.create_session(owner)
+    path = "/memories/test.txt"
+    store.put_memory(owner, path, "before", 0)
+    run = store.enqueue(owner, sid, "task", "compare", "agent", max_tool_calls=2)
+    first = {"id": "a", "name": "read_document", "path": path, "version": 1, "policy": "read-v1"}
+    proposer = store.claim("proposer", 60, "agent")
+    store.request_approval(run, proposer["generation"], first, 60)
+    grant = store.get_run(owner, run)["approval"]
+    store.decide(owner, grant["id"], grant["digest"], True, "user")
+    reader = store.claim("reader", 60, "agent")
+    store.execute_read(run, reader["generation"], first)
+    store.request_approval(run, reader["generation"], {**first, "id": "b"}, 1)
+    pending = store.get_run(owner, run)["approval"]
+    with FakeInference(KEY, MODEL, []) as fake:
+        timer = Worker(store, Gateway(fake.url, MODEL, KEY), "agent")
+        time.sleep(1.05)
+        assert timer.once()
+        assert not timer.once()
+        assert not fake.requests
+    state = store.get_run(owner, run)
+    assert state["status"] == "cancelled" and state["approval"] is None
+    assert [row["call_id"] for row in state["reads"]["completed"]] == ["a"]
+    expiry = store.events(owner, run)[-1]
+    assert expiry["kind"] == "approval.expired" and expiry["actor"] == timer.identity
+    assert expiry["data"] == {"id": pending["id"], "digest": pending["digest"], "basis": "deadline"}

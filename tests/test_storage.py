@@ -489,3 +489,58 @@ def test_required_read_cannot_use_an_older_receipt_or_a_different_version(store,
     assert result["error"] == "required_read_missing"
     assert result["reads"]["missing"] == [target]
     assert result["reads"]["completed"][0]["version"] == 2
+
+
+def test_expiry_races_decision_and_two_workers(store, owner):
+    run, approval = pending_read(store, owner, ttl=1)
+    assert not store.expire_one("timer", "demo")
+    assert store.get_run(owner, run)["status"] == "awaiting_approval"
+    time.sleep(1.05)
+    assert not store.expire_one("other", "agent")
+
+    def decide():
+        with pytest.raises(StorageError, match="expired|conflict"):
+            store.decide(owner, approval["id"], approval["digest"], True, by="reader")
+
+    with ThreadPoolExecutor(3) as pool:
+        contenders = [pool.submit(store.expire_one, w, "demo") for w in ("timer1", "timer2")]
+        submitted = pool.submit(decide)
+    submitted.result()
+    assert sum(c.result() for c in contenders) <= 1
+    assert store.get_run(owner, run)["status"] == "cancelled"
+    assert not store.expire_one("late", "demo")
+    chain = store.events(owner, run)
+    assert [e["kind"] for e in chain[2:]] == ["approval.requested", "approval.expired"]
+    assert chain[-1]["data"]["id"] == approval["id"]
+    assert chain[-1]["data"]["digest"] == approval["digest"]
+    assert store.enqueue(owner, chain[0]["session_id"], "next", "hello", "demo")
+
+
+def test_timer_never_revokes_an_accepted_grant(store, owner):
+    run, approval = pending_read(store, owner, ttl=1)
+    store.decide(owner, approval["id"], approval["digest"], True, by="reader")
+    time.sleep(1.05)
+    assert not store.expire_one("timer", "demo")
+    assert store.get_run(owner, run)["status"] == "queued"
+    job = store.claim("reader", 60, "demo")
+    with pytest.raises(StorageError, match="expired"):
+        store.execute_read(run, job["generation"], CALL)
+    assert store.events(owner, run)[-1]["kind"] == "run.claimed"
+
+
+def test_worker_cannot_forge_an_early_expiry_or_a_grant(store, owner):
+    run, approval = pending_read(store, owner)
+    data = {"id": approval["id"], "digest": approval["digest"]}
+    for kind in ("approval.granted", "approval.expired"):
+        with (
+            store._transaction("worker", owner) as db,
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+        ):
+            row = db.execute("SELECT * FROM runs WHERE id=%s", (run,)).fetchone()
+            store._append(db, row, kind, data)
+    with (
+        store._transaction("worker", owner) as db,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        db.execute("UPDATE runs SET status='cancelled' WHERE id=%s", (run,))
+    assert store.get_run(owner, run)["status"] == "awaiting_approval"
