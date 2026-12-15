@@ -17,10 +17,11 @@ from .api import Principal, create_app, unique_fields
 from .desktop import Device
 from .evaluation import evaluate
 from .executor import Executor
+from .forge import Gitea
 from .gateway import Gateway, GatewayError
 from .git_snapshot import SnapshotError, prepare
 from .grading import grade
-from .handoff import handoff
+from .handoff import handoff, resolve
 from .publication import publish_git, status
 from .runner import Worker
 from .storage import StorageError, Store
@@ -68,6 +69,8 @@ def main():
     snapshot.add_argument("--if-version", required=True, type=int)
     for action, help_text in (
         ("commit-git", "Review or commit a Git-backed run in a new local worktree"),
+        ("push-gitea", "Review or publish the approved commit to private Gitea"),
+        ("review-gitea", "Open a pull request for a separately approved Gitea push"),
         ("publish-git", "Review or publish that commit to a registered bare receiver"),
     ):
         transfer = commands.add_parser(action, help=help_text)
@@ -75,11 +78,12 @@ def main():
         transfer.add_argument("run_id")
         transfer.add_argument("--port", type=int, default=8787)
         transfer.add_argument("--approve")
-    receipt = commands.add_parser(
-        "git-receipt", help="Look up a Git publication without sending anything"
-    )
-    receipt.add_argument("repository")
-    receipt.add_argument("operation")
+        if action == "review-gitea":
+            transfer.add_argument("--publication", required=True)
+    for action in ("git-receipt", "gitea-receipt"):
+        receipt = commands.add_parser(action, help="Look up a Git operation without resubmitting")
+        receipt.add_argument("repository")
+        receipt.add_argument("operation")
     verify = commands.add_parser(
         "grade", help="Review or grade a terminal revision on the control host"
     )
@@ -114,18 +118,33 @@ def main():
                 "Review failed. Check the target, suite, approvals and report."
             ) from None
 
-    if args.action in ("commit-git", "publish-git", "git-receipt"):
+    if args.action in (
+        "commit-git",
+        "publish-git",
+        "git-receipt",
+        "push-gitea",
+        "review-gitea",
+        "gitea-receipt",
+    ):
         try:
-            if args.action == "git-receipt":
+            if args.action in ("push-gitea", "review-gitea", "gitea-receipt"):
+                forge = Gitea(required("RUNTIME_GITEA_REPOSITORY"), required("RUNTIME_GITEA_TOKEN"))
+                with forge.api:
+                    if args.action == "gitea-receipt":
+                        result = forge.receipt(Path(args.repository).absolute(), args.operation)
+                    else:
+                        local = resolve(args, required("RUNTIME_REVIEW_TOKEN"))
+                        result = forge.execute(
+                            local, args.approve, getattr(args, "publication", None)
+                        )
+            elif args.action == "git-receipt":
                 result = status(Path(args.repository).absolute(), args.operation)
             else:
                 operation = handoff if args.action == "commit-git" else publish_git
                 result = operation(args, required("RUNTIME_REVIEW_TOKEN"))
             print(json.dumps(result, sort_keys=True))
-            if result.get("state") in ("unknown", "moved"):
-                raise SystemExit(
-                    "Publication is unconfirmed or its branch has moved. Inspect the receiver."
-                )
+            if result.get("state") in ("unknown", "moved", "review_closed"):
+                raise SystemExit("Git effect unavailable, changed or closed. Inspect the receiver.")
         except SnapshotError as exc:
             raise SystemExit(f"Git handoff refused ({exc})") from None
         except (
@@ -139,7 +158,7 @@ def main():
             RecursionError,
         ):
             raise SystemExit(
-                "Git handoff unconfirmed. Inspect the owner checkout, worktree and branch before retrying."
+                "Git handoff unconfirmed. Inspect the owner and receiver. Check any intent before retrying."
             ) from None
         return
 

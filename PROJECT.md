@@ -16,6 +16,7 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 | [Form delivery](REFERENCE.md#deliver-a-prepared-form) | The [API](src/polyagent_runtime/submissions.py) can deliver a prepared form to a registered local broker under a separate approval and reconcile the receipt by ID. |
 | [Owner Git handoff](REFERENCE.md#commit-a-reviewed-workspace-locally) | Reads a completed Git-backed revision on loopback. A separate local decision commits the exact change set on a new branch and worktree. |
 | [Git publication](REFERENCE.md#publish-to-a-registered-bare-git-receiver) | Transfers an approved local commit to a paired bare repository. Checks the receiver's base before creating a new branch and publication receipt. |
+| [Private Gitea](REFERENCE.md#publish-and-request-review-on-private-gitea) | Separate owner decisions for a branch and a pull request. Reads back the remote refs and review number after an interruption. |
 | [Dedicated display](REFERENCE.md#dedicated-display) | A separate agent run with a registered device, a single synthetic app, a distinct approver and a one-run Xvfb controller. Screen hashes and named controls limit what reaches the worker. |
 | [Tracing](src/polyagent_runtime/telemetry.py) | Optional OpenTelemetry spans at worker, model and tool boundaries |
 | [Image and stack](deploy/compose.yaml) | One CLI image and a single-host Compose stack with the database, migration, API, worker, proxy and optional Jaeger |

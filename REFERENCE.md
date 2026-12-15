@@ -577,6 +577,36 @@ polyagent-runtime git-receipt "$CHECKOUT" "$PUBLICATION_DIGEST"
 
 Compare `recorded` and `current`. A `published` response confirms matching receiver refs at lookup. A `moved` result means the branch no longer matches the recorded effect. Preserve intervening work. An `unknown` result means an intent exists without a verifiable receipt. Both outcomes return a nonzero status. Inspect the receiver before any new decision. Object bytes may already be present even if ref creation failed. Never republish on the strength of a missing response. A local edit, branch switch or worktree recovery does not undo publication. This command requests no review and runs no deployment.
 
+### Publish and request review on private Gitea
+
+Use the owner checkout and verified local commit from [the local handoff](#commit-a-reviewed-workspace-locally). This path uses normal Git HTTP and the [Gitea API](https://docs.gitea.com/development/api-usage/). No direct access to the server's storage is needed.
+
+* Use a trusted private, non-mirror repository with pull requests enabled and Actions disabled. Inspect any webhooks, mail, external CI, access grants and publication policy. The operator must authorize the effects of creating the branch and opening the request independently. Use one writer for the entire operation. Protect the base, work branch, service identity and configuration from concurrent changes. Git transport and pull request creation are separate operations. The service can accept a change between the final observation and the write.
+* Use SHA-1 Git objects, a single-component baseline branch and a dedicated account scoped to the target. Keep `RUNTIME_GITEA_REPOSITORY` and `RUNTIME_GITEA_TOKEN` in the owner process only. Set the repository to the exact HTTPS URL ending in `/owner/repository`, without a suffix, query or credentials. A private loopback trial can use `http://127.0.0.1:port`. Supply an access token independently for that service. The trial uses `read:user,write:repository,write:issue`. Use a trusted system certificate store. Do not export these settings into the runtime, model gateway or guest.
+* First inspect the destination URL, repository ID, account ID, baseline, branch, commit, tree and author record. Withhold approval on any difference. The command checks the remote baseline and asks Git to create an absent branch. An existing branch cannot be advanced by this command.
+
+```bash
+polyagent-runtime push-gitea "$CHECKOUT" "$RUN_ID"
+polyagent-runtime push-gitea "$CHECKOUT" "$RUN_ID" --approve "$PUSH_DIGEST"
+```
+
+Inspect the resulting branch and the proposed title, body, head and base. The pull request identifies the run, publication and commit hashes. It makes no test claim. To send that proposal to the same private project, approve its own digest.
+
+```bash
+polyagent-runtime review-gitea "$CHECKOUT" "$RUN_ID" --publication "$PUSH_DIGEST"
+polyagent-runtime review-gitea "$CHECKOUT" "$RUN_ID" --publication "$PUSH_DIGEST" --approve "$REVIEW_DIGEST"
+```
+
+Keep both digests. After an interruption use either to look up the result with the original Git checkout and Gitea credentials. This works without the runtime API.
+
+```bash
+polyagent-runtime gitea-receipt "$CHECKOUT" "$REVIEW_DIGEST"
+```
+
+A push lookup checks current refs. It cannot prove which writer installed an identical commit. A request lookup checks the matching author's request and returns its number and status. The owner checkout stores the first verified number and server ID. If the creation response was lost, recovery requires a unique request from this account on this repository and branch, across open and closed requests. Preserve the private refs, including when copying the owner's checkout. Confirm the number and exact files from a separate reviewer account. A moved ref, a closed request, a missing or ambiguous match or a lookup failure requires investigation. Keep the original intent and do not resend. This command cannot merge or deploy.
+
+For an isolated integration test set `RUNTIME_TEST_GITEA` to a trusted Gitea executable with PostgreSQL support and run `uv run --locked --group demo python -m pytest tests/test_forge.py` as an unprivileged user. The test uses loopback, two temporary accounts and a disposable database. It exercises Gitea 1.27.3. Without the executable the live case is skipped.
+
 ### Required command outputs
 
 Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.
