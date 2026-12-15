@@ -574,7 +574,7 @@ List steps in order. Supply the exact arguments and the observed value you expec
 | `workspace_browser` | Exact [navigation and file arguments](#observe-local-pages) | Complete, nonempty accessibility text for the selected frame |
 | `workspace_interact` | Exact [control arguments](#interact-with-one-local-control) except `reference` | Complete, nonempty accessibility text after a matched action |
 
-For a browser pair, include `browser` and `browser_interactions` in the frozen request. Put the interaction immediately after its observation. The generated observation ID is unknown before collection. The evaluator resolves it from the preceding call and checks the actual reference, the approved control and the resulting job hash. It reconstructs the selected input from the exported files, verifies each screenshot's recorded digest and size, and checks the text projection without dispatching a browser. It requires complete accessibility text. Rebuild the browser image for the separate `aria_truncated` flag. A clipped diagnostic alone still allows comparison. For older receipts a combined truncation flag leaves the observation unverified. A stale target or unverified action fails even if the final accessibility text and answer match. The check does not read text from pixels, establish that a page reported the truth, or verify external transactions.
+The text comparator does not evaluate the `prepare` verb or a recipient receipt. For a browser pair, include `browser` and `browser_interactions` in the frozen request. Put the interaction immediately after its observation. The generated observation ID is unknown before collection. The evaluator resolves it from the preceding call and checks the actual reference, the approved control and the resulting job hash. It reconstructs the selected input from the exported files, verifies each screenshot's recorded digest and size, and checks the text projection without dispatching a browser. It requires complete accessibility text. Rebuild the browser image for the separate `aria_truncated` flag. A clipped diagnostic alone still allows comparison. For older receipts a combined truncation flag leaves the observation unverified. A stale target or unverified action fails even if the final accessibility text and answer match. The check does not read text from pixels, establish that a page reported the truth, or verify external transactions.
 
 For a rejection control, use `null` as both the last operation's output and the expected answer. Only an explicit rejection of that proposal can satisfy the control. An answer to a question cannot be rejected this way.
 
@@ -683,7 +683,7 @@ export RUNTIME_TEST_CONTROL_IMAGE="$RUNTIME_TEST_BROWSER_IMAGE"
 uv run --locked --group demo python scripts/demo.py --test
 ```
 
-Keep the standard test image and group from the previous section. Check that the guest tests for observation and interaction ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
+Keep the standard test image and group from the previous section. Check that the guest tests for observation, interaction and form preparation ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
 
 Migrate the database and configure the external agent worker and API with the browser image ID as `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_BROWSER=1`. The default is off. Keep previous workers available to drain runs pinned to earlier images. On a [workspace run](#session-workspaces), set both `workspace` and `browser` to true. Planning and assigned checks cannot use this tool. A sample `workspace_browser` proposal has these arguments.
 
@@ -707,10 +707,32 @@ Use a newly qualified [browser image](#observe-local-pages) with the `org.polyag
 
 1. Inspect the preceding viewport image and the matching `controls` entry. The four bounds are the left and top coordinates, width and height in pixels relative to that viewport. Compare the page-supplied ID, type, bounds, frame, expected effect and actual code. A label can misrepresent the action. A local script can react even to focus or pointer movement.
 2. Review `approval.call.browser`, including the selected files, navigation, observation ID, document and screen hashes, proposed input and exact confirmation text. Check that the `interact` grant covers the intended action. A revision needs a new decision. Never type credentials, payment data or other private values. Arguments become part of the session history and can reach the model.
-3. Use `fill` for text inputs or textareas, `select` for a single option by value and `click` for a button or checkbox. Use `press` for an arrow key, Home or End on a text or select control. Use `scroll` to bring an element into view. Leave `value` empty for clicks and scrolling. Leave `confirm` empty to dismiss dialogs. Only a click on a single-frame page can accept a confirmation with the approved exact message. Forms, links, password fields and file selectors are outside the control list.
+3. Use `fill` for text inputs or textareas, `select` for a single option by value and `click` for a button or checkbox. Use `press` for an arrow key, Home or End on a text or select control. Use `scroll` to bring an element into view. Leave `value` empty for clicks and scrolling. Leave `confirm` empty to dismiss dialogs. Only a click on a single-frame page can accept a confirmation with the approved exact message. Links, password fields and file selectors are outside the control list. A listed submit button accepts only the separate [draft operation](#prepare-a-form-offline).
 4. Inspect `observation.effect` and `dialog` in the second receipt. The worker reopens the selected files in a fresh offline VM. `stale` means the controller declined the action. Reobserve before proposing again. `matched` means the expected substring appeared in the bounded accessibility text and the dialog outcome agreed. `unverified` means this comparison failed. The controller waits up to one second for new text before capturing the result. Keep unresolved dispatches separate from all three outcomes. Never infer a submitted form or a committed external change from a display update.
 
 The action changes only its disposable page. A further action requires another observation and decision. There is no carryover of fields, cookies or element handles between calls. A nonrepeatable page may never qualify. Keep the checks enabled and investigate why the page changes.
+
+### Prepare a form offline
+
+Use the same two approvals and a freshly built image. Select only one HTML file and one tab, with no visit, frame, scripts, styles or external resources. Use a single UTF-8 form like this one.
+
+```html
+<meta charset="utf-8">
+<form method="post" action="/submit">
+  <label>Item <input name="item" value="Blue paper"></label>
+  <button type="submit" id="send">Save</button>
+</form>
+```
+
+The controller lists a qualifying submit button with one to six visible text inputs. Use distinct lowercase ASCII field names starting with a letter and containing only letters, digits or underscores, up to 32 characters. Values must contain nonblank text of up to 80 ASCII letters, digits, spaces, periods, underscores, hyphens or Hangul syllables. Use only the [listed static elements and attributes](deploy/browser/browser.js). Inline event handlers, hidden fields, extra controls outside the form, uploads, alternate targets and ambiguous names do not qualify. All values can reach the model. Use synthetic data only.
+
+Approve a `workspace_interact` proposal like this one only after comparing the observation, decoded fields in `call.browser.action.fields`, intended recipient alias in `value`, operation name in `expected` and encoded body digest. Use lowercase identifiers up to 32 characters, starting with a letter. The page cannot supply a network route.
+
+```json
+{"reference":"previous-observation-id","target":"send","verb":"prepare","value":"orders","expected":"save","confirm":""}
+```
+
+The guest turns off page scripts, rechecks the document and viewport, activates the button and intercepts the local POST. Compare `observation.post_sha256` with `action.body_sha256`. A `prepared` receipt records a matching form body in the offline guest. It grants no permission to send it. If the browser prevents submission, the observation can remain `unverified`. On interruption use the same recovery procedure as for other browser actions. Never infer delivery from this receipt or the model's answer.
 
 ## Development container
 

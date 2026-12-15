@@ -11,6 +11,46 @@ const policy = [
 
 const digest = data => require('node:crypto').createHash('sha256').update(data).digest('hex')
 
+// Only a static, single-document form can produce a draft. The document
+// never specifies an actual recipient or supplies headers to a sender.
+async function inspectForm(frame) {
+  return frame.evaluate(() => {
+    if (window !== window.top || document.forms.length !== 1) return
+    const tags = new Set(['HTML', 'HEAD', 'TITLE', 'META', 'BODY', 'MAIN', 'FORM', 'BUTTON',
+      'P', 'DIV', 'SPAN', 'H1', 'H2', 'H3', 'BR', 'LABEL', 'INPUT'])
+    const attributes = new Set(['lang', 'charset', 'id', 'for', 'action', 'method', 'type',
+      'name', 'value', 'required', 'pattern', 'minlength', 'maxlength', 'enctype'])
+    for (const el of document.querySelectorAll('*')) {
+      if (!tags.has(el.tagName) || el.getAttributeNames().some(k => !attributes.has(k))) return
+    }
+    const form = document.forms[0]
+    if (form.getAttribute('action') !== '/submit' || form.method !== 'post' ||
+        form.enctype !== 'application/x-www-form-urlencoded' || form.target ||
+        form.hasAttribute('accept-charset') || form.noValidate) return
+    const nodes = [...form.elements]
+    const button = nodes.pop()
+    if (document.querySelectorAll('input,button').length !== nodes.length + 1 ||
+        !button || button.tagName !== 'BUTTON' || button.type !== 'submit' || button.name ||
+        !/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(button.id) ||
+        document.querySelectorAll('#' + button.id).length !== 1 ||
+        nodes.length < 1 || nodes.length > 6) return
+    for (const n of [...nodes, button]) {
+      const r = n.getBoundingClientRect()
+      if (!form.contains(n) || n.matches(':disabled') || n.closest('a,[hidden],[inert]') ||
+          !n.checkVisibility() || r.x < 0 || r.y < 0 || r.right > innerWidth ||
+          r.bottom > innerHeight || !n.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2))) return
+    }
+    const fields = []
+    for (const n of nodes) {
+      if (n.tagName !== 'INPUT' || n.type !== 'text' || n.autocomplete ||
+          !/^[a-z][a-z0-9_]{0,31}$/.test(n.name) || fields.some(f => f.name === n.name) ||
+          !/^[A-Za-z0-9가-힣 ._-]{1,80}$/.test(n.value) || !n.value.trim()) return
+      fields.push({name:n.name, value:n.value})
+    }
+    return {id: button.id, type: 'submit', fields}
+  })
+}
+
 // Only simple named controls. Never accept selectors, coordinates, key combinations,
 // credentials or a destination URL from the caller.
 async function inspectControls(frame) {
@@ -27,6 +67,8 @@ async function inspectControls(frame) {
     }
     return controls
   })
+  const form = await inspectForm(frame)
+  if (form && controls.length < 8) controls.push(form)
   for (const control of controls) {
     if (!/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(control.id)) throw Error('invalid control')
     const box = await frame.locator('#' + control.id).boundingBox()
@@ -63,13 +105,14 @@ async function guard(node, action) {
     const markup = document.documentElement.outerHTML
     function active() {
       const rect = element.getBoundingClientRect()
-      return element.isConnected && element.id === expected.target && !element.form &&
+      return element.isConnected && element.id === expected.target &&
+        (expected.verb === 'prepare' ? !!element.form : !element.form) &&
         element.type === expected.type && !element.disabled && !element.readOnly &&
         element.contains(document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)) &&
         markup === document.documentElement.outerHTML
     }
     if (!active()) return false
-    if (expected.verb === 'click') {
+    if (expected.verb === 'click' || expected.verb === 'prepare') {
       // Recheck after pointer-down. A handler may have changed the same node in place.
       window.addEventListener('click', e => {
         if (!active() || !element.contains(e.target)) {
@@ -85,6 +128,7 @@ async function guard(node, action) {
 async function operate(element, action) {
   // A pinned handle fails on detachment instead of resolving a replacement by name.
   switch (action.verb) {
+    case 'prepare':
     case 'click': return element.click({timeout: 1500})
     case 'fill': return element.fill(action.value, {timeout: 1500})
     case 'select': return element.selectOption({value: action.value}, {timeout: 1500})
@@ -109,6 +153,11 @@ async function snapshot(selected, chosen, pages, target) {
 
 async function observe(browser, {files, browser: request}) {
   const {tabs, tab, visit, back, frame} = request
+  const preparing = request.action?.verb === 'prepare'
+  const csp = preparing
+    ? "sandbox allow-same-origin allow-forms; default-src 'none'; base-uri 'none'; form-action 'self'"
+    : policy
+  let capture, post_sha256
   const documents = new Map(Object.entries(files).map(([path, text]) => [origin + path, text]))
   const context = await browser.newContext({
     serviceWorkers: 'block', acceptDownloads: false, viewport: {width: 800, height: 480}
@@ -137,6 +186,13 @@ async function observe(browser, {files, browser: request}) {
   })
   await context.route('**/*', async route => {
     const req = route.request(), url = req.url()
+    if (capture && req.isNavigationRequest() && !req.redirectedFrom() &&
+        req.method() === 'POST' && url === origin + 'submit' && req.frame() === capture.frame &&
+        req.headers()['content-type'] === 'application/x-www-form-urlencoded') {
+      capture.posts.push(digest(req.postDataBuffer() || Buffer.alloc(0)))
+      add(requests, 'intercepted POST /submit')
+      return route.fulfill({status: 204})
+    }
     const path = url.slice(origin.length)
     if (!documents.has(url) || req.method() !== 'GET' || req.redirectedFrom() ||
         (req.isNavigationRequest() && !allowed(url))) {
@@ -148,7 +204,7 @@ async function observe(browser, {files, browser: request}) {
     await route.fulfill({
       body: documents.get(url),
       contentType: types[path.split('.').pop()] + '; charset=utf-8',
-      headers: {'Content-Security-Policy': policy, 'X-Content-Type-Options': 'nosniff'}
+      headers: {'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff'}
     })
   })
   for (const path of tabs) {
@@ -199,10 +255,11 @@ async function observe(browser, {files, browser: request}) {
       } else {
         const existed = view.aria.slice(0, 2000).includes(action.expected)
         acting = true
+        if (preparing) capture = {frame: chosen, posts: []}
         await operate(node, action)
         acting = false
         await Promise.all(pending)
-        if (!existed) {
+        if (!preparing && !existed) {
           const until = Date.now() + 1000
           while (Date.now() < until) {
             if ((await chosen.locator('body').ariaSnapshot()).includes(action.expected)) break
@@ -212,7 +269,15 @@ async function observe(browser, {files, browser: request}) {
         view = await snapshot(selected, chosen, pages, target)
         dialog = dialogs.length > 1 ? 'multiple' : dialogs[0] || 'none'
         const dialogOK = dialog === (action.confirm ? 'accepted' : 'none')
-        effect = !existed && view.aria.slice(0, 2000).includes(action.expected) && dialogOK ? 'matched' : 'unverified'
+        if (preparing) {
+          const [hash] = capture.posts
+          effect = capture.posts.length === 1 && hash === action.body_sha256 &&
+            dialogOK && !blocked ? 'prepared' : 'unverified'
+          if (effect === 'prepared') post_sha256 = hash
+          capture = undefined
+        } else {
+          effect = !existed && view.aria.slice(0, 2000).includes(action.expected) && dialogOK ? 'matched' : 'unverified'
+        }
       }
     }
   }
@@ -221,7 +286,7 @@ async function observe(browser, {files, browser: request}) {
   if (frames.length > 12) throw Error('frame limit')
   await context.close()
   return {
-    version: browser.version(), controls, document, effect, dialog, tabs: expected, frames, aria: aria.slice(0, 2000),
+    version: browser.version(), controls, document, effect, dialog, post_sha256, tabs: expected, frames, aria: aria.slice(0, 2000),
     messages, requests, blocked, truncated: truncated || aria.length > 2000,
     aria_truncated: aria.length > 2000,
     jpeg: screen.toString('base64')

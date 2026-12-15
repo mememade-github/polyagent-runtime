@@ -2440,3 +2440,79 @@ def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
                 other, claim["generation"], proposal("workspace_interact", action), 60
             )
         store.cancel(owner, other)
+
+
+def test_browser_prepares_an_exact_form_without_external_access():
+    from copy import deepcopy
+    from hashlib import sha256
+
+    from polyagent_runtime import workspace as ws
+
+    image = os.getenv("RUNTIME_TEST_CONTROL_IMAGE")
+    if not image:
+        pytest.skip("Requires the current interactive browser image")
+    executor = Executor(image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    files = {
+        "form.html": (
+            '<meta charset="utf-8"><form action="/submit" method="post">'
+            '<input name="item" value="Blue paper"><input name="city" value="서울">'
+            '<button id="send">Save</button></form>'
+        )
+    }
+    nav = {
+        "files": list(files),
+        "tabs": list(files),
+        "tab": 0,
+        "visit": "",
+        "frame": "",
+        "back": False,
+    }
+    first = ws.browser_receipt(executor.run(files, None, browser=nav), nav, "first")
+    call = {"id": "first", "args": nav}
+    args = {
+        "verb": "prepare",
+        "target": "send",
+        "value": "orders",
+        "expected": "save",
+        "confirm": "",
+        "reference": "first",
+    }
+    for change in (
+        {"verb": "click", "value": ""},
+        {"value": "https://example.com"},
+        {"confirm": "approve"},
+    ):
+        with pytest.raises(ws.WorkspaceError, match="invalid_control"):
+            ws.interaction(call, first, {**args, **change})
+    job = ws.interaction(call, first, args)
+    digest = sha256(b"item=Blue+paper&city=%EC%84%9C%EC%9A%B8").hexdigest()
+    assert job["action"]["body_sha256"] == digest
+    assert job["action"]["fields"] == [
+        {"name": "item", "value": "Blue paper"},
+        {"name": "city", "value": "서울"},
+    ]
+    raw = executor.run(files, None, browser=job)
+    post = ws.browser_receipt(raw, job, "second")["observation"]
+    assert post["post_sha256"] == digest and post["effect"] == "prepared"
+    assert post["requests"] == ["local form.html", "intercepted POST /submit"]
+    for mutation in (
+        {"post_sha256": "0" * 64},
+        {"controls": []},
+        {"requests": []},
+        {"blocked": 1},
+        {"effect": "matched"},
+        {"document": "0" * 64},
+    ):
+        bad = deepcopy(raw)
+        bad["observation"].update(mutation)
+        with pytest.raises(ws.WorkspaceError, match="invalid_receipt"):
+            ws.browser_receipt(bad, job, "second")
+    for before, after in (
+        ("<button", '<input type="hidden" name="extra" value="1"><button'),
+        ("<form", '<form onsubmit="return false"'),
+        ("<button", '<button onclick="return false"'),
+        ("<button", '<input type="file" name="extra"><button'),
+    ):
+        changed = {"form.html": files["form.html"].replace(before, after)}
+        denied = ws.browser_receipt(executor.run(changed, None, browser=nav), nav, "third")
+        assert "reference" not in denied and not denied["observation"]["controls"]

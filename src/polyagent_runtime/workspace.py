@@ -9,6 +9,7 @@ from hashlib import sha256
 from io import StringIO
 from itertools import islice
 from typing import Literal
+from urllib.parse import urlencode
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -115,19 +116,31 @@ class Interact(Arguments):
     """Request one local action on a listed control in the immediately preceding observation.
     Copy reference and target ID exactly. Supply value for fill, select or a navigation key,
     else an empty string. Set expected to new accessibility text. Leave confirm empty unless
-    an exact confirmation message was authorized. Never enter credentials or submit forms."""
+    an exact confirmation message was authorized. For prepare, use a listed submit control,
+    value for the intended recipient alias and expected for the operation name. This only
+    prepares an offline draft. Never enter credentials or claim delivery."""
 
     reference: str
     target: str
-    verb: Literal["click", "fill", "select", "press", "scroll"]
+    verb: Literal["click", "fill", "select", "press", "scroll", "prepare"]
     value: str
     expected: str
     confirm: str
 
 
+class FormField(Arguments):
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    value: str = Field(pattern=r"^[A-Za-z0-9가-힣 ._-]{1,80}$")
+
+
+def form_body(fields):
+    return urlencode([(field["name"], field["value"]) for field in fields]).encode("ascii")
+
+
 class Element(Arguments):
     id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
-    type: Literal["button", "text", "textarea", "select-one", "checkbox"]
+    type: Literal["button", "text", "textarea", "select-one", "checkbox", "submit"]
+    fields: list[FormField] | None = Field(default=None, min_length=1, max_length=6)
     bounds: list[int] = Field(min_length=4, max_length=4)
 
 
@@ -146,8 +159,28 @@ def interaction(previous, command, args):
         raise WorkspaceError("invalid_control")
     kind = targets[0]["type"]
     verb, value = args["verb"], args["value"]
+    draft = {}
+    if verb == "prepare":
+        nav = previous["args"]
+        if (
+            kind != "submit"
+            or nav["files"] != nav["tabs"]
+            or len(nav["files"]) != 1
+            or nav["frame"]
+            or nav["visit"]
+            or len(observed["frames"]) != 1
+            or observed["blocked"]
+            or observed.get("aria_truncated", True)
+            or not all(
+                re.fullmatch("[a-z][a-z0-9_-]{0,31}", label) for label in (value, args["expected"])
+            )
+        ):
+            raise WorkspaceError("invalid_control")
+        fields = targets[0]["fields"]
+        draft = {"fields": fields, "body_sha256": sha256(form_body(fields)).hexdigest()}
     if (
-        not args["expected"].strip()
+        (kind == "submit" and verb != "prepare")
+        or not args["expected"].strip()
         or len(args["expected"]) > 128
         or len(args["confirm"]) > 128
         or len(value) > 256
@@ -169,6 +202,7 @@ def interaction(previous, command, args):
         **previous["args"],
         "action": {
             **args,
+            **draft,
             "type": kind,
             "bounds": targets[0]["bounds"],
             "document": observed["document"],
@@ -181,7 +215,8 @@ def interaction(previous, command, args):
 class Observation(Arguments):
     document: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     controls: list[Element] | None = Field(default=None, max_length=8)
-    effect: Literal["stale", "matched", "unverified"] | None = None
+    effect: Literal["stale", "matched", "unverified", "prepared"] | None = None
+    post_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     dialog: Literal["none", "accepted", "dismissed", "multiple"] | None = None
     version: Literal["160.0.8195.19"]
     tabs: list[str] = Field(min_length=1, max_length=4)
@@ -223,6 +258,16 @@ def browser_receipt(command, args, call_id):
         action = args.get("action")
         if (page.document is None) != (page.controls is None):
             raise ValueError()
+        for control in page.controls or ():
+            if (control.type == "submit") != bool(control.fields):
+                raise ValueError()
+            if control.fields and (
+                len({field.name for field in control.fields}) != len(control.fields)
+                or any(not field.value.strip() for field in control.fields)
+            ):
+                raise ValueError()
+        if (page.effect == "prepared") != (page.post_sha256 is not None):
+            raise ValueError()
         if action is None:
             if page.effect is not None or page.dialog is not None:
                 raise ValueError()
@@ -232,9 +277,31 @@ def browser_receipt(command, args, call_id):
             not page.document
             or not page.effect
             or (page.effect == "stale") != (page.dialog is None)
+            or page.effect == "prepared"
+            and (
+                action["verb"] != "prepare"
+                or page.post_sha256 != action["body_sha256"]
+                or page.post_sha256 != sha256(form_body(action["fields"])).hexdigest()
+                or page.dialog != "none"
+                or page.blocked
+                or len(page.frames) != 1
+                or page.requests != ["local " + tabs[0], "intercepted POST /submit"]
+                or [c.model_dump() for c in page.controls if c.id == action["target"]]
+                != [
+                    {
+                        "id": action["target"],
+                        "type": "submit",
+                        "fields": action["fields"],
+                        "bounds": action["bounds"],
+                    }
+                ]
+                or page.document != action["document"]
+                or page.aria_truncated is not False
+            )
             or page.effect == "matched"
             and (
-                action["expected"] not in page.aria
+                action["verb"] == "prepare"
+                or action["expected"] not in page.aria
                 or page.dialog != ("accepted" if action["confirm"] else "none")
             )
         ):

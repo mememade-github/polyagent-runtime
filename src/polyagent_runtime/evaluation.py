@@ -62,6 +62,7 @@ class Task(ws.Arguments):
                         and self.steps[i - 1].tool == "workspace_browser"
                         and self.request.get("browser_interactions") is True
                         and "reference" not in step.args
+                        and step.args.get("verb") != "prepare"
                     )
                     ws.Interact.model_validate({**step.args, "reference": "previous"})
                 else:
