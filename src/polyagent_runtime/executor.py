@@ -239,6 +239,7 @@ class Executor:
 
     def _launch(self, data, before_start, check, handle, control_guard, browser):
         exporting = json.loads(data).get("argv", [""])[0] == "python-export"
+        uploading = browser is not None and "upload" in browser
         collecting = browser is not None and "collection" in browser
         interactions = browser is not None and "action" in browser
         browser = browser is not None
@@ -288,6 +289,8 @@ class Executor:
                 and spec["Config"]["Labels"].get("org.polyagent.browser") != "chromium-1259"
                 or exporting
                 and spec["Config"]["Labels"].get("org.polyagent.export") != "1"
+                or uploading
+                and spec["Config"]["Labels"].get("org.polyagent.upload") != "1"
                 or collecting
                 and spec["Config"]["Labels"].get("org.polyagent.collection") != "1"
                 or interactions

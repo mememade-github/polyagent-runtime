@@ -10,6 +10,7 @@ import httpx
 from psycopg.types.json import Jsonb
 from pydantic import Field
 
+from . import uploads
 from . import workspace as ws
 from .storage import _completed, _digest, _require, _run, _snapshot
 
@@ -31,7 +32,7 @@ class Receiver(ws.Arguments):
     )
     revision: Label
     socket: str = Field(pattern=r"^/[a-zA-Z0-9_.\-/]+$", max_length=100)
-    contract: Literal["atomic-receipt-v1"]
+    contract: Literal["atomic-receipt-v1", "atomic-upload-v1"]
 
     def capability(self):
         return self.model_dump(exclude={"socket", "tenant", "user", "approver"})
@@ -64,7 +65,7 @@ def _request(receiver, method, path, **kwargs):
         return json.loads(raw.decode(), object_pairs_hook=_object)
 
 
-def _exchange(receiver, row, *, send):
+def _exchange(receiver, row, *, send, upload=None):
     intent = row["intent"]
     operation = intent["id"]
     path = "/operations/" + operation
@@ -81,10 +82,16 @@ def _exchange(receiver, row, *, send):
         if send:
             if _request(receiver, "GET", "/capabilities") != receiver.capability():
                 return False
-            body = ws.form_body(intent["fields"])
+            if receiver.contract == "atomic-upload-v1" and not intent["original"]:
+                if upload is None:
+                    return False
+                body = upload
+                headers["Content-Type"] = "multipart/form-data; boundary=" + intent["boundary"]
+            else:
+                body = ws.form_body(intent["fields"])
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
             if sha256(body).hexdigest() != intent["body_sha256"]:
                 return False
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
             attempted = True
             data = _request(receiver, "POST", path, headers=headers, content=body)
         else:
@@ -92,6 +99,10 @@ def _exchange(receiver, row, *, send):
         expected = {
             k: intent[k] for k in ("id", "recipient", "operation", "body_sha256", "original")
         }
+        if receiver.contract == "atomic-upload-v1" and not intent["original"]:
+            expected.update({k: intent[k] for k in ("filename", "file_sha256", "file_bytes")})
+            if not isinstance(data, dict) or type(data.get("file_bytes")) is not int:
+                return None
         if (
             isinstance(data, dict)
             and isinstance(data.get("receipt"), str)
@@ -117,6 +128,43 @@ def _source(db, run):
     """Only the final approved action of a successful, unmodified workspace run."""
     _require(run["status"] == "succeeded", "conflict")
     steps = _completed(db, run)
+    if steps and steps[-1][0]["name"] == "workspace_upload":
+        call, result, _ = steps[-1]
+        args = call["args"]
+        command = result["result"]["command"]
+        nav = call["browser"]
+        _require(
+            command.get("status") == "observed"
+            and nav["upload"] == args
+            and nav["classification"] == "synthetic"
+            and command["input_sha256"] == call["input_sha256"]
+            and command["image"] == call["image"],
+            "conflict",
+        )
+        file = command["observation"]["upload"]
+        _require(
+            file["sha256"] == nav["sources"][args["name"]] and file["bytes"] == nav["file_bytes"],
+            "conflict",
+        )
+        return {
+            "call": call["id"],
+            "approval": result["digest"],
+            "image": call["image"],
+            "version": call["version"],
+            "workspace": call["workspace_sha256"],
+            "file": args["page"],
+            "document": nav["sources"][args["page"]],
+            "target": args["target"],
+            "filename": args["name"],
+            "file_sha256": file["sha256"],
+            "file_bytes": file["bytes"],
+            "boundary": file["boundary"],
+            "body_sha256": file["multipart_sha256"],
+            "fields": [{"name": "file"}],
+            "classification": nav["classification"],
+            "recipient": args["recipient"],
+            "operation": args["operation"],
+        }
     _require(len(steps) >= 2, "conflict")
     previous, before, _ = steps[-2]
     call, result, _ = steps[-1]
@@ -176,6 +224,7 @@ class Submissions:
             if (
                 owner in self.routes
                 or receiver.compensate == receiver.operation
+                or (receiver.contract == "atomic-upload-v1" and receiver.fields != ["file"])
                 or len(receiver.fields) != len(set(receiver.fields))
                 or any(p in ("", ".", "..") for p in receiver.socket.split("/")[1:])
                 or not any(
@@ -208,7 +257,8 @@ class Submissions:
             source = _source(db, run)
         with self.store._transaction("approver", caller.owner) as db:
             _require(
-                source["recipient"] == route.recipient
+                (("filename" in source) == (route.contract == "atomic-upload-v1"))
+                and source["recipient"] == route.recipient
                 and source["operation"] == route.operation
                 and [f["name"] for f in source["fields"]] == route.fields,
                 "recipient_mismatch",
@@ -265,6 +315,7 @@ class Submissions:
 
     def decide(self, caller, identifier, digest, approve):
         route = self._route(caller)
+        upload = None
         with self.store._transaction("approver", caller.owner) as db:
             row = _locked(db, identifier)
             intent = row["intent"]
@@ -290,6 +341,27 @@ class Submissions:
                     (route.recipient,),
                 ).fetchone()
                 _require(not pending, "conflict")
+                if not row["original"] and route.contract == "atomic-upload-v1":
+                    duplicate = db.execute(
+                        """SELECT id FROM submissions s WHERE recipient=%s AND original IS NULL
+                        AND status='applied' AND intent->>'operation'=%s AND intent->>'file_sha256'=%s
+                        AND NOT EXISTS (SELECT FROM submissions c WHERE c.original=s.id AND c.status='applied')""",
+                        (route.recipient, intent["operation"], intent["file_sha256"]),
+                    ).fetchone()
+                    _require(not duplicate, "conflict")
+                    # The session is locked. The approval role cannot read file contents.
+                    db.execute("SET LOCAL ROLE polyagent_api")
+                    tree = _snapshot(db, row["session_id"])
+                    raw = tree["files"][intent["filename"]].encode()
+                    _require(
+                        tree["digest"] == intent["workspace"]
+                        and len(raw) == intent["file_bytes"]
+                        and sha256(raw).hexdigest() == intent["file_sha256"],
+                        "conflict",
+                    )
+                    upload = uploads.multipart(intent["filename"], raw, intent["boundary"])
+                    _require(sha256(upload).hexdigest() == intent["body_sha256"], "conflict")
+                    db.execute("SET LOCAL ROLE polyagent_approver")
             row = db.execute(
                 """UPDATE submissions SET status=%s, decided_by=%s, decided_at=clock_timestamp()
                 WHERE id=%s AND status='pending' AND (NOT %s OR expires_at>clock_timestamp()) RETURNING *""",
@@ -299,7 +371,7 @@ class Submissions:
         if not approve:
             return row
         # The commitment above is durable before the first byte leaves. No automatic replay.
-        return self._finish(caller, route, row, send=True)
+        return self._finish(caller, route, row, send=True, upload=upload)
 
     def reconcile(self, caller, identifier):
         route = self._route(caller)
@@ -311,8 +383,8 @@ class Submissions:
             return row
         return self._finish(caller, route, row, send=False)
 
-    def _finish(self, caller, route, row, *, send):
-        receipt = _exchange(route, row, send=send)
+    def _finish(self, caller, route, row, *, send, upload=None):
+        receipt = _exchange(route, row, send=send, upload=upload)
         with self.store._transaction("approver", caller.owner) as db:
             current = _locked(db, row["id"])
             if receipt is None:

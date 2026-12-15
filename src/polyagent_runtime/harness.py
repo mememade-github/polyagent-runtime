@@ -408,6 +408,7 @@ def invoke(
                 t
                 for t in WORKSPACE_TOOLS
                 if (job.get("browser") or t["function"]["name"] != "workspace_browser")
+                and (job.get("browser_upload") or t["function"]["name"] != "workspace_upload")
                 and (job.get("browser_collection") or t["function"]["name"] != "workspace_collect")
                 and (
                     t["function"]["name"] != "workspace_interact"

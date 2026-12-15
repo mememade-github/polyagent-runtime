@@ -13,4 +13,4 @@ RUN python -I -B browser-pack.py
 FROM ${EXECUTOR}
 COPY --from=components /executor/browser.cpio /executor/browser.cpio
 COPY browser.js /executor/browser.js
-LABEL org.polyagent.browser="chromium-1259" org.polyagent.controls="1" org.polyagent.collection="1"
+LABEL org.polyagent.browser="chromium-1259" org.polyagent.controls="1" org.polyagent.collection="1" org.polyagent.upload="1"

@@ -426,6 +426,84 @@ async function collect(browser, files, {pages, query, download}) {
     downloaded_from: selected?.path || '', artifact}
 }
 
+// Confirm a single static file control in a fresh guest. Capture the native multipart
+// POST locally. A broker needs a separate, later owner decision to receive the file.
+async function prepareUpload(browser, files, {page: source, name, target}) {
+  const context = await browser.newContext({
+    javaScriptEnabled: false, serviceWorkers: 'block', acceptDownloads: false,
+    viewport: {width: 800, height: 480}
+  })
+  context.setDefaultTimeout(2000)
+  const page = await context.newPage()
+  let unexpected = false, opened = false, active = false, upload
+  const bytes = Buffer.from(files[name])
+  const path = origin + source
+  await context.route('**/*', async route => {
+    const req = route.request()
+    if (req.isNavigationRequest() && req.frame() === page.mainFrame() && !req.redirectedFrom()) {
+      if (!opened && req.url() === path && req.method() === 'GET') {
+        opened = true
+        return route.fulfill({body: files[source], contentType:'text/html; charset=utf-8', headers:{
+          'Content-Security-Policy': "sandbox allow-same-origin allow-forms; default-src 'none'; base-uri 'none'; form-action 'self'",
+          'X-Content-Type-Options': 'nosniff'
+        }})
+      }
+      if (active && !upload && req.url() === origin+'upload' && req.method() === 'POST') {
+        const type = req.headers()['content-type']
+        const m = /^multipart\/form-data; boundary=([a-zA-Z0-9-]{16,70})$/.exec(type)
+        const body = req.postDataBuffer()
+        if (m && body && !bytes.includes(m[1])) {
+          const expected = Buffer.concat([
+            Buffer.from('--'+m[1]+'\r\nContent-Disposition: form-data; name="file"; filename="'+name+'"\r\nContent-Type: text/plain\r\n\r\n'),
+            bytes, Buffer.from('\r\n--'+m[1]+'--\r\n')
+          ])
+          if (body.equals(expected)) {
+            upload = {sha256: digest(bytes), bytes: bytes.length, boundary: m[1], multipart_sha256: digest(body)}
+            return route.fulfill({status:204})
+          }
+        }
+      }
+    }
+    unexpected = true
+    return route.abort('blockedbyclient')
+  })
+  const response = await page.goto(path)
+  if (!opened || !response?.ok() || digest(await response.body()) !== digest(files[source]))
+    throw Error('missing source')
+  const inspect = () => page.evaluate(target => {
+    const tags = new Set(['HTML','HEAD','TITLE','META','BODY','MAIN','FORM','P','H1','LABEL','INPUT','BUTTON'])
+    const attrs = new Set(['lang','charset','id','for','action','method','type','name','enctype'])
+    for (const el of document.querySelectorAll('*')) {
+      if (!tags.has(el.tagName) || el.getAttributeNames().some(k => !attrs.has(k))) return false
+    }
+    if (document.forms.length !== 1 || document.querySelectorAll('input,button').length !== 2 ||
+        document.querySelectorAll('#'+target).length !== 1) return false
+    const form = document.forms[0]
+    const [file, submit] = form.elements
+    if (form.getAttribute('action') !== '/upload' || form.method !== 'post' ||
+        form.enctype !== 'multipart/form-data' || form.elements.length !== 2 ||
+        file?.tagName !== 'INPUT' || file.type !== 'file' || file.name !== 'file' ||
+        submit?.tagName !== 'BUTTON' || submit.id !== target || submit.type !== 'submit' ||
+        submit.name || !submit.innerText.trim()) return false
+    for (const node of [file, submit]) {
+      const box = node.getBoundingClientRect()
+      if (!form.contains(node) || !node.checkVisibility() || node.matches(':disabled') ||
+          box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight ||
+          !node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2))) return false
+    }
+    return true
+  }, target)
+  if (unexpected || !await inspect()) throw Error('invalid upload form')
+  await page.locator('input').setInputFiles({name, mimeType:'text/plain', buffer:bytes})
+  if (unexpected || !await inspect() || page.url() !== path) throw Error('form changed')
+  active = true
+  await page.locator('button').click()
+  active = false
+  await context.close()
+  if (!upload || unexpected) throw Error('upload unconfirmed')
+  return {version:browser.version(), upload}
+}
+
 async function main() {
   let input = ''
   for await (const chunk of process.stdin) input += chunk
@@ -435,7 +513,9 @@ async function main() {
   try {
     if (browser.version() !== '160.0.8195.19') throw Error('unexpected version')
     const job = JSON.parse(input)
-    const result = job.browser.collection
+    const result = job.browser.upload
+      ? await prepareUpload(browser, job.files, job.browser.upload)
+      : job.browser.collection
       ? await collect(browser, job.files, job.browser.collection)
       : await observe(browser, job)
     process.stdout.write(JSON.stringify(result))

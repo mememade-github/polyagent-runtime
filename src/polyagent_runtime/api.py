@@ -91,6 +91,7 @@ class Start(Input):
     browser: bool = False
     browser_interactions: bool = False
     browser_collection: bool = False
+    browser_upload: bool = False
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
@@ -327,6 +328,7 @@ def create_app(
                 browser=body.browser,
                 browser_interactions=body.browser_interactions,
                 browser_collection=body.browser_collection,
+                browser_upload=body.browser_upload,
                 allow_questions=body.allow_questions,
                 required_checks=body.required_checks,
                 limits=body.limits,

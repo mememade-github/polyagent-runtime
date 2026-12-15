@@ -120,7 +120,7 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
-| `GET` or `POST /runs/{id}/submissions` | Inspect or propose [delivery of a prepared form](#deliver-a-prepared-form). Decisions, reconciliation and compensation use the operation ID. |
+| `GET` or `POST /runs/{id}/submissions` | Inspect or propose [delivery of a prepared form](#deliver-a-prepared-form) or [file](#prepare-and-deliver-one-file). Decisions, reconciliation and compensation use the operation ID. |
 | `POST /artifacts/{id}/grants` | Approves one [selected build output](#selected-build-outputs) for the specified viewer. |
 | `GET /artifacts/{id}/grants/{grant}` | Retrieves the approved attachment. |
 | `DELETE /artifacts/{id}/grants/{grant}` | Revokes one grant. |
@@ -707,7 +707,7 @@ uv run --locked --group demo python scripts/demo.py --test
 
 Rebuild the browser image to include Nanum fonts for Korean. Verify the actual viewport before approving an action. If a glyph is missing, stop and qualify a new image. A font change can alter element bounds and pixels. Start a new observation and review it before interacting.
 
-Keep the standard test image and group from the previous section. Check that the guest tests for observation, collection, interaction and form preparation ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
+Keep the standard test image and group from the previous section. Check that the guest tests for observation, collection, interaction, form preparation and upload ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
 
 Migrate the database and configure the external agent worker and API with the browser image ID as `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_BROWSER=1`. The default is off. Keep previous workers available to drain runs pinned to earlier images. On a [workspace run](#session-workspaces), set both `workspace` and `browser` to true. Planning and assigned checks cannot use this tool. A sample `workspace_browser` proposal has these arguments.
 
@@ -774,6 +774,31 @@ Approve a `workspace_interact` proposal like this one only after comparing the o
 
 The guest turns off page scripts, rechecks the document and viewport, activates the button and intercepts the local POST. Compare `observation.post_sha256` with `action.body_sha256`. A `prepared` receipt records a matching form body in the offline guest. It grants no permission to send it. If the browser prevents submission, the observation can remain `unverified`. On interruption use the same recovery procedure as for other browser actions. Never infer delivery from this receipt or the model's answer.
 
+### Prepare and deliver one file
+
+Use a new [offline browser image](#observe-local-pages) with `org.polyagent.upload=1`. Enable `workspace`, `browser` and `browser_upload` on a synthetic run. For a file operation, the [receiver](#deliver-a-prepared-form) for this owner must use `"contract":"atomic-upload-v1"` and `"fields":["file"]`. An ordinary text form receiver cannot receive a file.
+
+Prepare one static page such as `send.html`. Use flat names with stems of ASCII letters, digits, underscores or hyphens, up to 48 characters for HTML and 64 for the file. Select a single nonempty, printable UTF-8 `.txt` or `.log` file of at most 48 KiB. Tabs and line endings are permitted. Review the complete source page and file at the proposed revision.
+
+```html
+<form action="/upload" method="post" enctype="multipart/form-data">
+  <input type="file" name="file">
+  <button id="send" type="submit">Send</button>
+</form>
+```
+
+Review the `prepare_upload` effect, both hashes, size, synthetic classification, submit button, recipient and operation. An example `workspace_upload` proposal follows.
+
+```json
+{"page":"send.html","name":"report.txt","target":"send","recipient":"orders","operation":"save"}
+```
+
+The guest disables page scripts and accepts only simple static markup. It checks the file control and submit button in the viewport before and after selecting the file. It intercepts exactly one native multipart POST to the local path. Check `result.command.status` for `observed` and inspect `observation.upload`. The worker reconstructs the complete multipart bytes using the recorded boundary. No external receiver has been contacted at this point.
+
+For delivery, finish the run with this capture as its final action and use the [submission decisions](#deliver-a-prepared-form). Review the page and file names, version, file digest, byte count, multipart digest, submit target, receiver and operation from the stored intention. This path records the source page hash and has no screen receipt. A changed workspace invalidates a pending transfer. While an upload remains applied, another run for the same owner, recipient and operation cannot publish the same file bytes again, even under a new name. A confirmed compensation permits a fresh review.
+
+The file broker follows the [broker contract](#broker-contract) with two changes for the original operation. The POST body is `multipart/form-data` with the approved boundary and one `text/plain` part named `file`. The receipt must also include `filename`, `file_bytes` and `file_sha256` for that part. Verify the complete POST and the stored part independently. A missing or inconsistent receipt leaves the outcome unknown. Compensation still has an empty body and uses the standard receipt. The original file remains in the workspace history. Agree on downstream retention separately.
+
 ### Deliver a prepared form
 
 The default is disabled. Use synthetic records only. A trusted local HTTP broker on a protected Unix socket must implement the contract below. The runtime has no public Internet fallback. Migrate PostgreSQL before starting the API. Configure only the API with `RUNTIME_RECEIVERS`, a JSON array with at most one entry per tenant and user. An example entry for the preceding form is shown below.
@@ -784,7 +809,7 @@ The default is disabled. Use synthetic records only. A trusted local HTTP broker
 
 Use an existing credential ID with approval rights. Use a dedicated socket under a directory that only the broker operator can change. The broker must authenticate the runtime at this boundary and attach its own downstream credentials. No browser headers or user bearer tokens are forwarded. Qualify each receiver with real duplicate, lost-response and lookup tests before registration. The capability response declares support. It cannot establish that the implementation keeps its promises.
 
-1. Finish an agent run with a `prepared` form as its last completed action. Use the named approver to call `POST /runs/{run}/submissions` without a body. The server returns 201 and a new operation. Inspect the decoded fields, ordered names, revision, file, target, document and screen hashes, receiver, operation, digest and expiry. A draft is unique per run. There is no send on creation.
+1. Finish an agent run with a `prepared` form or a [captured file upload](#prepare-and-deliver-one-file) as its last completed action. Use the named approver to call `POST /runs/{run}/submissions` without a body. The server returns 201 and a new operation. For a text form inspect the decoded fields, ordered names, revision, file, target, document and screen hashes, receiver, operation, digest and expiry. For a file use the upload checks above. A draft is unique per run. There is no send on creation.
 2. Submit `{"approve":true,"digest":"<returned digest>"}` to `POST /submissions/{id}/decision` within five minutes. The API checks the configured profile, workspace head and image again. A pending decision can be cancelled with `approve:false`. Changes require a new reviewed run. The model has no decision endpoint credentials.
 3. Read `GET /runs/{run}/submissions` with an approval-enabled credential of the same owner after losing a response. Inspect the operation status even on HTTP 200. A committed decision enters `unknown` before contact. A failed capability check gives `not_sent` if the API can record it. A missing record, disconnect or inconsistent receipt after dispatch leaves the operation `unknown`. Use `POST /submissions/{id}/reconcile` with the named approver to query the original ID. No reconciliation request sends the body again. Another send to this recipient for this owner remains blocked while an outcome is unknown. A process loss before dispatch can also leave an unresolved ID. Preserve the original profile and investigate with the receiver. Never switch recipients to bypass this state.
 4. Only a matching receiver receipt can give `applied` or `declined`. Once a decision has committed, cancelling the run or closing the client cannot undo the change. If the profile includes a compensation operation, request `POST /runs/{run}/submissions/{id}/compensation` for the applied original. Review its distinct ID, original ID, operation and empty body before making a separate decision. The original and compensation retain their own receipts. Omit `compensate` for an irreversible operation. A cancelled, expired or definitively unsent compensation can be proposed again with a fresh ID. A new proposal records the expired state of a pending offer past its deadline. An unknown outcome requires reconciliation first. Keep both the original and every subsequent decision for inspection.
@@ -793,7 +818,7 @@ To change reviewers, stop the old API instances and remove the old credential. R
 
 #### Broker contract
 
-Use HTTP over the configured local socket with host `broker.invalid`. Redirects and compressed responses are refused. Return uncompressed HTTP 200 with a single UTF-8 JSON object of at most 4096 bytes. Each connection uses a three-second inactivity timeout.
+For a file receiver apply the [multipart and receipt rules](#prepare-and-deliver-one-file) to the following contract. Use HTTP over the configured local socket with host `broker.invalid`. Redirects and compressed responses are refused. Return uncompressed HTTP 200 with a single UTF-8 JSON object of at most 4096 bytes. Each connection uses a three-second inactivity timeout.
 
 * Before dispatch, `GET /capabilities` must return exactly `contract`, `revision`, `recipient`, `operation`, `compensate` (null if absent) and the ordered `fields` list from the approved profile.
 * Accept `POST /operations/{id}` with `X-Intent` (approval digest), `X-Receiver`, `X-Revision` and `X-Operation`. Only compensation includes `X-Original`. The body is the approved UTF-8 form encoded as `application/x-www-form-urlencoded`, or empty for compensation. Check the profile again when receiving the POST. Enforce unique operation IDs, reject reuse with a different intention, and atomically store the effect and its receipt. For an identical duplicate return the stored receipt. Recheck the original's owner and applied state before compensation.

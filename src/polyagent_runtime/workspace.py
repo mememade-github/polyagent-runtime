@@ -123,6 +123,18 @@ class Collect(Arguments):
     download: str
 
 
+class PrepareUpload(Arguments):
+    """Prepare one text file for a separate human decision. Use the flat page name,
+    flat .txt or .log filename, submit button ID, intended recipient alias and operation.
+    This captures a local upload. It cannot establish delivery to the recipient."""
+
+    page: str
+    name: str
+    target: str
+    recipient: str
+    operation: str
+
+
 class Interact(Arguments):
     """Request one local action on a listed control in the immediately preceding observation.
     Copy reference and target ID exactly. Supply value for fill, select or a navigation key,
@@ -481,6 +493,7 @@ TOOLS = {
     "open_terminal": Terminal,
     "workspace_browser": Browser,
     "workspace_collect": Collect,
+    "workspace_upload": PrepareUpload,
     "workspace_interact": Interact,
 }
 
