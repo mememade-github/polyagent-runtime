@@ -23,6 +23,7 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
+from .storage import REQUEST_TOKENS
 from .telemetry import span
 
 PATH = r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$"
@@ -195,7 +196,7 @@ class SessionModel(BaseChatModel):
                 current.set_attribute("runtime.total_tokens", self._usage.total)
                 current.set_attribute("runtime.usage_partial", self._usage.partial)
             current.set_attribute("gen_ai.response.finish_reasons", self._finishes)
-        if len(reply.text) > 8192 or (usage is not None and usage > 8192):
+        if len(reply.text) > 8192 or (usage is not None and usage > REQUEST_TOKENS):
             raise GatewayError("response_limit")
         return reply
 

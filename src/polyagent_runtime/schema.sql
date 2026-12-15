@@ -131,6 +131,37 @@ UPDATE runs r SET approval_until=(
 CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
     WHERE status='awaiting_approval';
 
+-- Start the clock at first claim. Neither a review nor reclaim resets it.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
+CREATE INDEX IF NOT EXISTS waiting_run_deadlines ON runs (mode, deadline)
+    WHERE status='awaiting_approval';
+
+-- Reserve before dispatch. A lost response leaves its reservation in force.
+CREATE TABLE IF NOT EXISTS model_attempts (
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    generation bigint NOT NULL,
+    ordinal integer NOT NULL CHECK (ordinal > 0),
+    reserved integer NOT NULL CHECK (reserved > 0),
+    started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    dispatch_at timestamptz,
+    finished_at timestamptz,
+    tokens numeric CHECK (tokens >= 0 AND tokens=trunc(tokens)),
+    CHECK (tokens IS NULL OR finished_at IS NOT NULL),
+    CHECK (finished_at IS NULL OR dispatch_at IS NOT NULL),
+    PRIMARY KEY (run_id, ordinal),
+    FOREIGN KEY (run_id, session_id, tenant_id, user_id)
+        REFERENCES runs(id, session_id, tenant_id, user_id)
+);
+DO $$
+BEGIN
+    CREATE POLICY settle_once ON model_attempts AS RESTRICTIVE FOR UPDATE
+        USING (finished_at IS NULL) WITH CHECK (dispatch_at IS NOT NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 -- A direct user upload creates a new, independently addressable revision.
 CREATE TABLE IF NOT EXISTS memories (
     tenant_id text NOT NULL,
@@ -149,7 +180,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -189,10 +220,21 @@ BEGIN
 END $$;
 
 -- Apply these changes to existing service roles as well as new installations.
-ALTER POLICY state_update ON runs WITH CHECK (
+ALTER POLICY approval_view ON events USING (
+    kind IN ('approval.requested','approval.granted','approval.rejected','approval.expired')
+    OR (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
+    OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb
+        AND actor=user_id));
+CREATE UNIQUE INDEX IF NOT EXISTS limit_once ON events(run_id) WHERE kind='limit.exceeded';
+ALTER POLICY state_update ON runs
+USING (current_user <> 'polyagent_approver' OR status='awaiting_approval')
+WITH CHECK (
     CASE current_user
         WHEN 'polyagent_api' THEN status = 'cancelled'
         WHEN 'polyagent_approver' THEN status IN ('queued','cancelled')
+            OR (status='failed' AND deadline <= clock_timestamp() AND deadline <= approval_until
+                AND EXISTS (SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='limit.exceeded')
+                AND EXISTS (SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='run.failed'))
         WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
             OR (status='cancelled' AND approval_until <= clock_timestamp() AND EXISTS (
                 SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='approval.expired'))
@@ -203,8 +245,14 @@ ALTER POLICY event_writer ON events WITH CHECK (
         WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled')
         WHEN 'polyagent_approver' THEN kind IN (
             'approval.granted', 'approval.rejected', 'approval.expired')
+            OR (actor=user_id AND (
+                    (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
+                 OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))
+                AND EXISTS (SELECT FROM runs r WHERE r.id=events.run_id
+                    AND r.status='awaiting_approval' AND r.deadline <= r.approval_until
+                    AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
-            'run.claimed', 'approval.requested', 'tool.completed', 'run.succeeded', 'run.failed')
+            'run.claimed', 'approval.requested', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))
@@ -218,7 +266,35 @@ GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON sessions, runs, memories TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
-GRANT UPDATE(generation, approval_until) ON runs TO polyagent_worker;
+GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;
+GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
+GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
 GRANT SELECT(path, version, tenant_id, user_id) ON memories TO polyagent_approver;
+
+-- Both writes and the state transition must be visible at commit. This also
+-- covers a direct role inserting one event and omitting the other two writes.
+CREATE OR REPLACE FUNCTION check_limit_failure() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, polyagent, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM runs r
+        JOIN events l ON l.run_id=r.id AND l.kind='limit.exceeded'
+        JOIN events f ON f.run_id=r.id AND f.kind='run.failed' AND f.seq=l.seq+1
+        WHERE r.id=NEW.run_id AND r.status='failed'
+          AND f.data->>'error'=l.data->>'error'
+    ) THEN
+        RAISE EXCEPTION 'Incomplete limit failure' USING ERRCODE='check_violation';
+    END IF;
+    RETURN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE CONSTRAINT TRIGGER complete_limit_failure AFTER INSERT ON events
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.kind='limit.exceeded' OR (NEW.kind='run.failed'
+              AND NEW.data->>'error' IN ('request_limit','token_limit','time_limit')))
+        EXECUTE FUNCTION check_limit_failure();
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;

@@ -10,10 +10,28 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
 MAX_TOOL_CALLS = 8
+REQUEST_TOKENS = 8192
+MAX_REQUESTS = 32
+LIMIT_ERRORS = {"request_limit", "token_limit", "time_limit"}
+
+
+class Limits(BaseModel):
+    """The caller can lower the service ceilings for one run."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    requests: int = Field(default=MAX_REQUESTS, ge=1, le=MAX_REQUESTS)
+    tokens: int = Field(
+        default=MAX_REQUESTS * REQUEST_TOKENS, ge=1, le=MAX_REQUESTS * REQUEST_TOKENS
+    )
+    seconds: int = Field(default=3600, ge=1, le=3600)
+
+
+DEFAULT_LIMITS = Limits()
 MODES = ("demo", "local", "agent")
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_)[\w-]{20,}|"
@@ -24,6 +42,10 @@ SECRET = re.compile(
 
 class StorageError(ValueError):
     """Safe to expose as an API error code."""
+
+
+class LimitExceeded(StorageError):
+    """The limit and terminal state have already committed."""
 
 
 def _require(condition, code="invalid"):
@@ -63,9 +85,9 @@ def _scope(db, owner):
     )
 
 
-def _run(db, run_id):
+def _run(db, run_id, missing="not_found"):
     row = db.execute("SELECT * FROM runs WHERE id=%s FOR UPDATE", (run_id,)).fetchone()
-    _require(row, "not_found")
+    _require(row, missing)
     return row
 
 
@@ -221,6 +243,42 @@ def _approved(db, run):
     return approval
 
 
+def _limits(db, run):
+    return Limits(**_event(db, run, "run.queued").get("limits", {}))
+
+
+def _meter(db, run):
+    row = db.execute(
+        """SELECT count(*) AS requests, sum(tokens) AS reported_tokens,
+              count(*) FILTER (WHERE finished_at IS NULL) AS pending,
+              count(*) FILTER (WHERE finished_at IS NOT NULL AND tokens IS NULL) AS unreported,
+              coalesce(sum(reserved) FILTER (WHERE tokens IS NULL),0) AS reserved_tokens
+           FROM model_attempts WHERE run_id=%s""",
+        (run["id"],),
+    ).fetchone()
+    if row["reported_tokens"] is not None:
+        row["reported_tokens"] = int(row["reported_tokens"])
+    return row
+
+
+def _time_remaining(db, run):
+    return (
+        not run["deadline"]
+        or db.execute("SELECT clock_timestamp() < %s AS live", (run["deadline"],)).fetchone()[
+            "live"
+        ]
+    )
+
+
+def _capacity(db, run, *, additional=1):
+    used = _meter(db, run)
+    limits = _limits(db, run)
+    _require(used["requests"] + additional <= limits.requests, "request_limit")
+    allocated = (used["reported_tokens"] or 0) + used["reserved_tokens"]
+    _require(allocated + additional * REQUEST_TOKENS <= limits.tokens, "token_limit")
+    return used["requests"] + additional
+
+
 def _release(db, run, status):
     db.execute(
         "UPDATE runs SET status=%s, worker=NULL, lease_until=NULL WHERE id=%s",
@@ -269,6 +327,9 @@ class Store:
                               WHEN 'polyagent_worker' THEN has_table_privilege('approvals','INSERT')
                                   AND has_column_privilege('runs','generation','UPDATE')
                                   AND has_column_privilege('runs','approval_until','UPDATE')
+                                  AND has_column_privilege('runs','deadline','UPDATE')
+                                  AND has_table_privilege('model_attempts','INSERT')
+                                  AND has_column_privilege('model_attempts','tokens','UPDATE')
                               ELSE true
                           END AS ready"""
                 ).fetchone()
@@ -349,6 +410,7 @@ class Store:
         *,
         max_tool_calls: int = 1,
         required_reads: list[dict] | None = None,
+        limits: Limits = DEFAULT_LIMITS,
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
@@ -367,6 +429,9 @@ class Store:
                 unique = {(item["path"], item["version"]) for item in required_reads}
                 _require(len(unique) == len(required_reads))
                 request["required_reads"] = required_reads
+        _require(isinstance(limits, Limits))
+        if limits != DEFAULT_LIMITS:
+            request["limits"] = limits.model_dump()
         digest = _digest(request)
         with self._transaction("api", owner) as db:
             session = db.execute(
@@ -406,6 +471,9 @@ class Store:
                 "result": success and success["result"],
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
+                "limits": _limits(db, run).model_dump(),
+                "deadline": run["deadline"] and run["deadline"].isoformat(),
+                "model_usage": _meter(db, run),
                 "approval": _approval(db, run) if run["status"] == "awaiting_approval" else None,
             }
 
@@ -452,13 +520,16 @@ class Store:
         with self._transaction("worker") as db:
             run = db.execute(
                 """SELECT * FROM runs WHERE status='awaiting_approval' AND mode=%s
-                   AND approval_until <= statement_timestamp()
-                   ORDER BY approval_until FOR UPDATE SKIP LOCKED LIMIT 1""",
+                   AND (approval_until <= statement_timestamp() OR deadline <= statement_timestamp())
+                   ORDER BY least(approval_until, deadline) FOR UPDATE SKIP LOCKED LIMIT 1""",
                 (mode,),
             ).fetchone()
             if not run:
                 return False
             _scope(db, (run["tenant_id"], run["user_id"]))
+            if not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]:
+                self._stop(db, {**run, "worker": worker}, "time_limit", {"usage": None})
+                return True
             approval = _approval(db, run)
             _require(approval and _expired(db, approval), "conflict")
             self._append(
@@ -493,6 +564,12 @@ class Store:
             request = _event(db, run, "run.queued")
             _require(request and _digest(request) == run["request_digest"], "conflict")
             _require(request["mode"] == run["mode"], "conflict")
+            if run["deadline"] is None:
+                db.execute(
+                    """UPDATE runs SET deadline=clock_timestamp()+%s * interval '1 second'
+                       WHERE id=%s""",
+                    (_limits(db, run).seconds, run["id"]),
+                )
             approved = _approved(db, run)
             self._append(db, run, "run.claimed", {})
             return {
@@ -510,14 +587,39 @@ class Store:
             }
 
     @contextmanager
-    def _leased(self, run_id, generation):
+    def _leased(self, run_id, generation, *, enforce_time=True):
+        limit = None
         with self._transaction("worker") as db:
             run = _run(db, run_id)
             _scope(db, (run["tenant_id"], run["user_id"]))
             _owns_lease(db, run, generation)
-            yield db, run
-            # A slow write may itself cross the original lease deadline.
+            try:
+                # Roll back a write that crosses the deadline before recording
+                # the terminal transition under the same run lock.
+                with db.transaction():
+                    if enforce_time:
+                        _require(_time_remaining(db, run), "time_limit")
+                    yield db, run
+                    if enforce_time:
+                        _require(_time_remaining(db, run), "time_limit")
+            except StorageError as exc:
+                if str(exc) not in LIMIT_ERRORS:
+                    raise
+                limit = str(exc)
+                totals = db.execute(
+                    """SELECT sum(tokens) AS reported, bool_or(tokens IS NULL) AS partial
+                       FROM model_attempts WHERE run_id=%s AND generation=%s""",
+                    (run_id, generation),
+                ).fetchone()
+                total = totals["reported"]
+                usage = _usage(
+                    int(total) if total is not None else None,
+                    total is not None and totals["partial"],
+                )
+                self._stop(db, run, limit, usage)
             _owns_lease(db, run, generation)
+        if limit:
+            raise LimitExceeded(limit)
 
     def renew(self, run_id: str, generation: int, lease_seconds: int) -> None:
         _duration(lease_seconds)
@@ -526,6 +628,59 @@ class Store:
                 "UPDATE runs SET lease_until=clock_timestamp()+%s * interval '1 second' WHERE id=%s",
                 (lease_seconds, run_id),
             )
+
+    def reserve(self, run_id: str, generation: int) -> int:
+        with self._leased(run_id, generation) as (db, run):
+            ordinal = _capacity(db, run)
+            db.execute(
+                """INSERT INTO model_attempts
+                   (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                (
+                    run_id,
+                    run["session_id"],
+                    run["tenant_id"],
+                    run["user_id"],
+                    generation,
+                    ordinal,
+                    REQUEST_TOKENS,
+                ),
+            )
+            return ordinal
+
+    def dispatch(self, run_id: str, generation: int, ordinal: int) -> None:
+        """Check authority immediately before the only send this attempt permits."""
+        with self._leased(run_id, generation) as (db, run):
+            _capacity(db, run, additional=0)
+            changed = db.execute(
+                """UPDATE model_attempts SET dispatch_at=clock_timestamp()
+                   WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NULL""",
+                (run_id, generation, ordinal),
+            )
+            _require(changed.rowcount == 1, "conflict")
+
+    def settle(self, run_id: str, generation: int, ordinal: int, tokens: int | None) -> None:
+        """A delayed report may settle its own reservation, never advance the run."""
+        _usage(tokens, False)
+        with self._transaction("worker") as db:
+            run = _run(db, run_id)
+            _scope(db, (run["tenant_id"], run["user_id"]))
+            changed = db.execute(
+                """UPDATE model_attempts SET tokens=%s, finished_at=clock_timestamp()
+                   WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NOT NULL AND finished_at IS NULL""",
+                (tokens, run_id, generation, ordinal),
+            )
+            _require(changed.rowcount == 1, "conflict")
+            # No new reservation can be made while awaiting approval. A late
+            # report is the only change to the headroom checked at proposal.
+            # Serialize it with the decision without giving approvers ledger access.
+            if run["status"] == "awaiting_approval" and run["mode"] == "agent":
+                try:
+                    _capacity(db, run)
+                except StorageError as exc:
+                    if str(exc) not in LIMIT_ERRORS:
+                        raise
+                    self._stop(db, {**run, "worker": "model-accounting"}, str(exc), {"usage": None})
 
     def request_approval(
         self,
@@ -550,6 +705,8 @@ class Store:
         with self._leased(run_id, generation) as (db, run):
             request = _event(db, run, "run.queued")
             _require(request["mode"] in ("demo", "agent"), "conflict")
+            if request["mode"] == "agent":
+                _capacity(db, run)
             previous = _approved(db, run)
             step = previous["step"] + 1 if previous else 1
             _require(step <= request.get("max_tool_calls", 1), "conflict")
@@ -598,12 +755,19 @@ class Store:
         with self._transaction("approver", owner) as db:
             row = db.execute("SELECT run_id FROM approvals WHERE id=%s", (approval_id,)).fetchone()
             _require(row, "not_found")
-            run = _run(db, row["run_id"])
+            # A settlement that exhausted the allowance already terminated
+            # the wait under this same lock. No grant may outlive that wait.
+            run = _run(db, row["run_id"], missing="conflict")
             _require(run["status"] == "awaiting_approval", "conflict")
             approval = _approval(db, run)
             _require(approval_id == approval["id"] and digest == approval["digest"], "conflict")
             expired = _expired(db, approval)
-            if expired:
+            timed_out = not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]
+            if timed_out:
+                self._append(db, run, "limit.exceeded", {"error": "time_limit"})
+                self._append(db, run, "run.failed", {"error": "time_limit", "usage": None})
+                decision = None
+            elif expired:
                 decision = "approval.expired"
             elif approve:
                 call = approval["call"]
@@ -613,11 +777,12 @@ class Store:
             else:
                 decision = "approval.rejected"
             data = {"id": approval_id, "digest": digest, "by": by, "basis": "approve_flag"}
-            self._append(db, run, decision, data)
-            db.execute(
-                "UPDATE runs SET status=%s WHERE id=%s",
-                ("queued" if decision == "approval.granted" else "cancelled", run["id"]),
-            )
+            status = "failed"
+            if decision:
+                self._append(db, run, decision, data)
+                status = "queued" if decision == "approval.granted" else "cancelled"
+            db.execute("UPDATE runs SET status=%s WHERE id=%s", (status, run["id"]))
+        _require(not timed_out, "time_limit")
         # Commit the terminal expiry event before reporting the stale decision.
         _require(not expired, "expired")
 
@@ -629,6 +794,8 @@ class Store:
                 call["policy"] == self.policy and _binding(run, call) == approved["digest"],
                 "conflict",
             )
+            if run["mode"] == "agent":
+                _capacity(db, run)
             receipt = _receipt(db, run, approved)
             if receipt:
                 return receipt["result"]
@@ -668,6 +835,7 @@ class Store:
         _require(isinstance(result, str) and "\x00" not in result)
         tokens = _usage(usage, usage_partial)
         with self._leased(run_id, generation) as (db, run):
+            _capacity(db, run, additional=0)
             if approved := _approved(db, run):
                 _require(_receipt(db, run, approved), "conflict")
             if _read_evidence(db, run)["missing"]:
@@ -688,6 +856,15 @@ class Store:
     ) -> None:
         _require(_text(error))
         tokens = _usage(usage, usage_partial)
-        with self._leased(run_id, generation) as (db, run):
-            self._append(db, run, "run.failed", {"error": error, **tokens})
-            _release(db, run, "failed")
+        with self._leased(run_id, generation, enforce_time=False) as (db, run):
+            if not _time_remaining(db, run):
+                error = "time_limit"
+            elif (_meter(db, run)["reported_tokens"] or 0) > _limits(db, run).tokens:
+                error = "token_limit"
+            self._stop(db, run, error, tokens)
+
+    def _stop(self, db, run, error, tokens):
+        if error in LIMIT_ERRORS:
+            self._append(db, run, "limit.exceeded", {"error": error, **_meter(db, run)})
+        self._append(db, run, "run.failed", {"error": error, **tokens})
+        _release(db, run, "failed")

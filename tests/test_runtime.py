@@ -17,7 +17,7 @@ from polyagent_runtime.api import Principal, create_app
 from polyagent_runtime.gateway import Completion, Gateway, GatewayError
 from polyagent_runtime.harness import TOOL, invoke
 from polyagent_runtime.runner import Worker
-from polyagent_runtime.storage import Store
+from polyagent_runtime.storage import Limits, Store
 
 KEY = "synthetic-gateway-key"
 MODEL = "local-agent"
@@ -752,3 +752,79 @@ def test_worker_expires_an_unattended_step_without_calling_a_model(store):
     expiry = store.events(owner, run)[-1]
     assert expiry["kind"] == "approval.expired" and expiry["actor"] == timer.identity
     assert expiry["data"] == {"id": pending["id"], "digest": pending["digest"], "basis": "deadline"}
+
+
+@pytest.mark.parametrize(
+    "limits,first_usage,expected,sent",
+    [
+        ({"requests": 1}, USAGE, "request_limit", 1),
+        ({"tokens": 8191}, USAGE, "token_limit", 0),
+        ({"tokens": 8226}, USAGE, "token_limit", 1),
+        ({"tokens": 8227}, USAGE, None, 2),
+        ({"tokens": 8227}, None, "token_limit", 1),
+    ],
+)
+def test_corrections_consume_the_same_budget(store, limits, first_usage, expected, sent):
+    p = person(uuid4().hex)
+    with FakeInference(
+        KEY, MODEL, [tool_call("{}", usage=first_usage), text("ok", usage=USAGE)]
+    ) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(store, [p], gateway, mode="agent", embedded_worker=False)
+        with TestClient(app, headers=auth(p)) as c:
+            sid = c.post("/sessions").json()["id"]
+            url = f"/sessions/{sid}/runs"
+            headers = {"Idempotency-Key": "budget"}
+            body = {"prompt": "hello", "limits": limits}
+            for bad in [{"tokens": True}, {"requests": 33}, {"seconds": -1}, {"other": 1}]:
+                assert c.post(url, headers=headers, json={**body, "limits": bad}).status_code == 422
+            run = c.post(url, headers=headers, json=body).raise_for_status().json()["id"]
+            assert Worker(store, gateway, "agent").once()
+            assert not Worker(store, gateway, "agent").once()
+            state = c.get(f"/runs/{run}").json()
+            assert c.post(url, headers=headers, json=body).json()["id"] == run
+            assert c.post(url, headers=headers, json={"prompt": "hello"}).status_code == 409
+    assert state["error"] == expected
+    assert state["status"] == ("failed" if expected else "succeeded")
+    usage = state["model_usage"]
+    assert len(fake.requests) == usage["requests"] == sent
+    assert usage["reported_tokens"] == (35 * sent if first_usage and sent else None)
+    assert usage["reserved_tokens"] == (0 if first_usage else 8192)
+    assert usage["unreported"] == int(first_usage is None)
+    assert usage["pending"] == 0
+    if expected:
+        assert [e["kind"] for e in store.events(p.owner, run)[-2:]] == [
+            "limit.exceeded",
+            "run.failed",
+        ]
+
+
+def test_late_answer_cannot_complete_the_run(store):
+    owner = (uuid4().hex, "alex")
+    sid = store.create_session(owner)
+    run = store.enqueue(owner, sid, "slow", "question", "local", limits=Limits(seconds=1))
+
+    class SlowModel:
+        def complete(self, *args, **kwargs):
+            time.sleep(1.1)
+            return Completion("late", None, 13, "stop")
+
+    assert Worker(store, SlowModel(), "local").once()
+    state = store.get_run(owner, run)
+    assert state["error"] == "time_limit" and state["result"] is None
+    assert state["model_usage"]["reported_tokens"] == 13
+    assert store.events(owner, run)[-2]["kind"] == "limit.exceeded"
+
+
+def test_report_above_run_budget_is_retained(store):
+    owner = (uuid4().hex, "alex")
+    run = store.enqueue(
+        owner, store.create_session(owner), "k", "q", "local", limits=Limits(tokens=8192)
+    )
+    usage = {**USAGE, "prompt_tokens": 8190, "total_tokens": 8195}
+    with FakeInference(KEY, MODEL, [text("oversized", usage=usage)]) as fake:
+        assert Worker(store, Gateway(fake.url, MODEL, KEY), "local").once()
+    state = store.get_run(owner, run)
+    assert state["error"] == "token_limit"
+    assert state["model_usage"]["reported_tokens"] == 8195
+    assert state["model_usage"]["reserved_tokens"] == 0

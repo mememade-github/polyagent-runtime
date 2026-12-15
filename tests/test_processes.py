@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from fake_inference import FakeInference, text, tool_call
 
-from polyagent_runtime.storage import StorageError, Store
+from polyagent_runtime.storage import Limits, StorageError, Store
 
 CLI = str(Path(sys.executable).with_name("polyagent-runtime"))
 KEY = "synthetic-gateway-key"
@@ -362,5 +362,32 @@ def test_restart_after_second_read_replays_both_receipts(store, processes):
         assert [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"] == [
             "original " + name for name in paths
         ]
+    finally:
+        leave(store, owner, run)
+
+
+def test_lost_model_send_consumes_the_only_turn(store, processes):
+    owner = (uuid4().hex, "alex")
+    run = store.enqueue(
+        owner, store.create_session(owner), "k", "q", "agent", limits=Limits(requests=1)
+    )
+    try:
+        with FakeInference(KEY, MODEL, [text("lost"), text("unexpected")]) as fake:
+            env = environment(store, fake)
+            fake.hold()
+            worker = start(processes, env, "once")
+            held(fake, worker)
+            worker.kill()
+            assert worker.wait(timeout=10) == -9
+            fake.release.set()
+            expire_lease(store, run)
+            assert once(processes, env) == "processed"
+            assert len(fake.requests) == 1
+        state = store.get_run(owner, run)
+        assert state["status"] == "failed" and state["error"] == "request_limit"
+        assert state["model_usage"]["pending"] == 1
+        assert state["model_usage"]["reported_tokens"] is None
+        assert state["model_usage"]["reserved_tokens"] == 8192
+        assert kinds(store, owner, run)[-2:] == ["limit.exceeded", "run.failed"]
     finally:
         leave(store, owner, run)

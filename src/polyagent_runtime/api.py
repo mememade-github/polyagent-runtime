@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from .gateway import Gateway, GatewayError
 from .harness import Read
 from .runner import Worker
-from .storage import MAX_TOOL_CALLS, StorageError, Store
+from .storage import MAX_TOOL_CALLS, Limits, StorageError, Store
 
 
 def unique_fields(pairs):
@@ -77,6 +77,7 @@ class Principal(Input):
 class Start(Input):
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
+    limits: Limits = Field(default_factory=Limits)
     required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
 
 
@@ -150,7 +151,9 @@ def create_app(
 
     @app.exception_handler(StorageError)
     async def denied(request, exc):
-        status = {"not_found": 404, "conflict": 409, "expired": 410}.get(str(exc), 422)
+        status = {"not_found": 404, "conflict": 409, "time_limit": 410, "expired": 410}.get(
+            str(exc), 422
+        )
         return JSONResponse({"detail": str(exc)}, status_code=status)
 
     @app.exception_handler(DatabaseError)
@@ -207,6 +210,7 @@ def create_app(
                 body.prompt,
                 mode,
                 max_tool_calls=body.max_tool_calls,
+                limits=body.limits,
                 required_reads=[item.model_dump() for item in body.required_reads],
             )
         }

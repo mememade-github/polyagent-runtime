@@ -2,7 +2,7 @@
 
 ## What survives a worker restart
 
-A session belongs to a tenant and a user. The API resolves both from the bearer credential and issues session and run IDs. A request key is unique inside a session. Retrying the same key with the same prompt, mode, tool limit and ordered list of required reads returns the first run ID. Changing any of them conflicts. A partial unique index admits one active run per session.
+A session belongs to a tenant and a user. The API resolves both from the bearer credential and issues session and run IDs. A request key is unique inside a session. Retrying the same key with the same prompt, mode, limits and ordered list of required reads returns the first run ID. Changing any of them conflicts. A partial unique index admits one active run per session.
 
 The `runs` table is the queue. A worker claims only runs submitted in its own mode; runs of another mode stay queued. When a worker claims a job it locks the row, increments the generation, sets a 120-second lease and appends `run.claimed`. The input and any approved call come from recorded events. The worker checks its lease again after loading history. State changes and events share a PostgreSQL transaction. Appending compares the session cursor with the latest event and increments it for the next insert. Events are ordered **within a session**. A subscriber to a single run can therefore see gaps.
 
@@ -14,6 +14,7 @@ stateDiagram-v2
     running --> awaiting_approval : propose read
     awaiting_approval --> queued : grant
     awaiting_approval --> cancelled : reject or expire
+    awaiting_approval --> failed : deadline or late usage over budget
     queued --> cancelled : cancel
     awaiting_approval --> cancelled : cancel
     running --> cancelled : cancel
@@ -21,7 +22,7 @@ stateDiagram-v2
     running --> succeeded : result
 ```
 
-A cancellation invalidates future writes by the worker. An HTTP call already in progress can still finish. Losing the connection after a model request can lead to another generation on reclaim. A durable tool receipt lets a later worker reuse a completed document read. This says nothing about repeating a payment, deletion or other external write. These tools are unavailable.
+A cancellation prevents the worker from advancing the run. It can still settle an earlier model request. An HTTP call already in progress can still finish. Losing the connection after a model request can lead to another generation on reclaim. A durable tool receipt lets a later worker reuse a completed document read. This says nothing about repeating a payment, deletion or other external write. These tools are unavailable.
 
 ## Where a read pauses
 
@@ -35,7 +36,7 @@ A fresh worker reconstructs the proposed call using the recorded ID, without ask
 
 An agent run allows one read by default. The caller may set `max_tool_calls` to an integer from 1 through 8. This ceiling bounds the number of approvals and receipts a worker has to load on each claim. It does not guarantee that every result will fit in context. With capacity remaining, the model can answer or propose one more read. Even the same path and version require a fresh call ID and grant. The runtime checks the approval ID as well as the digest. The step number orders requests within the run. A unique constraint binds each decision to an approval and each receipt to both an approval and a call. Rejection or a late decision cancels the run and retains earlier receipts. A grant that expires before first use fails the run.
 
-After the last permitted read, the model must answer without a call. A call fails the run with `unexpected_tool_call`. If a worker stops before recording a proposal, a new claim may ask again. After a receipt, recovery reuses the original result even if the current revision has changed. Each proposal allows up to three model requests per claim. The final answer after the limit takes one. There is no cumulative request cap across lost claims.
+After the last permitted read, the model must answer without a call. A call fails the run with `unexpected_tool_call`. If a worker stops before recording a proposal, a new claim may ask again. After a receipt, recovery reuses the original result even if the current revision has changed. Each proposal allows up to three model requests per claim. The final answer after the limit takes one. All these attempts draw on the [same run allowance](#model-attempts-and-limits), even if a worker disappears.
 
 ### What a successful answer establishes
 
@@ -51,9 +52,19 @@ For these bounded workflows the session events supply the input, decision, tool 
 
 The SDK owns the agent loop. The runtime excludes built-in filesystem tools and the general-purpose subagent, and rejects unexpected tool bindings. There is no shell backend. In `demo` mode the scripted model returns a read result as its answer. In `agent` mode the document reaches the model as a tool message, and the system prompt tells it to treat document contents as untrusted data. A model never writes memory. The API accepts direct user edits, checks common secret patterns and appends an immutable version with the content hash and policy. The owner scope is its only attribution. This limited pattern check cannot identify every secret. The path is a database key under `/memories/`. It never resolves on the host.
 
-A prompt has at most 4,096 characters. `local` and `agent` runs take up to three successful earlier turns of their own mode from the same session. The oldest whole pairs are removed until the history and prompt fit 16,000 characters in `local` mode, or 7,680 in `agent` mode before accounting for earlier exchanges in the same run. Each such exchange reduces the space for earlier turns. The prompt and the current run’s exchanges remain intact. If these exceed the ceiling the worker fails with `context_limit` before sending. Each assembled request has a 16,384-character ceiling. A `local` worker sends one request per claim with a maximum of 512 output tokens. An `agent` request allows 1,024 output tokens. Every request rejects a reply over 8,192 characters and a reported total over 8,192 tokens. Usage can be unknown. A reported total is checked after inference. Context size in tokens depends on the selected model. There is no prepaid budget or aggregate cost limit.
+A prompt has at most 4,096 characters. `local` and `agent` runs take up to three successful earlier turns of their own mode from the same session. The oldest whole pairs are removed until the history and prompt fit 16,000 characters in `local` mode, or 7,680 in `agent` mode before accounting for earlier exchanges in the same run. Each such exchange reduces the space for earlier turns. The prompt and the current run’s exchanges remain intact. If these exceed the ceiling the worker fails with `context_limit` before sending. Each assembled request has a 16,384-character ceiling. A `local` worker sends one request per claim with a maximum of 512 output tokens. An `agent` request allows 1,024 output tokens. Every request rejects a reply over 8,192 characters and a reported total over 8,192 tokens. Usage can be unknown. A reported total is checked after inference. Context size in tokens depends on the selected model. The runtime accounts for token totals. It cannot enforce provider charges.
+
+### Model attempts and limits
+
+A run has a database deadline and cumulative model request and token limits. The clock starts on the first claim and includes time spent waiting for approval. The worker checks time with the run locked, including before and after a leased write. A delayed response can still cost tokens. A late write rolls back. A waiting run can time out on the next decision or worker poll. If the approval expired first, its earlier expiry governs the decision.
+
+Before each model request the worker reserves a turn and 8,192 tokens, the maximum reported total it accepts for a response. A second transaction checks the lease, deadline, remaining allocation and unused attempt immediately before dispatch. An authorization to send cannot be reused. It does not prove that the provider received the request. The bound governs admission. The upstream can still report a larger total. A report settles that attempt even after cancellation or worker replacement. An interruption or a missing count leaves the reservation charged against the run. The record distinguishes an outstanding attempt from a completed attempt with no count.
+
+A final request may use the exact remaining allowance. A model-proposed read needs room for the next model request, both when requesting approval and before reading. During review no new attempt can start. A late settlement rechecks the remaining allowance under the same lock as a decision and ends an unaffordable wait immediately. If the next reservation cannot fit or time has run out, the worker records `limit.exceeded` and `run.failed` together. The timer can also fail a waiting run. An in-flight model request is subject to its separate transport timeout. There is no signal to stop upstream computation. The [run status](REFERENCE.md#http-example) reports usage across claims. This accounting covers calls made by workers with the attempt ledger. There is no reconstruction of prior deployments' charges, shared budget across child agents or billing reconciliation.
 
 Each of `approval.requested`, `run.succeeded` and `run.failed` records `usage` for its own claim. The proposal includes correction attempts. A later proposal includes only its own attempts. A final event covers only the current claim. A worker adds the valid token counts it receives, including those reported for truncated replies or calls it cannot store for approval. If only some requests report a count, the event marks the subtotal with `usage_partial: true`. If none do, `usage` is null. Claims that lose their lease or stop before committing the event leave no such record. These values cannot establish the total cost of a recovered run.
+
+### Model route
 
 The runtime reaches a model only through a keyed LiteLLM proxy and one configured alias. A worker refuses to start against an endpoint that answers without the key ([gateway rules](REFERENCE.md#model-gateway)). Each request streams Chat Completions with usage requested. A valid response needs one choice with text, or on a proposal one tool call, a normal stop and the final stream marker. The proxy strips the report that the inference service appends and leaves an empty envelope before a matching usage chunk. The [parser](src/polyagent_runtime/gateway.py) distinguishes that case from an interrupted response. No automatic fallback or retry is selected.
 

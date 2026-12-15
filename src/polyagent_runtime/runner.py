@@ -9,10 +9,32 @@ from pydantic import ValidationError
 
 from .gateway import Gateway, GatewayError
 from .harness import Usage, invoke
-from .storage import MODES, StorageError, Store
+from .storage import MODES, LimitExceeded, StorageError, Store
 from .telemetry import span
 
 logger = logging.getLogger(__name__)
+
+
+class _RunGateway:
+    """Account each outbound request, including a correction or an interrupted stream."""
+
+    def __init__(self, gateway, store, run, generation):
+        self.gateway, self.store = gateway, store
+        self.run, self.generation = run, generation
+
+    def complete(self, *args, **kwargs):
+        ordinal = self.store.reserve(self.run, self.generation)
+        self.store.dispatch(self.run, self.generation, ordinal)
+        tokens = None
+        try:
+            response = self.gateway.complete(*args, **kwargs)
+            tokens = response.usage_total
+            return response
+        except GatewayError as exc:
+            tokens = exc.usage
+            raise
+        finally:
+            self.store.settle(self.run, self.generation, ordinal, tokens)
 
 
 class Worker:
@@ -50,7 +72,10 @@ class Worker:
             ):
                 history = self.store.history(job["owner"], job["session_id"], self.mode)
                 renew()
-                response, _, attempts = invoke(job, history, self.gateway, read, renew, usage=usage)
+                gateway = (
+                    _RunGateway(self.gateway, self.store, run, generation) if self.gateway else None
+                )
+                response, _, attempts = invoke(job, history, gateway, read, renew, usage=usage)
                 if isinstance(response, dict):
                     self.store.request_approval(
                         run,
@@ -65,6 +90,8 @@ class Worker:
                     self.store.finish(
                         run, generation, response, usage.total, usage_partial=usage.partial
                     )
+        except LimitExceeded:
+            return True
         except DatabaseError:
             # A lost acknowledgement may follow a commit. Reclaim via the log.
             raise

@@ -7,7 +7,7 @@
 
 Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
 
-The CLI has four commands. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals. A timer can run late while the worker is busy.
+The CLI has four commands. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
 
 ### Persistent database
 
@@ -22,7 +22,7 @@ export PGPASSWORD="$POSTGRES_PASSWORD"
 export DATABASE_URL='host=127.0.0.1 port=55432 dbname=runtime user=postgres'
 ```
 
-For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event and restores waiting deadlines from the latest approval. For a database that limits approvals to one per run, review the [upgrade procedure](#upgrading-a-single-step-database). Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
+For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. Attempts before this upgrade have no entry in `model_attempts`. Reconcile outstanding work before restarting. The first new claim starts a deadline for an existing run without one. The migration fills `runs.mode` from each recorded `run.queued` event and restores waiting deadlines from the latest approval. For a database that limits approvals to one per run, review the [upgrade procedure](#upgrading-a-single-step-database). Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
 
 Initialize or migrate the schema using the owner connection.
 
@@ -62,7 +62,7 @@ pg_dump -Fc --schema=polyagent --data-only -f runtime-data.dump 'service=runtime
 pg_restore --exit-on-error --single-transaction --data-only -d 'service=runtime_target' runtime-data.dump
 ```
 
-Run the new migration again on the target. Before switching all clients and workers together, compare the five tables and confirm that the same pending approval ID, digest, call and expiry appear as step one. Legacy requests keep the one-read limit. Expiry time continues to run during the transfer. Only resume the source if the target has never taken work or all subsequent effects have been reconciled. Protect the data dump as session content.
+Run the new migration again on the target. Before switching all clients and workers together, compare the transferred tables and confirm that the same pending approval ID, digest, call and expiry appear as step one. Legacy requests keep the one-read limit. Expiry time continues to run during the transfer. Only resume the source if the target has never taken work or all subsequent effects have been reconciled. Protect the data dump as session content.
 
 ### Identities and startup
 
@@ -115,6 +115,16 @@ runtime_request "$base/runs/$rid/events"
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+A run accepts an optional `limits` object. The service defaults below also set the maximum values for this single-host release. Use positive integers. Any omitted field takes its default. The same request key requires the same effective limits.
+
+| Field | Default | Rule |
+| --- | ---: | --- |
+| `requests` | 32 | Count each model attempt, including corrections and recovery. The ceiling accommodates three attempts for each of eight proposals, a final answer and retries after worker loss. |
+| `tokens` | 262144 | Reserve 8,192 per attempt. A smaller remaining balance cannot start another attempt. The total includes input and output. |
+| `seconds` | 3600 | Elapsed database time from first claim, including review. A busy worker can observe the deadline late. |
+
+`GET /runs/{id}` returns the effective `limits`, the `deadline` once set and `model_usage`. Its `requests` count includes all reservations. A null `reported_tokens` means no measurement. Inspect `reserved_tokens`, `pending` attempts and completed but `unreported` attempts before interpreting a subtotal. Failures carry `request_limit`, `token_limit` or `time_limit`. The [attempt rules](ARCHITECTURE.md#model-attempts-and-limits) explain how lost responses are handled.
 
 To require both reads in a compatible agent run, submit this body.
 

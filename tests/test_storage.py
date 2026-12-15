@@ -10,7 +10,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from polyagent_runtime.storage import StorageError, Store, _binding
+from polyagent_runtime.storage import Limits, StorageError, Store, _binding
 
 PATH = "/memories/note.txt"
 CALL = {"id": "call", "name": "read_document", "path": PATH, "version": 1, "policy": "read-v1"}
@@ -544,3 +544,165 @@ def test_worker_cannot_forge_an_early_expiry_or_a_grant(store, owner):
     ):
         db.execute("UPDATE runs SET status='cancelled' WHERE id=%s", (run,))
     assert store.get_run(owner, run)["status"] == "awaiting_approval"
+
+
+def test_outstanding_model_reservation_survives_reclaim_and_settles_once(store, owner):
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "k", "q", "local", limits=Limits(tokens=8192))
+    first = store.claim("first", 1, "local")
+    ordinal = store.reserve(run, first["generation"])
+    store.dispatch(run, first["generation"], ordinal)
+    with pytest.raises(StorageError, match="conflict"):
+        store.dispatch(run, first["generation"], ordinal)
+    time.sleep(1.05)
+    replacement = store.claim("second", 60, "local")
+    assert replacement["id"] == run
+    with pytest.raises(StorageError, match="token_limit"):
+        store.reserve(run, replacement["generation"])
+    state = store.get_run(owner, run)
+    assert state["model_usage"]["pending"] == 1 and state["model_usage"]["reserved_tokens"] == 8192
+    with pytest.raises(StorageError, match="conflict"):
+        store.settle(run, replacement["generation"], ordinal, 1)
+    assert state["status"] == "failed" and state["error"] == "token_limit"
+    store.settle(run, first["generation"], ordinal, 20)
+    with pytest.raises(StorageError, match="conflict"):
+        store.settle(run, first["generation"], ordinal, 500)
+    state = store.get_run(owner, run)
+    assert state["model_usage"] == {
+        "requests": 1,
+        "reported_tokens": 20,
+        "reserved_tokens": 0,
+        "pending": 0,
+        "unreported": 0,
+    }
+    assert state["status"] == "failed"
+    with store._transaction("api", (owner[0], "other")) as db:
+        assert db.execute("SELECT * FROM model_attempts WHERE run_id=%s", (run,)).fetchall() == []
+    with (
+        store._transaction("approver", owner) as db,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        db.execute("SELECT * FROM model_attempts")
+
+
+@pytest.mark.parametrize("late_decision", [True, False])
+def test_time_limit_also_covers_approval_wait(store, owner, late_decision):
+    store.put_memory(owner, PATH, "private", 0)
+    run = store.enqueue(
+        owner, store.create_session(owner), "k", "q", "agent", limits=Limits(seconds=1)
+    )
+    job = store.claim("first", 60, "agent")
+    store.request_approval(run, job["generation"], CALL, 60)
+    waiting = store.get_run(owner, run)
+    approval = waiting["approval"]
+    time.sleep(1.05)
+    if late_decision:
+        with pytest.raises(StorageError, match="time_limit"):
+            store.decide(owner, approval["id"], approval["digest"], True, "user")
+    else:
+        assert store.expire_one("timer", "agent")
+    assert not store.expire_one("other", "agent")
+    state = store.get_run(owner, run)
+    assert state["error"] == "time_limit" and state["deadline"] == waiting["deadline"]
+    assert [e["kind"] for e in store.events(owner, run)[-2:]] == ["limit.exceeded", "run.failed"]
+
+
+@pytest.mark.parametrize("dispatched", [True, False])
+def test_cancellation_between_reservation_and_settlement(store, owner, dispatched):
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "k", "q", "local")
+    generation = store.claim("first", 60, "local")["generation"]
+    ordinal = store.reserve(run, generation)
+    if dispatched:
+        store.dispatch(run, generation, ordinal)
+    store.cancel(owner, run)
+    with pytest.raises(StorageError, match="conflict"):
+        store.dispatch(run, generation, ordinal)
+    if dispatched:
+        store.settle(run, generation, ordinal, 10)
+    else:
+        with pytest.raises(StorageError, match="conflict"):
+            store.settle(run, generation, ordinal, 10)
+    state = store.get_run(owner, run)
+    assert state["status"] == "cancelled"
+    assert state["model_usage"]["reported_tokens"] == (10 if dispatched else None)
+    assert store.events(owner, run)[-1]["kind"] == "run.cancelled"
+
+
+def test_approver_cannot_fail_an_earlier_success_or_skip_the_limit_record(store, owner):
+    store.put_memory(owner, PATH, "private", 0)
+    for granted in [True, False]:
+        run = store.enqueue(
+            owner, store.create_session(owner), "key", "q", "agent", limits=Limits(seconds=2)
+        )
+        job = store.claim("proposer", 60, "agent")
+        store.request_approval(run, job["generation"], CALL, 60)
+        approval = store.get_run(owner, run)["approval"]
+        if granted:
+            store.decide(owner, approval["id"], approval["digest"], True, "reader")
+            job = store.claim("reader", 60, "agent")
+            store.execute_read(run, job["generation"], CALL)
+            store.finish(run, job["generation"], "ok", None)
+            completed = run
+    time.sleep(2.1)
+    with store._transaction("approver", owner) as db:
+        assert db.execute("UPDATE runs SET status='failed' WHERE id=%s", (completed,)).rowcount == 0
+    assert store.get_run(owner, completed)["status"] == "succeeded"
+    with (
+        store._transaction("approver", owner) as db,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        db.execute("UPDATE runs SET status='failed' WHERE id=%s", (run,))
+    assert store.get_run(owner, run)["status"] == "awaiting_approval"
+
+
+@pytest.mark.parametrize("kind", ["limit.exceeded", "run.failed"])
+def test_time_limit_cannot_commit_an_isolated_event(store, owner, kind):
+    store.put_memory(owner, PATH, "private", 0)
+    run = store.enqueue(
+        owner, store.create_session(owner), "k", "q", "agent", limits=Limits(seconds=1)
+    )
+    job = store.claim("worker", 60, "agent")
+    store.request_approval(run, job["generation"], CALL, 60)
+    time.sleep(1.05)
+    data = {"error": "time_limit"}
+    if kind == "run.failed":
+        data["usage"] = None
+    with pytest.raises(psycopg.errors.CheckViolation), store._transaction("approver", owner) as db:
+        row = db.execute("SELECT * FROM runs WHERE id=%s", (run,)).fetchone()
+        store._append(db, row, kind, data)
+    assert store.get_run(owner, run)["error"] is None
+    assert store.events(owner, run)[-1]["kind"] == "approval.requested"
+    assert store.expire_one("timer", "agent")
+    assert store.get_run(owner, run)["error"] == "time_limit"
+
+
+@pytest.mark.parametrize("late_tokens", [8192, 8195])
+def test_late_usage_cannot_leave_an_unaffordable_approval(store, owner, late_tokens):
+    store.put_memory(owner, PATH, "private", 0)
+    run = store.enqueue(
+        owner, store.create_session(owner), "task", "q", "agent", limits=Limits(tokens=16419)
+    )
+    old = store.claim("old", 1, "agent")["generation"]
+    previous = store.reserve(run, old)
+    store.dispatch(run, old, previous)
+    time.sleep(1.05)
+    current = store.claim("replacement", 60, "agent")["generation"]
+    new = store.reserve(run, current)
+    store.dispatch(run, current, new)
+    store.settle(run, current, new, 35)
+    store.request_approval(run, current, CALL, 60, attempts=1, usage=35)
+    pending = store.get_run(owner, run)["approval"]
+    store.settle(run, old, previous, late_tokens)
+    args = (owner, pending["id"], pending["digest"], True, "reader")
+    if late_tokens == 8192:
+        store.decide(*args)
+        assert store.get_run(owner, run)["status"] == "queued"
+    else:
+        with pytest.raises(StorageError, match="conflict"):
+            store.decide(*args)
+        state = store.get_run(owner, run)
+        assert state["status"] == "failed" and state["error"] == "token_limit"
+        events = [e["kind"] for e in store.events(owner, run)]
+        assert events[-2:] == ["limit.exceeded", "run.failed"]
+        assert "approval.granted" not in events
