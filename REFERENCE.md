@@ -66,7 +66,7 @@ Run the new migration again on the target. Before switching all clients and work
 
 ### Identities and startup
 
-The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user, a required `id` and optional boolean `approve` and [`preview_only`](#terminal-service-previews) flags. Enabling both flags for one credential prevents startup. Use a distinct ID for each credential of the same tenant and user. The server rejects missing or duplicate IDs within that scope and IDs equal to configured tokens. Tenant, user and `id` take 1–64 letters, digits, underscores, dots or hyphens. An approval-enabled identity can decide requests in its own tenant and user scope, and the decision event records its `id`, never the token. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
+The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user, a required `id` and optional boolean `approve`, [`revise`](#correct-a-pending-proposal) and [`preview_only`](#terminal-service-previews) flags. A preview-only credential with either other flag prevents startup. Use a distinct ID for each credential of the same tenant and user. The server rejects missing or duplicate IDs within that scope and IDs equal to configured tokens. Tenant, user and `id` take 1–64 letters, digits, underscores, dots or hyphens. An approval-enabled identity can decide requests in its own tenant and user scope, and the decision event records its `id`, never the token. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
 
 ```sh
 export RUNTIME_TOKEN="$(openssl rand -hex 32)"
@@ -125,7 +125,19 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/pause` | [Request a pause](#pause-and-resume) under a fresh ID. |
 | `POST /runs/{id}/resume` | Resume the confirmed pause with that ID. |
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 202 with the jobs URL in `Location` while guest release is pending, otherwise 204. |
+| `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+### Correct a pending proposal
+
+Upgrade the [database and all services](#persistent-database) together. Older workers cannot interpret a correction. The migration builds `proposal_call`, `proposal_id` and `review_outcome` before retiring `requested_call`, `requested_id` and `decided_id` in the same transaction.
+
+Set `"revise":true` for a credential allowed to edit arguments. It defaults to false. Grant `approve` separately. A credential with both flags can edit and then decide its own proposal. To separate duties, give those flags to distinct credentials and keep them separate across restarts.
+
+1. In `agent` mode, wait for `awaiting_approval`. Inspect the call, effect, policy and expiry in `GET /runs/{id}`. A [pause](#pause-and-resume) blocks corrections as well as decisions.
+2. Send the old digest and a complete replacement argument object to `POST /approvals/{approval_id}/revise`. For example, when correcting a `run_command` file name, send `{"digest":"<current digest>","args":{"argv":["python","calculate.py"]}}`. Use the same tool. For a document read, supply both `path` and `version`. A correction cannot change the original task requirements.
+3. A 201 response gives a new proposal at the same step. The old proposal can no longer be granted. The original review expiry and run deadline still apply. Retry the identical request as the same editor after a lost response. It returns that correction even if a later action has superseded it. On conflict, reload the run before proceeding.
+4. Check the current approval ID, digest, new arguments and file changes. Send the [decision](#http-example) for that exact ID and digest. Rejecting it cancels the run. Only a grant allows a worker to take the revised call. Inspect `approval.revised`, the decision and the actual completion in the journal.
 
 ### Pause and resume
 

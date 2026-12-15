@@ -165,9 +165,15 @@ def _binding(run, call):
     return _digest([run["tenant_id"], run["user_id"], run["session_id"], run["id"], call])
 
 
+def _arguments(call):
+    if call["name"] == "read_document":
+        return {"path": call["path"], "version": call["version"]}
+    return call["args"]
+
+
 def _approval(db, run):
     request = db.execute(
-        """SELECT data FROM events WHERE run_id=%s AND kind='approval.requested'
+        """SELECT data FROM events WHERE run_id=%s AND kind IN ('approval.requested','approval.revised')
            ORDER BY seq DESC LIMIT 1""",
         (run["id"],),
     ).fetchone()
@@ -184,6 +190,7 @@ def _approval(db, run):
         "call": data["call"],
         "step": data.get("step", 1),
         "effect": data.get("effect", "read"),
+        **{k: data[k] for k in ("replaces", "by", "basis") if k in data},
         "expires_at": row["expires_at"].isoformat(),
     }
 
@@ -214,7 +221,7 @@ def _completed(db, run, *, excluding=None):
              AND g.data->>'id'=q.data->>'id' AND g.seq>q.seq
            JOIN events t ON t.run_id=q.run_id AND t.kind='tool.completed'
              AND t.data->>'approval_id'=q.data->>'id' AND t.seq>g.seq
-           WHERE q.run_id=%s AND q.kind='approval.requested'
+           WHERE q.run_id=%s AND q.kind IN ('approval.requested','approval.revised')
              AND q.data->>'id' IS DISTINCT FROM %s
            ORDER BY q.seq""",
         (run["id"], excluding),
@@ -463,6 +470,7 @@ class Store:
                     db.execute("SELECT * FROM guests LIMIT 0")
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
+                          AND to_regclass('polyagent.review_outcome') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
@@ -481,6 +489,7 @@ class Store:
                             AND has_table_privilege('workspace_revisions','INSERT')))
                           AND CASE WHEN current_user='polyagent_approver'
                               THEN has_table_privilege(to_regclass('previews'),'INSERT')
+                                  AND has_table_privilege('approvals','INSERT')
                               ELSE has_table_privilege(to_regclass('previews'),'SELECT')
                                   AND has_column_privilege(to_regclass('previews'),'body','UPDATE')
                               END
@@ -1012,7 +1021,7 @@ class Store:
                    FROM guests g JOIN runs r ON r.id=g.run_id
                    JOIN events s ON s.run_id=g.run_id AND s.kind='tool.started'
                        AND s.data->>'call_id'=g.call_id
-                   JOIN events q ON q.run_id=g.run_id AND q.kind='approval.requested'
+                   JOIN events q ON q.run_id=g.run_id AND q.kind IN ('approval.requested','approval.revised')
                        AND q.data->>'id'=s.data->>'approval_id'
                    LEFT JOIN events t ON t.run_id=g.run_id AND t.kind='terminal.ready'
                        AND t.data->>'call_id'=g.call_id AND t.generation=s.generation
@@ -1424,7 +1433,7 @@ class Store:
             if previous:
                 _require(_receipt(db, run, previous), "conflict")
                 replay = db.execute(
-                    """SELECT 1 FROM events WHERE run_id=%s AND kind='approval.requested'
+                    """SELECT 1 FROM events WHERE run_id=%s AND kind IN ('approval.requested','approval.revised')
                        AND data->'call'->>'id'=%s""",
                     (run_id, call["id"]),
                 ).fetchone()
@@ -1470,6 +1479,83 @@ class Store:
             )
             if request := _pause(db, run):
                 self._confirm_pause(db, {**run, "status": "awaiting_approval"}, request)
+
+    def revise(self, owner, approval_id, digest, args, by):
+        """Supersede one pending proposal. Neither grant it nor renew its deadline."""
+        _require(isinstance(args, dict) and _text(by))
+        with self._transaction("api", owner) as db:
+            row = db.execute(
+                "SELECT run_id,digest FROM approvals WHERE id=%s", (approval_id,)
+            ).fetchone()
+            _require(row, "not_found")
+            _require(row["digest"] == digest, "conflict")
+            run = _run(db, row["run_id"])
+            saved = db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='approval.revised'
+                AND data->>'replaces'=%s""",
+                (run["id"], approval_id),
+            ).fetchone()
+            if saved:
+                revision = saved["data"]
+                _require(
+                    revision["by"] == by and _digest(_arguments(revision["call"])) == _digest(args),
+                    "conflict",
+                )
+                return revision
+
+            _require(
+                run["mode"] == "agent"
+                and run["status"] == "awaiting_approval"
+                and not _pause(db, run),
+                "conflict",
+            )
+            current = _approval(db, run)
+            _require(current and current["id"] == approval_id, "conflict")
+            _require(_time_remaining(db, run), "time_limit")
+            _require(not _expired(db, current), "expired")
+            _capacity(db, run)
+            old = current["call"]
+            _require(_arguments(old) != args, "unchanged")
+            call = {"id": str(uuid4()), "name": old["name"], "policy": old["policy"]}
+            if old["name"] == "read_document":
+                _require(old["policy"] == self.policy, "conflict")
+                _require(set(args) == {"path", "version"}, "invalid_arguments")
+                _duration(args["version"])
+                _require(_document(db, old["path"])["version"] == old["version"], "conflict")
+                _require(_document(db, args["path"])["version"] == args["version"], "conflict")
+                call.update(args)
+            else:
+                _require(
+                    old["name"] in ws.TOOLS and old["image"] == self.workspace_image, "conflict"
+                )
+                call, _, _ = self._workspace_target(db, run, {**call, "args": args})
+                _require(
+                    call["workspace_sha256"] == old["workspace_sha256"]
+                    and call["version"] == old["version"],
+                    "conflict",
+                )
+            db.execute("SET LOCAL ROLE polyagent_approver")
+            new = db.execute(
+                """INSERT INTO approvals(run_id,session_id,tenant_id,user_id,digest,expires_at)
+                   SELECT run_id,session_id,tenant_id,user_id,%s,expires_at FROM approvals
+                   WHERE id=%s AND expires_at>clock_timestamp() RETURNING id,digest""",
+                (_binding(run, call), approval_id),
+            ).fetchone()
+            _require(new, "expired")
+            revision = {
+                **new,
+                "call": call,
+                "effect": current["effect"],
+                "step": current["step"],
+                "expires_at": current["expires_at"],
+                "replaces": approval_id,
+                "by": by,
+                "basis": "revise_flag",
+            }
+            self._append(db, {**run, "worker": by}, "approval.revised", revision)
+            _require(_time_remaining(db, run), "time_limit")
+            _require(not _expired(db, current), "expired")
+            return revision
 
     def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool, by: str) -> None:
         """Record the decision, the deciding credential and the permission it relied on."""

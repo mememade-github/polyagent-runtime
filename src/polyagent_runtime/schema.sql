@@ -78,12 +78,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS run_event ON events (run_id, kind)
     WHERE kind IN ('run.queued','run.succeeded','run.failed','run.cancelled');
 CREATE UNIQUE INDEX IF NOT EXISTS requested_step ON events
     (run_id, (coalesce((data->>'step')::integer, 1))) WHERE kind='approval.requested';
-CREATE UNIQUE INDEX IF NOT EXISTS requested_call ON events
-    (run_id, (data->'call'->>'id')) WHERE kind='approval.requested';
-CREATE UNIQUE INDEX IF NOT EXISTS requested_id ON events
-    (run_id, (data->>'id')) WHERE kind='approval.requested';
-CREATE UNIQUE INDEX IF NOT EXISTS decided_id ON events (run_id, (data->>'id'))
-    WHERE kind IN ('approval.granted','approval.rejected','approval.expired');
+-- A correction consumes the old decision slot and proposes a new call in
+-- the same step. A stale grant must conflict even from an older client.
+CREATE UNIQUE INDEX IF NOT EXISTS review_outcome ON events (
+    run_id, (CASE WHEN kind='approval.revised' THEN data->>'replaces' ELSE data->>'id' END)
+) WHERE kind IN ('approval.revised','approval.granted','approval.rejected','approval.expired');
+CREATE UNIQUE INDEX IF NOT EXISTS proposal_call ON events (run_id, (data->'call'->>'id'))
+    WHERE kind IN ('approval.requested','approval.revised');
+CREATE UNIQUE INDEX IF NOT EXISTS proposal_id ON events (run_id, (data->>'id'))
+    WHERE kind IN ('approval.requested','approval.revised');
+-- The three replacements cover the existing request and decision rows.
+DROP INDEX IF EXISTS polyagent.requested_call;
+DROP INDEX IF EXISTS polyagent.requested_id;
+DROP INDEX IF EXISTS polyagent.decided_id;
 CREATE UNIQUE INDEX IF NOT EXISTS completed_id ON events (run_id, (data->>'approval_id'))
     WHERE kind='tool.completed';
 CREATE UNIQUE INDEX IF NOT EXISTS completed_call ON events (run_id, (data->>'call_id'))
@@ -130,7 +137,7 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS approval_until timestamptz;
 ALTER TABLE approvals NO FORCE ROW LEVEL SECURITY;
 UPDATE runs r SET approval_until=(
     SELECT a.expires_at FROM events e JOIN approvals a ON a.id=e.data->>'id' AND a.run_id=e.run_id
-    WHERE e.run_id=r.id AND e.kind='approval.requested' ORDER BY e.seq DESC LIMIT 1
+    WHERE e.run_id=r.id AND e.kind IN ('approval.requested','approval.revised') ORDER BY e.seq DESC LIMIT 1
 ) WHERE status='awaiting_approval' AND approval_until IS NULL;
 CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
     WHERE status='awaiting_approval';
@@ -368,6 +375,15 @@ BEGIN
         EXCEPTION WHEN duplicate_object THEN NULL;
         END;
     END LOOP;
+    BEGIN
+        CREATE POLICY pending_revision ON approvals AS RESTRICTIVE FOR INSERT TO polyagent_approver
+            WITH CHECK (EXISTS (
+                SELECT FROM runs r WHERE r.id=approvals.run_id AND r.mode='agent'
+                   AND r.status='awaiting_approval' AND r.approval_until=approvals.expires_at
+                   AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=r.id AND p.resumed_at IS NULL)
+            ));
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
     -- A trusted worker discovers tenant/user via the queue, then binds the
     -- transaction to that owner before accessing any session data.
     BEGIN
@@ -376,7 +392,7 @@ BEGIN
     END;
     BEGIN
         CREATE POLICY approval_view ON events AS RESTRICTIVE FOR SELECT TO polyagent_approver
-            USING (kind IN ('approval.requested','approval.granted','approval.rejected','approval.expired'));
+            USING (kind IN ('approval.requested','approval.revised','approval.granted','approval.rejected','approval.expired'));
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
     BEGIN
@@ -396,7 +412,7 @@ END $$;
 
 -- Apply these changes to existing service roles as well as new installations.
 ALTER POLICY approval_view ON events USING (
-    kind IN ('approval.requested','approval.granted','approval.rejected','approval.expired','run.resumed')
+    kind IN ('approval.requested','approval.revised','approval.granted','approval.rejected','approval.expired','run.resumed')
     OR (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
     OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb
         AND actor=user_id));
@@ -423,7 +439,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
         WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read',
             'pause.requested', 'run.paused', 'run.resumed')
         WHEN 'polyagent_approver' THEN kind IN (
-            'preview.granted', 'preview.revoked', 'terminal.input', 'approval.granted', 'approval.rejected', 'approval.expired')
+            'preview.granted', 'preview.revoked', 'terminal.input', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
                     (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
                  OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))
@@ -458,7 +474,7 @@ GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;
-GRANT INSERT ON approvals TO polyagent_worker;
+GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;
 GRANT SELECT, INSERT, UPDATE(released_at,last_check) ON guests TO polyagent_worker;
 GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at) ON guests TO polyagent_api;
 GRANT SELECT, INSERT ON workspace_revisions TO polyagent_api, polyagent_worker;

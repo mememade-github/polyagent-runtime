@@ -342,13 +342,26 @@ def test_owner_without_superuser_migrates_and_fills_mode(store):
         who = (uuid4().hex, "sam")
         run = owner.enqueue(who, owner.create_session(who), "legacy", "hello", "local")
         with psycopg.connect(login) as db:
-            # A run queued before the mode column existed.
+            # A pre-mode schema also predates the policy that requires agent mode.
+            db.execute("DROP POLICY pending_revision ON polyagent.approvals")
             db.execute("ALTER TABLE polyagent.runs DROP COLUMN mode")
         owner.migrate()
         owner.migrate()
         owner.check(worker=True)
         assert not owner.claim("demo-worker", 60, "demo")
         assert owner.claim("local-worker", 60, "local")["id"] == run
+        # The upgrade must restore the policy, including for a waiting demo run.
+        _, waiting = pending_read(owner, who)
+        with (
+            owner._transaction("approver", who) as db,
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+        ):
+            db.execute(
+                """INSERT INTO approvals(run_id,session_id,tenant_id,user_id,digest,expires_at)
+                   SELECT run_id,session_id,tenant_id,user_id,digest,expires_at
+                   FROM approvals WHERE id=%s""",
+                (waiting["id"],),
+            )
         with psycopg.connect(login) as db:
             # Row security binds the owner again after the fill.
             assert db.execute("SELECT count(*) FROM polyagent.runs").fetchone() == (0,)
@@ -913,3 +926,107 @@ def test_pause_before_model_dispatch_preserves_the_reservation(store, owner):
             ]
             is None
         )
+
+
+def review_request(store, owner, ttl=60):
+    store.put_memory(owner, PATH, "first", 0)
+    store.put_memory(owner, "/memories/second.txt", "second", 0)
+    run = store.enqueue(owner, store.create_session(owner), "test", "read", "agent")
+    job = store.claim("agent", 60, "agent")
+    assert job["id"] == run
+    store.request_approval(run, job["generation"], CALL, ttl)
+    return run, store.get_run(owner, run)["approval"]
+
+
+def test_corrected_read_cannot_be_decided_using_an_earlier_proposal(store, owner):
+    run, a = review_request(store, owner)
+    args = {"path": "/memories/second.txt", "version": 1}
+    for bad in ({**args, "version": True}, {**args, "path": "/else.txt"}, {**args, "extra": 1}):
+        with pytest.raises(StorageError):
+            store.revise(owner, a["id"], a["digest"], bad, "first")
+    b = store.revise(owner, a["id"], a["digest"], args, "first")
+    c = store.revise(owner, b["id"], b["digest"], {**args, "path": PATH}, "second")
+    assert a["expires_at"] == b["expires_at"] == c["expires_at"]
+    assert a["step"] == b["step"] == c["step"] == 1
+    assert a["digest"] != c["digest"]
+    assert store.revise(owner, a["id"], a["digest"], args, "first") == b
+    for stale in (a, b):
+        with pytest.raises(StorageError, match="conflict"):
+            store.decide(owner, stale["id"], stale["digest"], True, "reader")
+    # Simulate an obsolete client that only understands the first request.
+    with (
+        pytest.raises(psycopg.errors.UniqueViolation),
+        store._transaction("approver", owner) as conn,
+    ):
+        row = conn.execute("SELECT * FROM runs WHERE id=%s", (run,)).fetchone()
+        store._append(conn, row, "approval.granted", {"id": a["id"], "digest": a["digest"]})
+    store.decide(owner, c["id"], c["digest"], True, "review")
+    job = store.claim("next", 60, "agent")
+    assert job["approved"] == c["call"]
+    with pytest.raises(StorageError, match="conflict"):
+        store.execute_read(run, job["generation"], a["call"])
+    assert store.execute_read(run, job["generation"], c["call"])["content"] == "first"
+    store.finish(run, job["generation"], "read", 0)
+    completed = store.get_run(owner, run)["reads"]["completed"]
+    assert len(completed) == 1 and completed[0]["approval_id"] == c["id"]
+
+
+def test_revised_read_retains_expiry_and_document_version(store, owner):
+    run, a = review_request(store, owner, ttl=2)
+    args = {"path": "/memories/second.txt", "version": 1}
+    b = store.revise(owner, a["id"], a["digest"], args, "editor")
+    store.put_memory(owner, args["path"], "rotated", 1)
+    with pytest.raises(StorageError, match="conflict"):
+        store.decide(owner, b["id"], b["digest"], True, "reader")
+    with pytest.raises(StorageError, match="conflict"):
+        store.revise(owner, b["id"], b["digest"], {**args, "version": 2}, "editor")
+    time.sleep(2.05)
+    with pytest.raises(StorageError, match="expired"):
+        store.revise(owner, b["id"], b["digest"], {**args, "path": PATH}, "editor")
+    assert store.expire_one("timer", "agent")
+    events = store.events(owner, run)
+    assert events[-1]["kind"] == "approval.expired" and events[-1]["data"]["id"] == b["id"]
+    assert store.get_run(owner, run)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("winner", ["editor", "reviewer"])
+def test_decision_races_revision_under_the_run_lock(store, owner, winner, monkeypatch):
+    from threading import Event
+
+    run, a = review_request(store, owner)
+    locked, started, release = Event(), Event(), Event()
+    append = store._append
+
+    def hold(db, row, kind, data):
+        if not locked.is_set() and kind in ("approval.revised", "approval.granted"):
+            locked.set()
+            assert release.wait(10)
+        append(db, row, kind, data)
+
+    monkeypatch.setattr(store, "_append", hold)
+
+    def submit(by):
+        if by != winner:
+            started.set()
+        if by == "reviewer":
+            return store.decide(owner, a["id"], a["digest"], True, by)
+        return store.revise(
+            owner, a["id"], a["digest"], {"path": "/memories/second.txt", "version": 1}, by
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(submit, winner)
+        assert locked.wait(10)
+        second = pool.submit(submit, "reviewer" if winner == "editor" else "editor")
+        assert started.wait(10)
+        release.set()
+        revised = first.result(timeout=10)
+        with pytest.raises(StorageError, match="conflict"):
+            second.result(timeout=10)
+    if revised:
+        assert not store.claim("premature", 60, "agent")
+        store.decide(owner, revised["id"], revised["digest"], True, "reviewer")
+    job = store.claim("executor", 60, "agent")
+    actual = store.execute_read(run, job["generation"], job["approved"])
+    assert actual["content"] == ("second" if winner == "editor" else "first")
+    assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1

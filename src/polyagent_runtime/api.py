@@ -69,6 +69,7 @@ class Principal(Input):
     tenant: str = Field(pattern=r"^[\w.-]{1,64}$")
     user: str = Field(pattern=r"^[\w.-]{1,64}$")
     approve: bool = False
+    revise: bool = False
     preview_only: bool = False
     # A configured name for the credential, recorded with decisions. Never the token.
     id: str = Field(pattern=r"^[\w.-]{1,64}$")
@@ -117,6 +118,11 @@ class Receipt(Input):
     event_id: str = Field(min_length=1, max_length=64)
 
 
+class Revision(Input):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    args: dict
+
+
 class Decision(Input):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     approve: bool
@@ -134,7 +140,7 @@ def create_app(
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
         not credentials
-        or any(p.approve and p.preview_only for p in principals)
+        or any((p.approve or p.revise) and p.preview_only for p in principals)
         or len(credentials) != len(principals)
         or len({(p.owner, p.id) for p in principals}) != len(principals)
         or any(p.id in credentials for p in principals)
@@ -400,6 +406,12 @@ def create_app(
         if store.cancel(caller.owner, str(run_id)):
             return Response(status_code=202, headers={"Location": f"/runs/{run_id}/jobs"})
         return Response(status_code=204)
+
+    @app.post("/approvals/{approval_id}/revise", status_code=201)
+    def revise(approval_id: UUID, body: Revision, caller: Caller):
+        if not caller.revise:
+            raise HTTPException(403, "revision_forbidden")
+        return store.revise(caller.owner, str(approval_id), body.digest, body.args, caller.id)
 
     @app.post("/approvals/{approval_id}/decision", status_code=204)
     def decide(approval_id: UUID, body: Decision, caller: Caller):

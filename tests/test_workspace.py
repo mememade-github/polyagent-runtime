@@ -1738,3 +1738,122 @@ def test_branch_paused_without_sharing_review_or_rolling_back_the_source(db):
         store._append(conn, row, "tool.completed", {"approval_id": "orphan", "call_id": "orphan"})
     with pytest.raises(StorageError, match="conflict"):
         store.branch_points(owner, run)
+
+
+def test_revised_patch_excludes_original_call_from_execution_and_model_history(db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, owner, sid = db
+    editor, approver, viewer, other = [
+        Principal(id=identity, tenant=owner[0], user=user, token=token_urlsafe(), **flags)
+        for identity, user, flags in (
+            ("editor", owner[1], {"revise": True}),
+            ("reviewer", owner[1], {"approve": True}),
+            ("viewer", owner[1], {}),
+            ("stranger", "another", {"revise": True}),
+        )
+    ]
+
+    def patch(value):
+        return {"changes": [change("replace", "a.py", "seed", value)]}
+
+    replies = [
+        scripted("workspace_read", {"path": "a.py", "offset": 0}),
+        scripted("workspace_patch", patch("original-token")),
+        text("done"),
+    ]
+    with FakeInference(KEY, replies=replies) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(
+            store, [editor, approver, viewer, other], gateway, mode="agent", embedded_worker=False
+        )
+        store.put_workspace(owner, sid, {"a.py": "seed"}, 0)
+        run = store.enqueue(owner, sid, "new", "edit", "agent", workspace=True, max_tool_calls=2)
+
+        def once():
+            fresh = Store(store.dsn, workspace_image=store.workspace_image)
+            return Worker(
+                fresh, gateway, "agent", executor=Executor(store.workspace_image, 991)
+            ).once()
+
+        def headers(p):
+            return {"Authorization": "Bearer " + p.token.get_secret_value()}
+
+        with TestClient(app) as api:
+
+            def decision(a, p=approver):
+                return api.post(
+                    "/approvals/" + a["id"] + "/decision",
+                    headers=headers(p),
+                    json={"digest": a["digest"], "approve": True},
+                )
+
+            def revise(a, args, p=editor):
+                return api.post(
+                    "/approvals/" + a["id"] + "/revise",
+                    headers=headers(p),
+                    json={"digest": a["digest"], "args": args},
+                )
+
+            assert once()
+            assert decision(store.get_run(owner, run)["approval"]).status_code == 204
+            assert once()
+            old = store.get_run(owner, run)
+            a = old["approval"]
+            assert a["step"] == 2 and a["call"]["args"] == patch("original-token")
+            for who, status in [(approver, 403), (viewer, 403), (other, 404)]:
+                assert revise(a, patch("mine"), who).status_code == status
+            for bad in (
+                {"argv": ["python"]},
+                patch("password=secret"),
+                {"changes": [change("create", "../outside", after="oops")]},
+                {"changes": [change("create", "AGENTS.md", after="oops")]},
+                patch("x" * 4097),
+                {"changes": []},
+                patch("original-token"),
+            ):
+                assert revise(a, bad).status_code == 422
+            assert revise({**a, "digest": "f" * 64}, patch("stale")).status_code == 409
+            assert store.get_run(owner, run) == old
+            tag = uuid4().hex
+            assert store.pause(owner, run, tag, "laptop") == "paused"
+            assert revise(a, patch("mine")).status_code == 409
+            store.resume(owner, run, tag, "laptop")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fs = [pool.submit(revise, a, patch(s)) for s in ("once-red", "once-blue")]
+                responses = [f.result() for f in fs]
+            assert sorted(r.status_code for r in responses) == [201, 409]
+            edited = next(r.json() for r in responses if r.status_code == 201)
+            b = store.get_run(owner, run)["approval"]
+            assert b == edited and b["step"] == 2 and b["expires_at"] == a["expires_at"]
+            assert (
+                b["id"] != a["id"]
+                and b["call"]["id"] != a["call"]["id"]
+                and b["digest"] != a["digest"]
+            )
+            assert b["replaces"] == a["id"] and b["by"] == editor.id
+            assert revise(a, b["call"]["args"]).json() == b
+            assert decision(a).status_code == 409
+            assert decision(b, editor).status_code == 403
+            assert not once() and store.workspace(owner, sid)["files"] == {"a.py": "seed"}
+            assert store.get_run(owner, run)["model_usage"] == old["model_usage"]
+            assert decision(b).status_code == 204
+            assert revise(b, patch("late")).status_code == 409
+            assert once()
+            selected = b["call"]["args"]["changes"][0]["after"]
+            assert store.workspace(owner, sid)["files"] == {"a.py": selected}
+            assert store.get_run(owner, run)["result"] == "done"
+            assert len(fake.requests) == 3
+            history = fake.requests[-1]["messages"]
+            assert "original-token" not in str(history)
+            (sent,) = history[-2]["tool_calls"]
+            assert sent["id"] == history[-1]["tool_call_id"] == b["call"]["id"]
+            assert sent["function"]["name"] == b["call"]["name"]
+            assert json.loads(sent["function"]["arguments"]) == b["call"]["args"]
+            events = store.events(owner, run)
+            receipts = [e["data"] for e in events if e["kind"] == "tool.completed"]
+            assert [r["step"] for r in receipts] == [1, 2]
+            assert (
+                receipts[1]["approval_id"] == b["id"] and receipts[1]["call_id"] == b["call"]["id"]
+            )
+            assert store.branch_points(owner, run)[-1]["digest"] == b["call"]["next_sha256"]
