@@ -3,7 +3,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
 
 # Only the guest gets the job files. There is no host file share or network card.
 WORKDIR /executor
-COPY guest.py init pack.py ./
+COPY guest.py preview.py init pack.py ./
 COPY wheelhouse/ wheelhouse/
 RUN python -E -s -B pack.py
 COPY boot.py ./

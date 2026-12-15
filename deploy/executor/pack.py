@@ -48,6 +48,7 @@ shutil.copytree(
         "site-packages", "__pycache__", "ensurepip", "idlelib", "tkinter", "_tkinter*.so"
     ),
 )
+install("preview.py", "usr/local/lib/python3.11/_guest_preview.py")
 dependencies = set()
 for exe in (Path("/usr/local/bin/python3.11"), *stdlib.glob("lib-dynload/*.so")):
     if not (guest / exe.relative_to("/")).is_file():

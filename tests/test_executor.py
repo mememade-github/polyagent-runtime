@@ -341,3 +341,115 @@ assert not any(b'old-pty-child' in f.read_bytes() for f in Path('/proc').glob('[
 with socket.socket() as s: s.bind(('',28080))
 """
     assert executor.run({"probe.py": probe}, ["python", "probe.py"])["code"] == 0
+
+
+def test_loopback_previews_recheck_foreground_listener_and_limit_each_read(executor):
+    # A child provides an unrelated service. The original PID later reuses
+    # its own port. Neither listener can take over an existing grant.
+    server = r"""import os, socket, time
+def listen(port):
+    s=socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('127.0.0.1',port))
+    s.listen()
+    return s
+if not os.fork():
+    child=listen(8021)
+    print("child",flush=True)
+    sock,_=child.accept()
+    print("unexpected child",flush=True)
+    time.sleep(60)
+    os._exit(1)
+s=listen(8020)
+print("started",flush=True)
+for n in range(9):
+    with s.accept()[0] as client:
+        raw=b''
+        while not raw.endswith(b'\r\n\r\n'):
+            chunk=client.recv(1024)
+            assert chunk
+            raw+=chunk
+        assert raw==b'GET / HTTP/1.0\r\nHost: 127.0.0.1:8020\r\nConnection: close\r\n\r\n'
+        body=('page '+str(n)+' 한').encode()
+        if n == 2: body=b'x'*2049
+        if n == 3:
+            client.sendall(b'HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8021/\r\n\r\n')
+            continue
+        if n == 4:
+            client.sendall(b'HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n')
+        if n == 5:
+            for _ in range(30):
+                try: client.sendall(b'x')
+                except OSError: break
+                time.sleep(.1)
+            continue
+        header=b'HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nSet-Cookie: a=b\r\n'
+        if n != 4: client.sendall(header)
+        else: client.sendall(header.split(b'\r\n',1)[1])
+        client.sendall(b'Content-Length: %d\r\n\r\n'%len(body)+body)
+    if n==7:
+        input()
+        s.close()
+        s=listen(8020)
+        print('replaced',flush=True)
+time.sleep(90)
+"""
+    controls = iter(
+        [
+            ("probe", 0, 8021),
+            ("probe", 1, 8022),
+            ("probe", 2, 8020),
+            ("preview", 2, 8020),
+            ("preview", 2, 8021),
+            ("probe", 5, 8020),
+            ("probe", 6, 8020),
+            ("probe", 7, 8020),
+            ("probe", 8, 8020),
+            ("probe", 9, 8020),
+            ("preview", 9, 8020),
+            ("write", 0, 0),
+            ("preview", 9, 8020),
+            ("probe", 13, 8020),
+            ("stop", 0, 0),
+        ]
+    )
+    replies = {}
+    counter = 0
+
+    def handle(frame):
+        nonlocal counter
+        assert "unexpected child" not in frame["stdout"]
+        if "started" not in frame["stdout"] or "child" not in frame["stdout"]:
+            return
+        if page := frame.get("preview"):
+            assert frame["ack"] is None
+            replies[page["id"]] = page
+        if counter == 12 and "replaced" not in frame["stdout"]:
+            return
+        action, grant, port = next(controls)
+        item = {"action": action, "id": counter}
+        counter += 1
+        if action == "write":
+            return {**item, "text": "\n"}
+        if action == "stop":
+            return item
+        return {**item, "port": port, "grant": grant}
+
+    result = executor.run(
+        {"web.py": server}, ["python", "-u", "web.py"], screen=(24, 80), handle=handle
+    )
+    assert result["status"] == "signalled" and "replaced" in result["stdout"], result
+    assert "preview" not in result and "page" not in str(result)
+    assert replies[3] == {"id": 3, "status": "ok", "text": "page 1 한"}
+    assert replies[10]["text"] == "page 7 한"
+    assert {i for i, r in replies.items() if r["status"] == "ready"} == {2, 9, 13}
+    assert {i for i, r in replies.items() if r["status"] == "unavailable"} == {
+        0,
+        1,
+        4,
+        5,
+        6,
+        7,
+        8,
+        12,
+    }

@@ -88,6 +88,11 @@ def interact(cmd, nonce):
     # controlling terminal after setsid and before executing the submitted program.
     if len(list(Path("/proc/self/task").iterdir())) != 1:
         raise RuntimeError("Expected a single-threaded supervisor")
+    from _guest_preview import Previews
+
+    subprocess.run(["/bin/busybox", "ip", "link", "set", "lo", "up"], check=True)
+    previews = Previews()
+    preview = None
     tty.setraw(0)
     master, slave = os.openpty()
     os.set_blocking(master, False)
@@ -166,12 +171,18 @@ def interact(cmd, nonce):
         for _ in range(16):
             if not collect():
                 break
-        print(nonce, json.dumps({"terminal": snapshot()}, ensure_ascii=True), flush=True)
+        frame = snapshot()
+        if preview is not None:
+            frame["preview"] = preview
+            preview = None
+        print(nonce, json.dumps({"terminal": frame}, ensure_ascii=True), flush=True)
         ack = None
         control = read_control()
         if time.monotonic() >= end:
             continue
-        if control:
+        if control and control["action"] in ("probe", "preview"):
+            preview = previews.respond(child, control, end)
+        elif control:
             ack = {"id": control["id"], "status": "applied"}
             try:
                 if child.poll() is not None:
