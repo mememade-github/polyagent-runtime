@@ -111,7 +111,78 @@ def browser_files(tree, args):
     return {name: tree[name] for name in names}
 
 
+class Interact(Arguments):
+    """Request one local action on a listed control in the immediately preceding observation.
+    Copy reference and target ID exactly. Supply value for fill, select or a navigation key,
+    else an empty string. Set expected to new accessibility text. Leave confirm empty unless
+    an exact confirmation message was authorized. Never enter credentials or submit forms."""
+
+    reference: str
+    target: str
+    verb: Literal["click", "fill", "select", "press", "scroll"]
+    value: str
+    expected: str
+    confirm: str
+
+
+class Element(Arguments):
+    id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
+    type: Literal["button", "text", "textarea", "select-one", "checkbox"]
+    bounds: list[int] = Field(min_length=4, max_length=4)
+
+
+def interaction(previous, command, args):
+    """Rebuild the guest request from the latest observation, never from caller-selected state."""
+    observed = command.get("observation", {})
+    if (
+        not args["reference"]
+        or command.get("reference") != args["reference"]
+        or command.get("status") != "observed"
+        or not observed.get("document")
+    ):
+        raise WorkspaceError("stale_observation")
+    targets = [item for item in observed["controls"] if item["id"] == args["target"]]
+    if len(targets) != 1:
+        raise WorkspaceError("invalid_control")
+    kind = targets[0]["type"]
+    verb, value = args["verb"], args["value"]
+    if (
+        not args["expected"].strip()
+        or len(args["expected"]) > 128
+        or len(args["confirm"]) > 128
+        or len(value) > 256
+        or (args["confirm"] and (verb != "click" or len(observed["frames"]) != 1))
+        or (verb in ("click", "scroll") and value)
+        or (verb == "click" and kind not in ("button", "checkbox"))
+        or (verb == "select" and kind != "select-one")
+        or (verb == "fill" and kind not in ("text", "textarea"))
+        or (
+            verb == "press"
+            and (
+                kind not in ("text", "textarea", "select-one")
+                or value not in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End")
+            )
+        )
+    ):
+        raise WorkspaceError("invalid_control")
+    return {
+        **previous["args"],
+        "action": {
+            **args,
+            "type": kind,
+            "bounds": targets[0]["bounds"],
+            "document": observed["document"],
+            "screen": command["screen_sha256"],
+            "observation_id": previous["id"],
+        },
+    }
+
+
 class Observation(Arguments):
+    document: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    controls: list[Element] | None = Field(default=None, max_length=8)
+    effect: Literal["stale", "matched", "unverified"] | None = None
+    dialog: Literal["none", "accepted", "dismissed", "multiple"] | None = None
     version: Literal["160.0.8195.19"]
     tabs: list[str] = Field(min_length=1, max_length=4)
     frames: list[str] = Field(min_length=1, max_length=12)
@@ -123,7 +194,7 @@ class Observation(Arguments):
     jpeg: str = Field(max_length=87384)
 
 
-def browser_receipt(command, args):
+def browser_receipt(command, args, call_id):
     """Project the untrusted reply onto the approved navigation. Keep pixels off the model wire."""
     result = {k: command[k] for k in ("input_sha256", "image", "status")}
     if command["status"] in ("timeout", "browser_error"):
@@ -147,7 +218,26 @@ def browser_receipt(command, args):
             or not screen.endswith(b"\xff\xd9")
         ):
             raise ValueError()
-        detail = page.model_dump(exclude={"jpeg"})
+        action = args.get("action")
+        if (page.document is None) != (page.controls is None):
+            raise ValueError()
+        if action is None:
+            if page.effect is not None or page.dialog is not None:
+                raise ValueError()
+            if page.controls:
+                result["reference"] = call_id
+        elif (
+            not page.document
+            or not page.effect
+            or (page.effect == "stale") != (page.dialog is None)
+            or page.effect == "matched"
+            and (
+                action["expected"] not in page.aria
+                or page.dialog != ("accepted" if action["confirm"] else "none")
+            )
+        ):
+            raise ValueError()
+        detail = page.model_dump(exclude={"jpeg"}, exclude_none=True)
         raw = json.dumps(detail, ensure_ascii=False)
         if "\\u0000" in raw or len(raw.encode()) > 16384 or len(raw) > 6550:
             raise ValueError()
@@ -308,6 +398,7 @@ TOOLS = {
     "run_command": Command,
     "open_terminal": Terminal,
     "workspace_browser": Browser,
+    "workspace_interact": Interact,
 }
 
 

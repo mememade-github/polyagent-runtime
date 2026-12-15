@@ -1151,6 +1151,7 @@ class Store:
         max_tool_calls: int = 1,
         workspace: bool = False,
         browser: bool = False,
+        browser_interactions: bool = False,
         allow_questions: bool = False,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
@@ -1180,6 +1181,10 @@ class Store:
                 self.browser and workspace and not planning and task is None, "browser_disabled"
             )
             request["browser"] = True
+        _require(type(browser_interactions) is bool)
+        if browser_interactions:
+            _require(browser and max_tool_calls >= 2, "browser_disabled")
+            request["browser_interactions"] = True
         if max_tool_calls != 1:
             _require(mode == "agent")
             request["max_tool_calls"] = max_tool_calls
@@ -1803,6 +1808,7 @@ class Store:
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
                 "browser": request.get("browser", False) and self.browser,
+                "browser_interactions": request.get("browser_interactions", False),
                 "check_commands": [c["argv"] for c in request.get("required_checks", [])],
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
@@ -1977,13 +1983,33 @@ class Store:
             if name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
-            elif name == "workspace_browser":
-                _require(
-                    self.browser and _event(db, run, "run.queued").get("browser"),
-                    "browser_disabled",
-                )
-                files = ws.browser_files(tree["files"], args)
-                bound["input_sha256"] = sha256(payload(files, None, browser=args)).hexdigest()
+            elif name in ("workspace_browser", "workspace_interact"):
+                request = _event(db, run, "run.queued")
+                _require(self.browser and request.get("browser"), "browser_disabled")
+                navigation = args
+                if name == "workspace_interact":
+                    _require(request.get("browser_interactions"), "browser_disabled")
+                    completed = _completed(db, run)
+                    _require(completed, "stale_observation")
+                    previous, receipt, _ = completed[-1]
+                    _require(
+                        previous["name"] == "workspace_browser"
+                        and all(
+                            previous[k] == bound[k]
+                            for k in ("version", "workspace_sha256", "image", "policy")
+                        ),
+                        "stale_observation",
+                    )
+                    command = receipt["result"]["command"]
+                    _require(
+                        command["input_sha256"] == previous["input_sha256"]
+                        and command["image"] == previous["image"],
+                        "conflict",
+                    )
+                    navigation = ws.interaction(previous, command, args)
+                    bound["browser"] = navigation
+                files = ws.browser_files(tree["files"], navigation)
+                bound["input_sha256"] = sha256(payload(files, None, browser=navigation)).hexdigest()
             elif name in ("run_command", "open_terminal"):
                 screen = (args["rows"], args["columns"]) if name == "open_terminal" else None
                 bound["input_sha256"] = sha256(
@@ -2065,6 +2091,7 @@ class Store:
                     "run_command": "execute",
                     "open_terminal": "interactive",
                     "workspace_browser": "browse",
+                    "workspace_interact": "interact",
                 }.get(call["name"], "read")
             row = db.execute(
                 """INSERT INTO approvals(run_id, session_id, tenant_id, user_id, digest, expires_at)
@@ -2292,7 +2319,10 @@ class Store:
                     snapshot = _snapshot(db, run["session_id"], body=False)
                     _require(
                         call["name"] in ws.TOOLS
-                        and (self.browser or call["name"] != "workspace_browser")
+                        and (
+                            self.browser
+                            or call["name"] not in ("workspace_browser", "workspace_interact")
+                        )
                         and call["policy"] == ws.POLICY
                         and self.workspace_image
                         and self.workspace_image == call["image"] == run["workspace_image"]
@@ -2820,7 +2850,7 @@ class Store:
                 "step": approved["step"],
             }
             result = {"version": call["version"]}
-            browsing = call["name"] == "workspace_browser"
+            browsing = call["name"] in ("workspace_browser", "workspace_interact")
             if not browsing and call["name"] not in ("run_command", "open_terminal"):
                 if updated is not None:
                     result["published"] = _publish(
@@ -2917,8 +2947,9 @@ class Store:
         interactive = call["name"] == "open_terminal"
         options = {}
         if browsing:
-            tree = ws.browser_files(tree, call["args"])
-            options = {"browser": call["args"]}
+            navigation = call.get("browser", call["args"])
+            tree = ws.browser_files(tree, navigation)
+            options = {"browser": navigation}
         if interactive:
             control, finish_terminal = self._terminal_handler(run_id, generation, call)
             options = {
@@ -2938,7 +2969,7 @@ class Store:
         )
         if browsing:
             try:
-                command = ws.browser_receipt(command, call["args"])
+                command = ws.browser_receipt(command, navigation, call["id"])
             except ws.WorkspaceError as exc:
                 raise StorageError(str(exc)) from None
         if any(ws.SECRET.search(command.get(key, "")) for key in ("stdout", "stderr")):

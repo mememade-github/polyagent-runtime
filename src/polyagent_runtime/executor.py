@@ -226,9 +226,7 @@ class Executor:
             raise ExecutionError("invalid_screen")
         data = payload(files, argv, screen=screen, browser=browser)
         try:
-            return self._launch(
-                data, before_start, check, handle, control_guard, browser is not None
-            )
+            return self._launch(data, before_start, check, handle, control_guard, browser)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -240,6 +238,8 @@ class Executor:
             raise ExecutionError("executor_unavailable") from None
 
     def _launch(self, data, before_start, check, handle, control_guard, browser):
+        interactions = browser is not None and "action" in browser
+        browser = browser is not None
         memory = 3072 if browser else 896
         tmpfs = "rw,noexec,nosuid,nodev,size=896m" if browser else TMPFS
         released = None
@@ -284,6 +284,8 @@ class Executor:
                 or cfg["Tmpfs"] != {"/tmp": tmpfs}
                 or browser
                 and spec["Config"]["Labels"].get("org.polyagent.browser") != "chromium-1259"
+                or interactions
+                and spec["Config"]["Labels"].get("org.polyagent.controls") != "1"
                 or cfg["PidMode"]
                 or cfg["IpcMode"] != "private"
                 or cfg["MemorySwap"] != memory << 20

@@ -404,7 +404,15 @@ def invoke(
             offered = [
                 t
                 for t in WORKSPACE_TOOLS
-                if job.get("browser") or t["function"]["name"] != "workspace_browser"
+                if (job.get("browser") or t["function"]["name"] != "workspace_browser")
+                and (
+                    t["function"]["name"] != "workspace_interact"
+                    or (
+                        job.get("browser_interactions")
+                        and approved
+                        and approved["name"] in ("workspace_browser", "workspace_interact")
+                    )
+                )
             ]
             if job.get("planning"):
                 offered = [t for t in offered if t["function"]["name"] in planning.OBSERVATIONS]

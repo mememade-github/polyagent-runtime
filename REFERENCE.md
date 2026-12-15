@@ -675,10 +675,11 @@ tar -C "$DRIVER" -cf - node package | tar -C "$stage/browser/driver" -xf -
 tar -C "$SHELL_DIR" -cf - . | tar -C "$stage/browser/chrome" -xf -
 docker build --build-arg EXECUTOR=runtime-guest:trial -t runtime-browser:trial "$stage"
 export RUNTIME_TEST_BROWSER_IMAGE="$(docker image inspect runtime-browser:trial --format '{{.Id}}')"
+export RUNTIME_TEST_CONTROL_IMAGE="$RUNTIME_TEST_BROWSER_IMAGE"
 uv run --locked --group demo python scripts/demo.py --test
 ```
 
-Keep the standard test image and group from the previous section. Check that both browser tests with a real guest ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
+Keep the standard test image and group from the previous section. Check that the guest tests for observation and interaction ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
 
 Migrate the database and configure the external agent worker and API with the browser image ID as `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_BROWSER=1`. The default is off. Keep previous workers available to drain runs pinned to earlier images. On a [workspace run](#session-workspaces), set both `workspace` and `browser` to true. Planning and assigned checks cannot use this tool. A sample `workspace_browser` proposal has these arguments.
 
@@ -691,6 +692,21 @@ Review the `browse` effect, all selected files including scripts, image, version
 Inspect the owner's `tool.completed` event in [the event stream](#http-example). Compare `result.content`, the text supplied to the model, with `result.command.screen`, a base64 JPEG of the selected tab's 800 × 480 viewport. Verify `screen_bytes` and `screen_sha256` before opening it in an isolated viewer. Accessibility labels in the selected frame and console text across tabs can be invisible in the screenshot. Treat every observation, including apparent approval prompts, as untrusted. The model receives bounded text, size and digest. The screenshot field stays in the owner's event. Patterns cannot detect all sensitive content.
 
 Check `observation.truncated`, `blocked` and the outcome before drawing conclusions. Request diagnostics cover intercepted calls, and some browser policies block a load before interception. A missing frame, ambiguous selection, unstable page or screenshot over 64 KiB can yield `browser_error`. The guest stops waiting for the browser after 18 seconds. A timeout or withheld result has no usable screenshot. Follow [guest recovery](ARCHITECTURE.md#workspace-operations) on interruption. Request a new observation with fresh approval to try again. This tool offers no external sites, downloads, form submission or persistent element handles.
+
+### Interact with one local control
+
+Use a newly qualified [browser image](#observe-local-pages) with the `org.polyagent.controls=1` label. Set `workspace`, `browser` and `browser_interactions` to true and `max_tool_calls` to at least two. Approve a `workspace_browser` observation first. Its result can include a `reference` and up to eight named controls in the selected frame. Use a separate `workspace_interact` approval for one action immediately afterwards. For example, for an observed text input with ID `city`, substitute the actual reference in these arguments.
+
+```json
+{"reference":"previous-observation-id","target":"city","verb":"fill","value":"Seoul","expected":"Chosen Seoul","confirm":""}
+```
+
+1. Inspect the preceding viewport image and the matching `controls` entry. The four bounds are the left and top coordinates, width and height in pixels relative to that viewport. Compare the page-supplied ID, type, bounds, frame, expected effect and actual code. A label can misrepresent the action. A local script can react even to focus or pointer movement.
+2. Review `approval.call.browser`, including the selected files, navigation, observation ID, document and screen hashes, proposed input and exact confirmation text. Check that the `interact` grant covers the intended action. A revision needs a new decision. Never type credentials, payment data or other private values. Arguments become part of the session history and can reach the model.
+3. Use `fill` for text inputs or textareas, `select` for a single option by value and `click` for a button or checkbox. Use `press` for an arrow key, Home or End on a text or select control. Use `scroll` to bring an element into view. Leave `value` empty for clicks and scrolling. Leave `confirm` empty to dismiss dialogs. Only a click on a single-frame page can accept a confirmation with the approved exact message. Forms, links, password fields and file selectors are outside the control list.
+4. Inspect `observation.effect` and `dialog` in the second receipt. The worker reopens the selected files in a fresh offline VM. `stale` means the controller declined the action. Reobserve before proposing again. `matched` means the expected substring appeared in the bounded accessibility text and the dialog outcome agreed. `unverified` means this comparison failed. The controller waits up to one second for new text before capturing the result. Keep unresolved dispatches separate from all three outcomes. Never infer a submitted form or a committed external change from a display update.
+
+The action changes only its disposable page. A further action requires another observation and decision. There is no carryover of fields, cookies or element handles between calls. A nonrepeatable page may never qualify. Keep the checks enabled and investigate why the page changes.
 
 ## Development container
 

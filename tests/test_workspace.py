@@ -2352,3 +2352,91 @@ def test_browser_receipt_and_model_projection(db):
     assert result["content"] == fake.requests[1]["messages"][-1]["content"]
     assert json.loads(result["content"])["command"]["observation"] == obs
     assert store.workspace(owner, sid)["files"] == SITE
+
+
+def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
+    image = os.getenv("RUNTIME_TEST_CONTROL_IMAGE")
+    if not image:
+        pytest.skip("Requires interactive browser KVM image")
+    executor = Executor(image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    original, owner, sid = db
+    store = Store(original.dsn, workspace_image=image, browser=True)
+    page = {
+        "panel.html": '<input type="text" id="city"><p id="result">Ready</p><script src="app.js"></script>',
+        "app.js": 'city.oninput = () => result.textContent = "Chosen " + city.value',
+    }
+    store.put_workspace(owner, sid, page, 0)
+    browse = {
+        "files": list(page),
+        "tab": 0,
+        "tabs": ["panel.html"],
+        "frame": "",
+        "visit": "",
+        "back": False,
+    }
+
+    def start(key, enabled=True):
+        return store.enqueue(
+            owner,
+            sid,
+            key,
+            "fill",
+            "agent",
+            max_tool_calls=2,
+            workspace=True,
+            browser=True,
+            browser_interactions=enabled,
+        )
+
+    run = start("first")
+    action = {
+        "target": "city",
+        "verb": "fill",
+        "value": "Seoul",
+        "expected": "Chosen Seoul",
+        "confirm": "",
+    }
+    with FakeInference(KEY, replies=[scripted("workspace_browser", browse)]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        worker = Worker(store, gateway, "agent", executor=executor)
+        assert worker.once()
+        assert "workspace_interact" not in str(fake.requests[0]["tools"])
+        view = store.get_run(owner, run)["approval"]
+        action["reference"] = view["call"]["id"]
+        store.decide(owner, view["id"], view["digest"], True, "reviewer")
+        fake.replies.extend([scripted("workspace_interact", action), text("done")])
+        assert worker.once()
+        state = store.get_run(owner, run)
+        assert state["status"] == "awaiting_approval", state.get("error")
+        assert "workspace_interact" in str(fake.requests[1]["tools"])
+        observed = json.loads(fake.requests[1]["messages"][-1]["content"])["command"]
+        assert observed["reference"] == action["reference"]
+        approval = state["approval"]
+        assert approval["effect"] == "interact"
+        target = approval["call"]["browser"]["action"]
+        assert target["screen"] == observed["screen_sha256"]
+        assert target["document"] == observed["observation"]["document"]
+        assert len(store.jobs(owner, run_id=run)["items"]) == 1
+        for field in ({"reference": "old"}, {"target": "missing"}, {"verb": "click", "value": ""}):
+            with pytest.raises(StorageError, match="stale_observation|invalid_control"):
+                store.revise(
+                    owner, approval["id"], approval["digest"], {**action, **field}, "editor"
+                )
+        store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+        assert worker.once()
+    assert store.get_run(owner, run)["status"] == "succeeded"
+    outcome = json.loads(fake.requests[-1]["messages"][-1]["content"])["command"]
+    assert "screen" not in outcome and "reference" not in outcome
+    assert outcome["observation"]["effect"] == "matched"
+    assert "Chosen Seoul" in outcome["observation"]["aria"]
+    assert store.workspace(owner, sid)["files"] == page
+    for enabled in (True, False):
+        other = start(str(enabled), enabled)
+        claim = store.claim("fresh", 60, "agent")
+        with pytest.raises(
+            StorageError, match="stale_observation" if enabled else "browser_disabled"
+        ):
+            store.request_approval(
+                other, claim["generation"], proposal("workspace_interact", action), 60
+            )
+        store.cancel(owner, other)
