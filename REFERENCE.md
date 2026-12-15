@@ -684,6 +684,8 @@ export RUNTIME_TEST_CONTROL_IMAGE="$RUNTIME_TEST_BROWSER_IMAGE"
 uv run --locked --group demo python scripts/demo.py --test
 ```
 
+Rebuild the browser image to include Nanum fonts for Korean. Verify the actual viewport before approving an action. If a glyph is missing, stop and qualify a new image. A font change can alter element bounds and pixels. Start a new observation and review it before interacting.
+
 Keep the standard test image and group from the previous section. Check that the guest tests for observation, interaction and form preparation ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
 
 Migrate the database and configure the external agent worker and API with the browser image ID as `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_BROWSER=1`. The default is off. Keep previous workers available to drain runs pinned to earlier images. On a [workspace run](#session-workspaces), set both `workspace` and `browser` to true. Planning and assigned checks cannot use this tool. A sample `workspace_browser` proposal has these arguments.

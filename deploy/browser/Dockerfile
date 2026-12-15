@@ -5,7 +5,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libx11-6 libxcomposite1 libxdamage1 \
     libxext6 libxfixes3 libxrandr2 libgbm1 libasound2t64 libcups2t64 libdbus-1-3 \
     libdrm2 libxkbcommon0 libexpat1 libpango-1.0-0 libcairo2 libatspi2.0-0 \
-    libfontconfig1 fonts-liberation && apt-get clean
+    libfontconfig1 fonts-liberation fonts-nanum && apt-get clean
 COPY browser /extension/browser/
 COPY pack.py browser-pack.py
 RUN python -I -B browser-pack.py
