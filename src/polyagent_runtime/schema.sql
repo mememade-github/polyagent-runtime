@@ -73,16 +73,6 @@ CREATE TABLE IF NOT EXISTS events (
     FOREIGN KEY (run_id, session_id, tenant_id, user_id)
         REFERENCES runs(id, session_id, tenant_id, user_id)
 );
--- The single-step schema cannot safely accept a second grant. Leave the
--- source database intact during a side-by-side upgrade (see REFERENCE.md).
-DO $$
-BEGIN
-    IF to_regclass('polyagent.one_per_run') IS NOT NULL
-       OR to_regclass('polyagent.approvals_run_id_key') IS NOT NULL THEN
-        RAISE EXCEPTION 'Single-step database: restore data into a fresh schema first';
-    END IF;
-END $$;
-
 -- A legacy request has no ordinal and represents step one.
 CREATE UNIQUE INDEX IF NOT EXISTS run_event ON events (run_id, kind)
     WHERE kind IN ('run.queued','run.succeeded','run.failed','run.cancelled');
@@ -123,6 +113,12 @@ CREATE TABLE IF NOT EXISTS approvals (
     FOREIGN KEY (run_id, session_id, tenant_id, user_id)
         REFERENCES runs(id, session_id, tenant_id, user_id)
 );
+
+-- The replacement indexes above must exist before retiring the two legacy
+-- restrictions. The migration transaction preserves all approvals and events
+-- and rolls both changes back together on any subsequent error.
+ALTER TABLE approvals DROP CONSTRAINT IF EXISTS approvals_run_id_key;
+DROP INDEX IF EXISTS polyagent.one_per_run;
 
 -- A direct user upload creates a new, independently addressable revision.
 CREATE TABLE IF NOT EXISTS memories (

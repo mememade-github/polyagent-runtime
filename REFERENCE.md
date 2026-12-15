@@ -22,7 +22,7 @@ export PGPASSWORD="$POSTGRES_PASSWORD"
 export DATABASE_URL='host=127.0.0.1 port=55432 dbname=runtime user=postgres'
 ```
 
-For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event. For an installation that limits approvals to one per run, follow the [separate database upgrade](#upgrading-a-single-step-database) first. Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
+For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event. For a database that limits approvals to one per run, review the [upgrade procedure](#upgrading-a-single-step-database). Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
 
 Initialize or migrate the schema using the owner connection.
 
@@ -50,7 +50,9 @@ Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc`.
 
 ### Upgrading a single-step database
 
-If the source has `polyagent.one_per_run` or `polyagent.approvals_run_id_key`, the new migration refuses in-place conversion. Keep the old service stopped and the source intact. Use the original release to complete its migrations, including `runs.mode`. Follow the [backup procedure](#restoring-a-database-dump) first. Provision a separate empty database and service roles on a compatible cluster. Run the **new** migration there. Transfer only the data so that the old unique indexes stay on the source.
+Stop the API and workers and follow the [backup procedure](#restoring-a-database-dump). Run `migrate` as the database owner. It builds the operation indexes, then retires `approvals_run_id_key` and `one_per_run` within the same transaction. Allow for table locks and index storage during the upgrade. Failure rolls the transaction back. Existing approval and event rows remain unchanged. Check a pending request against the backup before restarting. Legacy requests keep the one-read limit and any outstanding grant still expires at its original time. Old workers cannot interpret a second approval. To roll back after accepting work, reconcile all intervening effects before restoring the backup.
+
+To rehearse on a separate database instead, complete the original release's migrations on the source, including `runs.mode`. Provision a separate empty database and service roles on a compatible cluster. Run the **new** migration there. Transfer only the data so that the old unique indexes stay on the source.
 
 Use a private backup directory with restricted access. With PostgreSQL service names configured for backup and restore accounts that can bypass row security, run:
 
