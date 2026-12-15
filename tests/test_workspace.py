@@ -156,6 +156,8 @@ def test_rejected_or_conflicting_atomic_patch(db):
     for change2, reason in (
         (change("move", "maths", after="dir/CLAUDE.md"), "protected_path"),
         (change("delete", "AGENTS.md"), "protected_path"),
+        (change("create", "wheels.lock", after="new"), "protected_path"),
+        (change("move", "maths", after="Wheels.lock"), "protected_path"),
         (change("replace", "maths", "aa", "a"), "patch_conflict"),
         (change("replace", "maths", "missing", "ok"), "patch_conflict"),
         (change("move", "maths", after="../bad"), "invalid_workspace"),
@@ -891,6 +893,7 @@ def test_check_requires_workspace_and_approved_command(db):
                 {"workspace": False},
                 {"max_tool_calls": 2, "required_checks": [check, check]},
                 {"required_checks": [{**check, "expected_stdout": ""}]},
+                {"required_checks": [{**check, "expected_artifact_sha256": "0" * 64}]},
                 {"required_checks": [{**check, "argv": ["a" * 5000]}]},
                 {"required_reads": [{"path": "/memories/one.txt", "version": 1}]},
             ):
@@ -965,3 +968,59 @@ def test_latest_real_outcome_cannot_be_bypassed(db, last):
     store.finish(run, job["generation"], "done", None)
     state = store.get_run(owner, run)
     assert state["checks"][0]["status"] == expected and state["error"] == "required_check_failed"
+
+
+def test_build_receipt_checks_the_artifact_independently_of_stdout(db):
+    from hashlib import sha256
+
+    from polyagent_runtime.workspace import Check
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE") or os.getenv("RUNTIME_TEST_KVM_PACKAGING") != "1":
+        pytest.skip("Requires a KVM launcher with the packaging wheel fixture")
+    store, owner, sid = db
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    lock = (
+        "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+        "  packaging-26.4-py3-none-any.whl\n"
+    )
+    make = """from packaging.version import Version
+with open('build.out','wb') as f:
+    f.write(str(Version('01.002rc01')).encode())
+print('built')
+"""
+    expected = sha256(b"1.2rc1").hexdigest()
+    criterion = Check(
+        argv=["python-build", "make.py"],
+        expected_stdout="built\n",
+        expected_artifact_sha256=expected,
+    )
+    store.put_workspace(owner, sid, {"wheels.lock": lock, "make.py": make}, 0)
+    records = []
+    for key in ("first", "repeat", "changed"):
+        if key == "changed":
+            store.put_workspace(
+                owner, sid, {"wheels.lock": lock, "make.py": make.replace("002", "003")}, 1
+            )
+        run = store.enqueue(
+            owner, sid, key, "build", "agent", workspace=True, required_checks=[criterion]
+        )
+        claim = store.claim("maker", 60, "agent")
+        job = grant(db, run, claim["generation"], proposal("run_command", {"argv": criterion.argv}))
+        assert expected not in json.dumps(job)
+        result = store.execute_workspace(run, job["generation"], job["approved"], executor)
+        record = result["command"]
+        assert record["lock_sha256"] == sha256(lock.encode()).hexdigest()
+        assert record["stdout"] == "built\n" and record["code"] == 0
+        assert record["input_sha256"] == job["approved"]["input_sha256"]
+        records.append(record)
+        store.finish(run, job["generation"], "done", None)
+        state = store.get_run(owner, run)
+        if key == "changed":
+            assert state["error"] == "required_check_failed"
+            assert state["checks"][0]["status"] == "wrong_artifact"
+        else:
+            assert state["status"] == "succeeded" and state["checks"][0]["status"] == "passed"
+        assert "build.out" not in store.workspace(owner, sid)["files"]
+    assert records[0] == records[1]
+    assert records[0]["artifact"] == {"sha256": expected, "bytes": 6}
+    assert records[2]["artifact"]["sha256"] == sha256(b"1.3rc1").hexdigest()

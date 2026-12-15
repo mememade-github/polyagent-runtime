@@ -253,6 +253,8 @@ class Executor:
                 "signalled",
                 "timeout",
                 "launch_error",
+                "dependency_error",
+                "artifact_error",
             ):
                 raise ExecutionError("invalid_receipt")
             return {**result, "image": self.image, "input_sha256": sha256(data).hexdigest()}

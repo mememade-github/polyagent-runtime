@@ -264,6 +264,26 @@ Each distinct argument vector needs its own grant and one place in the tool limi
 
 Check `checks` on the run. For each vector, compare the latest tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
 
+### Offline Python builds
+
+Use an isolated staging copy of `deploy/executor`. Leave its `wheelhouse` empty for the standard library profile. For a package profile, place only reviewed, zip-importable pure Python wheels from an approved source and a UTF-8 `wheelhouse/SHA256SUMS` in the copy. Obtain the hashes independently of the downloads, for example from a reviewed lockfile. Each line has a lowercase SHA-256, two spaces and a flat filename. For the opt-in fixture use the following entry from [uv.lock](uv.lock).
+
+```text
+81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2  packaging-26.4-py3-none-any.whl
+```
+
+The image builder checks each file against the manifest and rejects extra wheels. Use at most 16 distinct distributions and 8 MiB of wheels in total. Use names such as `name-1.0-py3-none-any.whl` with underscores in distribution names. No resolver, installation scripts, package index, native extensions from wheels or network downloads run in the guest. Supply the complete dependency set. Review all wheels as readable by **every command** on this image. The lock controls a Python search path. It cannot prevent a program from reading other bundled wheels, shadowing a module or ignoring a dependency.
+
+Build the [guest image](#disposable-kvm-executor) from the staging copy, then approve its new image ID for the API and worker. For the fixture set `RUNTIME_TEST_KVM_PACKAGING=1` along with the two KVM test variables and run `tests/test_executor.py` and `tests/test_workspace.py` with the isolated database in [verification](#verification). Test with a standard library image separately. The same locked command must report a missing wheel there.
+
+Upload `wheels.lock` at the workspace root using the manifest format. Only owner uploads can change that file in a published snapshot. Review the lock, script, image and argument vector before approving each `run_command`.
+
+* `["python-locked","check.py"]` rechecks the selected wheel hashes inside the fresh guest before starting Python. A missing lock, invalid pin, unavailable wheel or digest mismatch returns `dependency_error` and a reason without starting the script. Inspect `lock_sha256` on execution and check the exit code and streams for script errors.
+* `["python-build","make.py"]` also requires a new, nonempty regular file named `build.out` in the workspace root on a zero exit. Use at most 1 MiB. A pre-existing path or missing or invalid output gives `artifact_error`. A successful receipt contains the observed file's byte count and SHA-256. The bytes disappear with the guest.
+* To require a known build result, add `expected_artifact_sha256` to the [required check](#required-command-outputs) for the exact `python-build` vector alongside `expected_stdout`. Use 64 lowercase hex digits. A different or absent digest cannot pass. Without a required check, an answer can succeed after a failed command.
+
+Compare input, launcher image, lock and observed artifact hashes on independent fresh runs. Keep builds with different hashes separate. A digest identifies the bytes read at collection time. It provides no guarantee of reproducibility, package use or freedom from background writers.
+
 ## Disposable KVM executor
 
 The [launcher](src/polyagent_runtime/executor.py) runs on a trusted Linux control host with a local Docker daemon, its CLI at `/usr/bin/docker`, x86-64 KVM, and access to the approved launcher image. Docker daemon access carries host privileges. Keep it away from the API and from every guest. Use a dedicated host with no unrelated tenants. The image gives QEMU just the KVM device, a read-only root, no network, a private temporary directory and bounded CPU, memory and process count. The guest has its own Linux kernel, one virtual CPU and 384 MiB of RAM. The launcher requires [KVM acceleration](https://www.qemu.org/docs/master/system/security.html) on the pc machine type. No emulation fallback is enabled.

@@ -1,8 +1,10 @@
-"""Build a guest filesystem with just BusyBox and the Python standard library."""
+"""Build a guest filesystem with BusyBox, Python and optional pinned wheels."""
 
 import shutil
 import subprocess
 from pathlib import Path
+
+from guest import wheels
 
 guest = Path("/guest")
 for name in ("bin", "dev", "proc", "work", "tmp", "etc"):
@@ -15,6 +17,20 @@ def install(source, name):
     shutil.copyfile(source, target)
     target.chmod(0o755)
 
+
+# Never import or unpack a wheel during staging.
+source = Path("wheelhouse")
+manifest = source / "SHA256SUMS"
+if manifest.is_symlink():
+    raise ValueError("Invalid manifest")
+allowed = wheels(manifest.read_text(), source) if manifest.exists() else []
+if set(allowed) != set(source.glob("*.whl")):
+    raise ValueError("Unexpected wheel")
+for wheel in allowed:
+    target = guest / "wheels" / wheel.name
+    target.parent.mkdir(exist_ok=True)
+    shutil.copyfile(wheel, target)
+    target.chmod(0o444)
 
 install("init", "init")
 install("guest.py", "guest.py")

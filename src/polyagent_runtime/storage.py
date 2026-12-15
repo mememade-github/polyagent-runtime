@@ -291,6 +291,12 @@ def _checks(db, run):
                 if call["version"] != version
                 else ws.assess(item["stdout_sha256"], command)
             )
+            if (
+                status == "passed"
+                and "artifact_sha256" in item
+                and command.get("artifact", {}).get("sha256") != item["artifact_sha256"]
+            ):
+                status = "wrong_artifact"
             result.update(
                 status=status, call_id=call["id"], approval_id=approval_id, tested=call["version"]
             )

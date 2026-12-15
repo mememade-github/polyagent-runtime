@@ -173,3 +173,47 @@ def test_reclaim_leaves_an_unlabelled_control_untouched(executor):
         assert backend._present(cid) == cid
     finally:
         backend._docker("rm", cid)
+
+
+@pytest.mark.parametrize(
+    "tree,reason",
+    [
+        ({}, "missing_lock"),
+        ({"wheels.lock": "https://example.invalid/x.whl"}, "invalid_lock"),
+        ({"wheels.lock": "a" * 64 + "  ../x-1-py3-none-any.whl"}, "invalid_lock"),
+        ({"wheels.lock": "a" * 64 + "  unavailable-1-py3-none-any.whl"}, "missing_wheel"),
+    ],
+)
+def test_dependency_error_prevents_launch(executor, tree, reason):
+    result = executor.run(tree, ["python-locked", "-c", "print('must not run')"])
+    assert result["status"] == "dependency_error" and result["reason"] == reason
+    assert "stdout" not in result and "code" not in result
+
+
+def test_locked_python_and_build_refusals(executor):
+    if os.getenv("RUNTIME_TEST_KVM_PACKAGING") != "1":
+        pytest.skip("Requires the packaging wheel fixture")
+    lock = (
+        "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+        "  packaging-26.4-py3-none-any.whl\n"
+    )
+    tree = {"wheels.lock": lock}
+    command = ["python-locked", "-c", "import packaging;print(packaging.__version__)"]
+    assert executor.run(tree, command)["stdout"] == "26.4\n"
+    result = executor.run({"wheels.lock": "0" + lock[1:]}, command)
+    assert result["status"] == "dependency_error" and result["reason"] == "wheel_mismatch"
+    duplicate = executor.run({"wheels.lock": lock + lock}, command)
+    assert duplicate["reason"] == "invalid_lock"
+    failed = executor.run(tree, ["python-build", "-c", "raise RuntimeError('build failed')"])
+    assert failed["code"] == 1 and "build failed" in failed["stderr"] and "artifact" not in failed
+    for script in (
+        "pass",
+        "open('build.out','wb').close()",
+        "import os;os.symlink('wheels.lock','build.out')",
+        "import os;os.mkfifo('build.out')",
+        "import os;os.link('wheels.lock','build.out')",
+    ):
+        output = executor.run(tree, ["python-build", "-c", script])
+        assert output["status"] == "artifact_error" and "artifact" not in output
+    existing = executor.run({**tree, "build.out": "old"}, ["python-build", "-c", "pass"])
+    assert existing["reason"] == "preexisting_output" and "code" not in existing

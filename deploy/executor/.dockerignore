@@ -3,3 +3,6 @@
 !init
 !pack.py
 !boot.py
+!wheelhouse/.gitignore
+!wheelhouse/SHA256SUMS
+!wheelhouse/*.whl

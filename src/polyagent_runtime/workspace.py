@@ -11,7 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from .executor import ExecutionError, payload
 
 POLICY = "offline-kvm-v1"
-PROTECTED = {"agents.md", "claude.md", "gemini.md", "copilot-instructions.md", "config.toml"}
+PROTECTED = {
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "copilot-instructions.md",
+    "config.toml",
+    "wheels.lock",
+}
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_)[\w-]{20,}|"
     r"""(?:api[_-]?key|access[_-]?token|password)["']?\s*[:=]\s*\S+|\bBearer\s+\S+""",
@@ -57,6 +64,7 @@ class Patch(Arguments):
 
 class Command(Arguments):
     """Run argv once in a fresh offline Linux VM with Python 3.11 and BusyBox.
+    Use python-locked with wheels.lock for approved wheels, or python-build to hash build.out.
     Files start at the approved revision. Changes inside the VM are discarded."""
 
     argv: list[str] = Field(min_length=1, max_length=64)
@@ -67,6 +75,8 @@ class Check(Command):
 
     expected_stdout: str = Field(min_length=1, max_length=8192)
 
+    expected_artifact_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+
     def requirement(self):
         payload({}, self.argv)
         if len(json.dumps({"argv": self.argv})) > 4096:
@@ -76,7 +86,12 @@ class Check(Command):
             raise WorkspaceError("invalid_check")
         if SECRET.search(self.expected_stdout) or any(SECRET.search(part) for part in self.argv):
             raise WorkspaceError("sensitive_content")
-        return {"argv": self.argv, "stdout_sha256": sha256(data).hexdigest()}
+        item = {"argv": self.argv, "stdout_sha256": sha256(data).hexdigest()}
+        if self.expected_artifact_sha256 is not None:
+            if self.argv[0] != "python-build":
+                raise WorkspaceError("invalid_check")
+            item["artifact_sha256"] = self.expected_artifact_sha256
+        return item
 
 
 def assess(expected, command):
