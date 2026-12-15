@@ -21,6 +21,7 @@ from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
 from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
 from .telemetry import tool_span
+from .voice import BLOCK
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -564,6 +565,60 @@ def _checkpoint(db, run, tag):
     return {**row["data"], "cursor": row["seq"]}
 
 
+def _playback(db, run, report, answer, delivered):
+    """Only the first claim can start playback. Progress is a confirmed lower bound."""
+    item = db.execute(
+        "SELECT playback FROM speech_turns WHERE run_id=%s FOR UPDATE", (run,)
+    ).fetchone()
+    _require(item, "conflict")
+    prior = item["playback"]
+    policy, _ = authorization.current(db)
+    if report.kind == "inspect":
+        if prior:
+            return prior
+        _require(not delivered, "conflict")
+        return {"status": "ready", "answer": sha256(answer.encode()).hexdigest()}
+    if report.kind == "discard":
+        _require(
+            not delivered
+            and not prior
+            and not report.played
+            and not report.generated
+            and not report.digest,
+            "conflict",
+        )
+        state = {"status": "interrupted", "generated": 0, "played": 0, "policy": policy}
+        db.execute("UPDATE speech_turns SET playback=%s WHERE run_id=%s", (Jsonb(state), run))
+        return state
+    _require(report.digest and report.generated > 0, "invalid")
+    if report.kind == "start":
+        _require(not delivered and not prior and report.played == 0, "conflict")
+    else:
+        _require(
+            prior
+            and prior["status"] == "playing"
+            and prior["policy"] == policy
+            and prior["digest"] == report.digest
+            and prior["generated"] == report.generated,
+            "conflict",
+        )
+        _require(
+            prior["played"] <= report.played <= min(report.generated, prior["played"] + BLOCK),
+            "conflict",
+        )
+        _require((report.kind == "complete") == (report.played == report.generated), "conflict")
+        _require(report.kind == "interrupted" or prior["played"] < report.played, "conflict")
+    state = {
+        "status": "playing" if report.kind in ("start", "progress") else report.kind,
+        "policy": policy,
+        "generated": report.generated,
+        "digest": report.digest,
+        "played": report.played,
+    }
+    db.execute("UPDATE speech_turns SET playback=%s WHERE run_id=%s", (Jsonb(state), run))
+    return state
+
+
 def _release(db, run, status):
     if status in ("succeeded", "failed", "cancelled"):
         db.execute("UPDATE visual_inputs SET pixels=NULL WHERE run_id=%s", (run["id"],))
@@ -903,11 +958,17 @@ class Store:
                               ELSE has_table_privilege(to_regclass('previews'),'SELECT')
                                   AND has_column_privilege(to_regclass('previews'),'body','UPDATE')
                               END
+                          AND has_column_privilege(to_regclass('visual_inputs'),'run_id','SELECT')
+                          AND has_column_privilege(to_regclass('visual_inputs'),'pixels','UPDATE')
                           AND has_table_privilege('events', 'INSERT')
                           AND has_column_privilege('sessions','seq','UPDATE')
                           AND has_column_privilege('runs','status','UPDATE')
                           AND CASE current_user
                               WHEN 'polyagent_api' THEN has_table_privilege('sessions','INSERT')
+                                  AND has_table_privilege(to_regclass('visual_inputs'),'INSERT')
+                                  AND has_table_privilege(to_regclass('speech_turns'),'SELECT')
+                                  AND has_table_privilege(to_regclass('speech_turns'),'INSERT')
+                                  AND has_column_privilege(to_regclass('speech_turns'),'playback','UPDATE')
                                   AND has_table_privilege(to_regclass('delivery_receipts'),'SELECT')
                                   AND has_table_privilege(to_regclass('delivery_receipts'),'INSERT')
                                   AND has_table_privilege(to_regclass('workspace_branches'),'SELECT')
@@ -921,6 +982,7 @@ class Store:
                                   AND has_table_privilege('guests','INSERT')
                                   AND has_column_privilege('guests','released_at','UPDATE')
                                   AND has_column_privilege('guests','last_check','UPDATE')
+                                  AND has_column_privilege(to_regclass('visual_inputs'),'pixels','SELECT')
                                   AND has_table_privilege('model_attempts','INSERT')
                                   AND has_column_privilege('model_attempts','tokens','UPDATE')
                               ELSE true
@@ -1534,6 +1596,7 @@ class Store:
             if admission is not None
             else self._transaction("api", owner) as db
         ):
+            speech = channel and channel.get("speech")
             frame = channel and channel.get("frame")
             if frame:
                 _, rules = authorization.current(db)
@@ -1611,6 +1674,30 @@ class Store:
                 _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
             _require(not opening or created, "conflict")
+            if speech:
+                revision, rules = authorization.current(db)
+                member = rules and rules.subject(owner, recipient)
+                _require(
+                    member and "audio" in member.capture and revision == speech["policy"],
+                    "policy_access",
+                )
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (_digest([*owner, recipient, "audio", speech["stream"]]),),
+                )
+                previous = db.execute(
+                    """SELECT position,observed FROM speech_turns WHERE actor=%s AND stream=%s ORDER BY position DESC LIMIT 1""",
+                    (recipient, speech["stream"]),
+                ).fetchone()
+                _require(
+                    speech["sequence"] == (previous["position"] + 1 if previous else 1)
+                    and (not previous or previous["observed"] <= speech["timestamp_ms"]),
+                    "conflict",
+                )
+                now = db.execute(
+                    "SELECT extract(epoch FROM clock_timestamp())*1000 AS ms"
+                ).fetchone()["ms"]
+                _require(speech["timestamp_ms"] <= now < speech["expires_ms"], "expired")
             if frame:
                 db.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
@@ -1719,6 +1806,13 @@ class Store:
                     authorization.remember(
                         db, session_id, {rules.frames[frame["kind"]]}, {"@" + frame["kind"]}
                     )
+                if speech:
+                    authorization.remember(
+                        db,
+                        session_id,
+                        {rules.frames["audio"], rules.frames["caption"]},
+                        {"@audio", "@caption"},
+                    )
                 if scheduled_labels:
                     authorization.remember(db, session_id, set(scheduled_labels))
                 if arrival is not None:
@@ -1735,6 +1829,27 @@ class Store:
                     db, rules, run, recipient, [request, files]
                 )
                 _require(permissions and authorization.matches(subject, request), "policy_access")
+                if speech:
+                    _require(
+                        all(
+                            {"listen", "caption_store"} <= set(rules.classes[c].delivery)
+                            for c in labels
+                        ),
+                        "policy_access",
+                    )
+                    db.execute(
+                        """INSERT INTO speech_turns(run_id,session_id,tenant_id,user_id,actor,stream,position,observed)
+                      VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (
+                            run["id"],
+                            session_id,
+                            *owner,
+                            recipient,
+                            speech["stream"],
+                            speech["sequence"],
+                            speech["timestamp_ms"],
+                        ),
+                    )
                 if frame:
                     _require(
                         all("frame_store" in rules.classes[c].delivery for c in labels),
@@ -1922,7 +2037,7 @@ class Store:
             _require(row["recipient"] == recipient, "recipient_mismatch")
             self._receipt_for(db, owner, row, recipient, event_id)
 
-    def channel_delivery(self, owner, recipient, key, reply, event_id):
+    def channel_delivery(self, owner, recipient, key, reply, event_id, *, playback=None):
         """Look up a channel message without exposing any other session or event."""
         with self._transaction("api", owner) as db:
             row = db.execute(
@@ -1958,7 +2073,13 @@ class Store:
                 "status": row["status"],
                 "acknowledged": bool(delivered),
             }
-            if not delivered and row["status"] in ("succeeded", "cancelled", "failed"):
+            if playback:
+                _require("speech" in origin and row["status"] == "succeeded", "conflict")
+            if (not delivered or playback) and row["status"] in (
+                "succeeded",
+                "cancelled",
+                "failed",
+            ):
                 terminal = db.execute(
                     """SELECT id, data FROM events WHERE run_id=%s
                     AND kind IN ('run.succeeded','run.failed','run.cancelled','approval.expired','approval.rejected')
@@ -1973,6 +2094,14 @@ class Store:
                     and all("channel" in rules.classes[c].delivery for c in labels),
                     "policy_access",
                 )
+                if playback:
+                    _require(
+                        playback.event_id == terminal["id"] and isinstance(answer, str), "conflict"
+                    )
+                    _require(
+                        all("speaker" in rules.classes[c].delivery for c in labels), "policy_access"
+                    )
+                    return _playback(db, row["id"], playback, answer, bool(delivered))
                 result.update(event_id=terminal["id"], result=answer)
             return result
 
@@ -2021,6 +2150,8 @@ class Store:
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
                      AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
                      AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop')
+                     AND q.data #> '{channel,speech}' IS NULL
+                     AND q.data #> '{channel,frame}' IS NULL
                      AND s.kind='run.succeeded'
                    ORDER BY s.seq DESC LIMIT 3""",
                 (session_id, mode, workspace_image),
@@ -2360,6 +2491,7 @@ class Store:
                 "owner": owner,
                 "prompt": request["prompt"],
                 "frame": bool(request.get("channel", {}).get("frame")),
+                "speech": bool(request.get("channel", {}).get("speech")),
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -2488,6 +2620,7 @@ class Store:
             if rules:
                 request = _event(db, run, "run.queued")
                 frame = request.get("channel", {}).get("frame")
+                speech = request.get("channel", {}).get("speech")
                 actor = request.get("recipient")
                 subject, labels, origins, permissions = authorization.context(
                     db, rules, run, actor, [request, messages]
@@ -2499,6 +2632,24 @@ class Store:
                     reason = "policy_access"
                 elif target not in permissions[0]:
                     reason = "policy_destination"
+                elif speech:
+                    if (
+                        names
+                        or "audio" not in subject.capture
+                        or speech["policy"] != version
+                        or not all(
+                            {"listen", "caption_store", "caption"} <= set(rules.classes[c].delivery)
+                            for c in labels
+                        )
+                    ):
+                        reason = "policy_capture"
+                    elif (
+                        db.execute(
+                            "SELECT extract(epoch FROM clock_timestamp())*1000 AS now"
+                        ).fetchone()["now"]
+                        >= speech["expires_ms"]
+                    ):
+                        reason = "frame_expired"
                 elif frame:
                     if (
                         names

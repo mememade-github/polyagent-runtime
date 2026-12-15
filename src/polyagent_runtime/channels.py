@@ -15,6 +15,7 @@ from . import authorization
 from .authorization import Name, Record
 from .storage import Limits, StorageError, _digest, _require, _validate_upload
 from .vision import Frame
+from .voice import Caption, Listen, Playback
 
 
 class Work(Record):
@@ -87,7 +88,20 @@ class Receipt(Query):
 
 
 class Envelope(Record):
-    body: Message | Frame | Event | Schedule | Retire | Resolve | History | Receipt | Query
+    body: (
+        Message
+        | Frame
+        | Caption
+        | Listen
+        | Playback
+        | Event
+        | Schedule
+        | Retire
+        | Resolve
+        | History
+        | Receipt
+        | Query
+    )
     signature: str = Field(pattern=r"^[a-f0-9]{128}$")
 
 
@@ -134,6 +148,37 @@ def handle(store, caller, envelope):
     body = envelope.body
     owner, actor, source = caller.owner, caller.id, caller.channel
     _verify(owner, actor, source, envelope)
+    if isinstance(body, Listen):
+        with store._transaction("api", owner) as db:
+            version, rules = authorization.current(db)
+            member = rules.subject(owner, actor)
+            _require(
+                member and member.channel == source and "audio" in member.capture, "policy_access"
+            )
+            labels = {member.initial, rules.frames["audio"], rules.frames["caption"]}
+            _require(
+                rules.eligible(member, labels)
+                and all("listen" in rules.classes[c].delivery for c in labels),
+                "policy_access",
+            )
+            return {"policy": version}
+    if isinstance(body, Caption):
+        _require(not source.service, "role_mismatch")
+        reply = {"source": source.model_dump(), "message": body.message}
+        rid = store.enqueue(
+            owner,
+            None,
+            _key(reply),
+            body.text,
+            "agent",
+            recipient=actor,
+            channel={**reply, "speech": body.model_dump(exclude={"message", "text"})},
+            limits=Limits(requests=1),
+        )
+        return {"id": rid, "message": body.message, "samples": body.samples}
+    if isinstance(body, Playback):
+        reply = {"source": source.model_dump(), "message": body.message}
+        return store.channel_delivery(owner, actor, _key(reply), reply, None, playback=body)
     if isinstance(body, Query):
         reply = {"source": source.model_dump(), "message": body.message}
         return store.channel_delivery(

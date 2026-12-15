@@ -198,6 +198,12 @@ One signed image or screen frame opens an independent run without tools. The dev
 
 Before dispatch the worker rechecks enrollment, classes, capture rights, expiry, the stored digest and the exact vision route. The same transaction charges one attempt and clears the payload. The gateway constructs a lossless PNG in memory. A worker that loses its lease cannot obtain the pixels again. Cancellation or terminal failure also clears the live payload column. This does not erase earlier database versions, logs, copies at the device or data already sent. A result may itself reveal frame contents. Apply channel clearance and deduplicate the terminal event independently of input sequencing.
 
+### Local speech and interrupted playback
+
+An enrolled device checks consent and server policy before reading each block. Raw input and rendered PCM stay at that device. The signed request carries a human-reviewed caption, source timing, order, count and digest. The session inherits both the audio and caption classifications. Storage, model dispatch and speaker delivery use separate permissions. The model receives only the reviewed caption, with no tools. Both speech and visual requests run independently and stay out of automatic model history. Words in an image carry no authority. An interrupted sample offset cannot establish the last word heard.
+
+The terminal answer and its channel receipt describe text delivery. The playback row records a separate, exclusive start and the last sample prefix confirmed by the trusted output callback. A competing start fails. A short write or a local interruption closes that output. Losing the connection can leave a confirmed lower bound and an unresolved block. Subsequent inspection never restarts the response. Interrupting sound has no effect on another task or on an approved tool.
+
 ### Model attempts and limits
 
 A run has a database deadline and cumulative model request and token limits. The clock starts on the first claim and includes time spent waiting for approval. The worker checks time with the run locked, including before and after a leased write. A delayed response can still cost tokens. A late write rolls back. A waiting run can time out on the next decision or worker poll. If the approval expired first, its earlier expiry governs the decision.

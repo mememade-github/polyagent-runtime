@@ -532,6 +532,21 @@ CREATE TABLE IF NOT EXISTS result_shares (
         REFERENCES runs(id,session_id,tenant_id,user_id)
 );
 
+CREATE TABLE IF NOT EXISTS speech_turns (
+    run_id text PRIMARY KEY,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    actor text NOT NULL,
+    stream text NOT NULL,
+    position bigint NOT NULL,
+    observed bigint NOT NULL,
+    playback jsonb,
+    UNIQUE(tenant_id,user_id,actor,stream,position),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
 CREATE TABLE IF NOT EXISTS visual_inputs (
     run_id text PRIMARY KEY,
     session_id text NOT NULL,
@@ -595,7 +610,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -719,6 +734,7 @@ GRANT UPDATE(body,retired_at) ON artifacts TO polyagent_worker,polyagent_approve
 GRANT SELECT,INSERT,UPDATE(revoked_by,revoked_at) ON artifact_grants TO polyagent_approver;
 GRANT SELECT, INSERT, UPDATE(status,decided_by,decided_at,receipt,settled_at) ON submissions
     TO polyagent_approver;
+GRANT SELECT, INSERT, UPDATE(playback) ON speech_turns TO polyagent_api;
 GRANT INSERT ON visual_inputs TO polyagent_api;
 GRANT SELECT (run_id,actor,stream,position,observed) ON visual_inputs TO polyagent_api;
 GRANT SELECT (run_id) ON visual_inputs TO polyagent_approver;

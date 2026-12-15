@@ -14,7 +14,7 @@ from test_authorization import OWNER, instance  # noqa: F401
 from test_channels import auth, system  # noqa: F401
 
 from polyagent_runtime.channels import Query
-from polyagent_runtime.vision import Frame
+from polyagent_runtime.vision import Frame, review_and_send
 
 RAW = bytes((250, 0, 23, 0, 252, 10)) * 4
 
@@ -78,6 +78,7 @@ def test_pixel_integrity_sequence_and_purge(visual):
         assert pixels(store, run) is None
         final = store.get_run(OWNER, run)
         assert final["result"] == "pixels", final
+        assert store.history(OWNER, store.events(OWNER, run)[0]["session_id"], "agent") == []
         assert final["model_usage"]["reported_tokens"] == 49
         assert sender.send(client, first).json() == info
         assert pixels(store, run) is None
@@ -179,3 +180,30 @@ def test_frame_refuses_damaged_or_expired_payload(visual):
         assert worker.once()
         assert store.get_run(OWNER, second)["error"] == "frame_unavailable"
         assert pixels(store, second) is None and not fake.requests
+
+
+def test_local_review_before_screen_signature(visual):
+    start, _, sender, _, _, store, fake, worker = visual
+    frame = capture(kind="screen")
+    sent = []
+    with TestClient(start()) as client:
+
+        def exchange(body):
+            sent.append(body)
+            return sender.send(client, body).raise_for_status().json()
+
+        with pytest.raises(PermissionError):
+            review_and_send(exchange, frame, lambda *args: False, lambda: True)
+        checks = iter((True, False))
+        with pytest.raises(PermissionError):
+            review_and_send(exchange, frame, lambda *args: True, lambda: next(checks))
+        assert not sent and not worker.once() and not fake.requests
+
+        def display(kind, prompt, width, height, raw):
+            assert (kind, prompt, width, height, raw) == ("screen", frame.prompt, 2, 4, RAW)
+            frame.rgb = base64.b64encode(raw[::-1]).decode()
+            return True
+
+        accepted = review_and_send(exchange, frame, display, lambda: True)
+        assert len(sent) == 1 and pixels(store, accepted["id"]) == RAW
+        store.cancel(OWNER, accepted["id"])

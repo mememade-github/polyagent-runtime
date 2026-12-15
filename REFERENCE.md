@@ -260,19 +260,46 @@ Run `migrate` and upgrade **all** workers and APIs before enabling frames. Use a
 
 ```python
 from base64 import b64encode
-from polyagent_runtime.vision import Frame
+from polyagent_runtime.vision import Frame, review_and_send
 
 frame = Frame(kind="image", message="pic-01", stream="camera-a", sequence=1,
               timestamp_ms=captured_ms, expires_ms=captured_ms + 60000,
               prompt="What colour is visible?", width=width, height=height,
               rgb=b64encode(pixels).decode("ascii"))
-accepted = exchange(frame)
+accepted = review_and_send(exchange, frame, display, permitted)
 reply = exchange(Query(message=frame.message))
 ```
+
+Before signing, show the user the exact crop and question. Implement `display(kind, prompt, width, height, pixels)` on the trusted device. Return true only on explicit confirmation. Check local consent in `permitted()`. If a notification or another window is visible, reject and capture again. The helper snapshots the reviewed bytes. A custom signer must enforce the same review. The server cannot observe the screen or verify a human decision.
 
 Use Unix milliseconds and synchronized clocks. Advance the sequence by one per admitted frame on that device stream. Capture time must never decrease. On lost admission retry the same signed input. For conversational ordering wait for the terminal result before submitting a new frame. Runs execute independently. Use the normal event receipt for delivery.
 
 Expiry limits admission and dispatch. A pending row can retain pixels until a worker processes it or the run is cancelled. Cancel queued work on withdrawal. A crash after a worker takes the pixels can leave the outcome unknown. Reconcile before requesting a new capture with a new ID. Protect prompts, answers, database backups and proxy records as sensitive content.
+
+### Use local audio with reviewed captions
+
+Migrate the database and upgrade all APIs and workers first. Use a trusted [channel device](#receive-a-request-from-a-channel-device). Map `audio` and `caption` in `frames` to the appropriate data classes, and include `audio` in that subject's `capture`. Allow `listen` for local collection, `caption_store` for saving the reviewed text and metadata, `caption` for sending the text to a permitted model, `channel` for the answer and `speaker` for playback. Check each applicable class including the initial class. A policy revision invalidates a pending recording and a queued caption. Keep recording and rendering local. This adapter supplies no speech recognition or synthesis model.
+
+Use the signed exchange above. On the device, implement a bounded read and an interruptible output for 16 kHz mono signed 16-bit little-endian PCM. Both directions allow up to 60 seconds per turn. Supply these callbacks.
+
+* `read(samples)` checks local consent during capture. Return at most the requested samples as bytes. Return empty bytes at the end. Use `permitted()` to check current local permission. Stop the microphone on cancellation, denial or error.
+* `review(data, rate)` presents the recorded utterance and editable caption to the user. Return only text they confirmed. Return no text to cancel. Do not retain a copy of the buffer.
+* `render(text, rate)` returns the local PCM bytes for that exact answer. `output(block, stopped)` monitors the interruption switch during playback, stops and flushes on interruption, and returns the number of samples actually played. Never count buffered data as played. `stopped()` must remain true after an interruption. Close the sink on all exits.
+
+```python
+from polyagent_runtime.voice import capture, play
+
+caption = capture(exchange, "utterance-1", "mic-a", 1, expires_ms,
+                  read, review, permitted)
+accepted = caption.submit()
+reply = exchange(Query(message=caption.message))
+if reply["status"] == "succeeded" and not reply["acknowledged"]:
+    state = play(exchange, reply, render, output, stopped)
+```
+
+Use consecutive sequence numbers per microphone stream. On withdrawal call `caption.discard()` and stop the microphone. Keep `permitted()` false for this recording even if permission is later granted again. For uncertain admission call `caption.submit()` on the same pending recording. It checks local consent and the server policy again before signing. The exchange must sign and send immediately, without queued retries. On denial signal `PermissionError`. Discard the recording after confirmed admission. A disconnected device can query the message ID independently. Poll the signed query until terminal. Persist the text receipt independently after the playback decision. Each block is at most 1,600 samples. The device waits for permission between blocks, so network latency can introduce gaps. A withdrawal cannot recall an in-flight block. Treat an unreachable service as a stop.
+
+After disconnection, use `Playback(kind="inspect", message=message, event_id=event_id)` from the voice module with the same signed exchange. Only `ready` permits a first start. A stale `playing` record means delivery beyond `played` is unknown. `interrupted` and `complete` close the turn. Never resume unconfirmed sound. A new utterance opens a separate run.
 
 ### Admit signed events and schedules
 
@@ -529,7 +556,7 @@ Inspect `policy.model` in the run events for the policy version, actor, purpose,
 
 When a [policy is installed](#govern-model-and-tool-calls), register every credential, including viewers, as a subject under its own tenant and user. Assign each credential a stable ID and an initial class it may use. The API still requires its own approval, revision or viewer flag. Set the policy's `approve` flag as well for positive grants, revisions, reviews, task assignment, interactive control and form submissions. An owner can have credentials with different clearances. A page containing inaccessible jobs or inbox entries can be denied as a whole.
 
-For every class involved, explicitly set `delivery` to the allowed channels. Options are `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) `trace` for the internal collector and `frame_store`, `image` and `screen` for [still images](#send-one-image-or-still-screen-capture). An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
+For every class involved, explicitly set `delivery` to the allowed channels. Options are `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) `trace` for the internal collector `frame_store`, `image` and `screen` for [still images](#send-one-image-or-still-screen-capture), and `listen`, `caption_store`, `caption` and `speaker` for [local audio](#use-local-audio-with-reviewed-captions). An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
 
 For a [paired transfer](#transfer-a-workstation-run), install identical rules on both services and register both operators, the receiver and each permitted deployment. Review the server policy version, selection and manifest together. If either service changes policy, obtain the current signed target and check for any prior acceptance before trying again. A change to a sealed manifest requires reconciliation. A source policy change cannot recall a packet already issued. Keep both policies current and expire outstanding packets before relying on a source-only change. Keep the original synthetic-only restriction and separate approval.
 

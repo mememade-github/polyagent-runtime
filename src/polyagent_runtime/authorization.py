@@ -37,7 +37,7 @@ class Channel(Record):
 
 
 class Subject(Record):
-    capture: list[Literal["image", "screen"]] = Field(
+    capture: list[Literal["image", "screen", "audio"]] = Field(
         default_factory=list, exclude_if=lambda value: not value
     )
     channel: Channel | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -61,6 +61,10 @@ class Class(Record):
             "transfer",
             "trace",
             "channel",
+            "listen",
+            "caption_store",
+            "caption",
+            "speaker",
             "frame_store",
             "image",
             "screen",
@@ -72,7 +76,7 @@ class Class(Record):
 
 
 class Rules(Record):
-    frames: dict[Literal["image", "screen"], Name] = Field(
+    frames: dict[Literal["image", "screen", "audio", "caption"], Name] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
     network: Literal["offline", "hybrid"]
@@ -111,7 +115,10 @@ class Rules(Record):
             raise ValueError("duplicate_channel")
         for s in self.subjects:
             if s.capture and (
-                not s.channel or s.channel.service or not set(s.capture) <= self.frames.keys()
+                not s.channel
+                or s.channel.service
+                or not set(s.capture) <= self.frames.keys()
+                or ("audio" in s.capture and "caption" not in self.frames)
             ):
                 raise ValueError("invalid_capture")
             if s.channel and s.approve:
@@ -210,7 +217,7 @@ def provenance(db, rules, session):
             labels.add(rules.legacy)
         elif source == "@workspace":
             labels.add(rules.workspace)
-        elif source in ("@image", "@screen"):
+        elif source in ("@image", "@screen", "@audio", "@caption"):
             labels.add(rules.frames.get(source[1:], "!unknown"))
         else:
             mapping = rules.documents if source.startswith("/") else rules.results

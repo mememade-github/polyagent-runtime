@@ -69,3 +69,16 @@ def png_url(manifest, raw):
         + chunk(b"IEND", b"")
     )
     return "data:image/png;base64," + base64.b64encode(payload).decode()
+
+
+def review_and_send(exchange, frame, display, permitted):
+    """On the trusted device, show the exact pending pixels and prompt before signing."""
+    snapshot = Frame.model_validate(frame.model_dump())
+    if not permitted():
+        raise PermissionError("capture_stopped")
+    reviewed = display(
+        snapshot.kind, snapshot.prompt, snapshot.width, snapshot.height, snapshot.pixels()
+    )
+    if reviewed is not True or not permitted():
+        raise PermissionError("capture_stopped")
+    return exchange(snapshot)

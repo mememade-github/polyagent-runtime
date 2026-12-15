@@ -159,7 +159,7 @@ class Worker:
                         usage_partial=answer.get("usage_partial", False),
                     )
                     return True
-                if job.get("frame"):
+                if job.get("frame") or job.get("speech"):
                     gateway = _RunGateway(self.gateway, self.store, run, generation)
                     try:
                         response = gateway.complete(
