@@ -2647,3 +2647,114 @@ print(data.decode(), file=sys.stderr)
             rows = conn.execute("SELECT body,retired_at,retired_by FROM artifacts").fetchall()
             assert len(rows) == 2 and all(not r["body"] and r["retired_at"] for r in rows)
             assert {r["retired_by"] for r in rows} == {None, approver.id}
+
+
+def test_browser_collection_requires_its_own_scope(db):
+    original, owner, sid = db
+    store = Store(original.dsn, workspace_image=original.workspace_image, browser=True)
+    store.put_workspace(owner, sid, {"a.html": "<h1>page</h1>"}, 0)
+    with pytest.raises(StorageError, match="browser_disabled"):
+        store.enqueue(owner, sid, "id", "collect", "agent", workspace=True, browser_collection=True)
+    run = store.enqueue(owner, sid, "id", "collect", "agent", workspace=True, browser=True)
+    job = store.claim("first", 60, "agent")
+    call = proposal("workspace_collect", {"pages": ["a.html"], "query": "page", "download": ""})
+    with pytest.raises(StorageError, match="browser_disabled"):
+        store.request_approval(run, job["generation"], call, 60)
+    assert not any(e["kind"] == "tool.started" for e in store.events(owner, run))
+
+
+def test_browser_collects_a_linked_file_and_exposes_only_its_reference(db):
+    import base64
+    from hashlib import sha256
+
+    from polyagent_runtime.artifacts import Grant
+
+    image = os.getenv("RUNTIME_TEST_CONTROL_IMAGE")
+    if not image:
+        pytest.skip("Requires the collection-enabled browser KVM image")
+    original, owner, sid = db
+    store = Store(original.dsn, workspace_image=image, browser=True)
+    data = "selected attachment\n"
+    files = {
+        "start.html": '<a href="next.html">next</a><a href="https://example.invalid">outside</a><a href="%6eext.html">alias</a>',
+        "next.html": '<a href="start.html">back</a><a href="doc.txt" download="doc.txt">get</a><table><tr><td>Delivery</td><td>Tomorrow</td></tr></table>',
+        "other.html": "<p>Delivery unknown</p>",
+        "doc.txt": data,
+    }
+    store.put_workspace(owner, sid, files, 0)
+    run = store.enqueue(
+        owner, sid, "id", "search", "agent", workspace=True, browser=True, browser_collection=True
+    )
+    args = {
+        "pages": ["start.html", "other.html", "next.html"],
+        "query": "Delivery",
+        "download": "doc.txt",
+    }
+    with FakeInference(KEY, replies=[scripted("workspace_collect", args), text("done")]) as fake:
+        worker = Worker(
+            store,
+            Gateway(fake.url, "local-agent", KEY),
+            "agent",
+            executor=Executor(image, int(os.environ["RUNTIME_TEST_KVM_GID"])),
+        )
+        assert worker.once()
+        approval = store.get_run(owner, run)["approval"]
+        assert approval["effect"] == "collect"
+        digest = sha256(data.encode()).hexdigest()
+        assert approval["call"]["browser"]["sources"]["doc.txt"] == digest
+        store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+        assert worker.once()
+    assert store.get_run(owner, run)["status"] == "succeeded"
+    completed = [e for e in store.events(owner, run) if e["kind"] == "tool.completed"]
+    result = completed[0]["data"]["result"]
+    assert len(completed) == 1 and result["content"] == fake.requests[-1]["messages"][-1]["content"]
+    command = result["command"]
+    assert command["collection"]["requests"] == ["start.html", "next.html", "doc.txt"]
+    assert command["collection"]["excluded"] == 2
+    assert command["collection"]["hits"] == [
+        {"path": "next.html", "tag": "tr", "position": 0, "snippet": "Delivery\tTomorrow"}
+    ]
+    assert (
+        data.strip() not in result["content"]
+        and base64.b64encode(data.encode()).decode() not in result["content"]
+    )
+    ref = command["artifact"]
+    decision = Grant(
+        id=uuid4().hex, classification="synthetic", viewer="reader", digest=digest, seconds=60
+    )
+    grant = store.grant_artifact(owner, ref["id"], decision, "reviewer")
+    assert store.read_artifact(owner, ref["id"], grant["id"], "reader") == (data.encode(), ref)
+
+
+@pytest.mark.parametrize("after_approval", [False, True])
+@pytest.mark.parametrize("name", ["HITS", "BLOCKS"])
+def test_collection_limit_change_blocks_approval_and_dispatch(
+    db, monkeypatch, after_approval, name
+):
+    from polyagent_runtime import collection
+
+    original, owner, sid = db
+    store = Store(original.dsn, workspace_image=original.workspace_image, browser=True)
+    store.put_workspace(owner, sid, {"a.html": "<h1>page</h1>"}, 0)
+    run = store.enqueue(
+        owner, sid, "id", "search", "agent", workspace=True, browser=True, browser_collection=True
+    )
+    job = store.claim("first", 60, "agent")
+    call = proposal("workspace_collect", {"pages": ["a.html"], "query": "page", "download": ""})
+    store.request_approval(run, job["generation"], call, 60)
+    a = store.get_run(owner, run)["approval"]
+    limits = a["call"]["browser"]["limits"]
+    assert (limits["hits"], limits["snippet_chars"], limits["file_bytes"]) == (8, 160, 49152)
+    if after_approval:
+        store.decide(owner, a["id"], a["digest"], True, "reviewer")
+        job = store.claim("second", 60, "agent")
+    assert limits["blocks_per_page"] == 100000
+    monkeypatch.setattr(collection, name, getattr(collection, name) + 1)
+    with pytest.raises(StorageError, match="conflict"):
+        if after_approval:
+            store.execute_workspace(
+                run, job["generation"], job["approved"], Executor(store.workspace_image, 991)
+            )
+        else:
+            store.decide(owner, a["id"], a["digest"], True, "reviewer")
+    assert not any(e["kind"] == "tool.started" for e in store.events(owner, run))

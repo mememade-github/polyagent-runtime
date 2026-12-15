@@ -113,6 +113,16 @@ def browser_files(tree, args):
     return {name: tree[name] for name in names}
 
 
+class Collect(Arguments):
+    """Search approved static HTML for literal text in headings, paragraphs, list items and rows.
+    Use 1 to 6 flat HTML names in pages. Start with the first and follow listed links only.
+    Use empty download or the exact linked .txt or .log file to save in the owner's database."""
+
+    pages: list[str] = Field(min_length=1, max_length=6)
+    query: str
+    download: str
+
+
 class Interact(Arguments):
     """Request one local action on a listed control in the immediately preceding observation.
     Copy reference and target ID exactly. Supply value for fill, select or a navigation key,
@@ -470,6 +480,7 @@ TOOLS = {
     "run_command": Command,
     "open_terminal": Terminal,
     "workspace_browser": Browser,
+    "workspace_collect": Collect,
     "workspace_interact": Interact,
 }
 

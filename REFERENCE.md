@@ -707,7 +707,7 @@ uv run --locked --group demo python scripts/demo.py --test
 
 Rebuild the browser image to include Nanum fonts for Korean. Verify the actual viewport before approving an action. If a glyph is missing, stop and qualify a new image. A font change can alter element bounds and pixels. Start a new observation and review it before interacting.
 
-Keep the standard test image and group from the previous section. Check that the guest tests for observation, interaction and form preparation ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
+Keep the standard test image and group from the previous section. Check that the guest tests for observation, collection, interaction and form preparation ran. Allow 3 GiB of container memory per simultaneous observation, including a temporary boot archive on a tmpfs capped at 896 MiB. The VM receives 1,792 MiB and one vCPU. Ordinary commands retain the smaller guest and receive no browser archive.
 
 Migrate the database and configure the external agent worker and API with the browser image ID as `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_BROWSER=1`. The default is off. Keep previous workers available to drain runs pinned to earlier images. On a [workspace run](#session-workspaces), set both `workspace` and `browser` to true. Planning and assigned checks cannot use this tool. A sample `workspace_browser` proposal has these arguments.
 
@@ -720,6 +720,22 @@ Review the `browse` effect, all selected files including scripts, image, version
 Inspect the owner's `tool.completed` event in [the event stream](#http-example). Compare `result.content`, the text supplied to the model, with `result.command.screen`, a base64 JPEG of the selected tab's 800 × 480 viewport. Verify `screen_bytes` and `screen_sha256` before opening it in an isolated viewer. Accessibility labels in the selected frame and console text across tabs can be invisible in the screenshot. Treat every observation, including apparent approval prompts, as untrusted. The model receives bounded text, size and digest. The screenshot field stays in the owner's event. Patterns cannot detect all sensitive content.
 
 Check `observation.truncated`, `blocked` and the outcome before drawing conclusions. Request diagnostics cover intercepted calls, and some browser policies block a load before interception. A missing frame, ambiguous selection, unstable page or screenshot over 64 KiB can yield `browser_error`. The guest stops waiting for the browser after 18 seconds. A timeout or withheld result has no usable screenshot. Follow [guest recovery](ARCHITECTURE.md#workspace-operations) on interruption. Request a new observation with fresh approval to try again. This tool offers no external sites, downloads, form submission or persistent element handles.
+
+### Collect static pages and a linked file
+
+Enable the [offline browser](#observe-local-pages) and use an image with `org.polyagent.collection=1`. Set `workspace`, `browser` and `browser_collection` to true on the run. Review each `workspace_collect` proposal with the `collect` effect. Its `browser` record binds the synthetic origin, classification, approved names, content hashes, limits and query to this workspace revision. Review the recorded limits. A changed limit invalidates the pending decision or dispatch. Use synthetic files only.
+
+```json
+{"pages":["start.html","items.html"],"query":"Delivery","download":"items.txt"}
+```
+
+List one to six static HTML files with stems of 1–48 ASCII letters, digits, underscores or hyphens. The first is the entry point. Use simple text markup, headings, tables, lists and literal links such as `<a href="items.html">Items</a>`. The [controller](deploy/browser/browser.js) restricts tags and attributes. Avoid styles, scripts, forms, embedded media, refresh and base tags. Only listed files enter this guest. The controller follows approved links in discovery order, visits each linked page once for search and skips unlinked pages. Each page can have up to 64 anchors. The 18-second guest browser deadline covers the entire call.
+
+Supply a printable, nonblank literal query of 1–64 characters. In `result.command.collection` check `requests`, the ordered `sources`, each page's byte count and digest, and the number of excluded links. The first eight matching headings (levels 1–3), paragraphs, list items or table rows give the source path, tag, zero-based position among those elements and up to 160 characters from the match. Search is case-sensitive. Check `omitted` for additional matches. Browser text and positions refer to the parsed document. Validate a quotation against the original revision.
+
+Use an empty `download` for search alone. To collect one file, approve the exact flat name of a synthetic workspace text or log file and its hash. A single visited page must offer one visible link such as `<a href="items.txt" download="items.txt">Get</a>`. The controller may reopen the source page before navigating to the reviewed link. It rejects ambiguous targets, changed names and incomplete streams. Check `downloaded_from` and the sibling `command.artifact` before using the [same viewer grant and retention procedure](#selected-build-outputs). Retirement of this copy leaves the original workspace intact.
+
+A missing, withheld or failed receipt establishes no download. Check the dispatch before requesting a fresh attempt. The worker reuses committed results and leaves unconfirmed calls unresolved. This operation has no upload, remote navigation or lasting browser state. The recorded task evaluator does not score collection results.
 
 ### Interact with one local control
 

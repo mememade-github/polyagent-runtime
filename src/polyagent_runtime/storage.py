@@ -14,7 +14,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import artifacts
+from . import artifacts, collection
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -1158,6 +1158,7 @@ class Store:
         workspace: bool = False,
         browser: bool = False,
         browser_interactions: bool = False,
+        browser_collection: bool = False,
         allow_questions: bool = False,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
@@ -1187,6 +1188,10 @@ class Store:
                 self.browser and workspace and not planning and task is None, "browser_disabled"
             )
             request["browser"] = True
+        _require(type(browser_collection) is bool)
+        if browser_collection:
+            _require(browser, "browser_disabled")
+            request["browser_collection"] = True
         _require(type(browser_interactions) is bool)
         if browser_interactions:
             _require(browser and max_tool_calls >= 2, "browser_disabled")
@@ -1827,6 +1832,7 @@ class Store:
                 "required_reads": request.get("required_reads", []),
                 "browser": request.get("browser", False) and self.browser,
                 "browser_interactions": request.get("browser_interactions", False),
+                "browser_collection": request.get("browser_collection", False) and self.browser,
                 "check_commands": [c["argv"] for c in request.get("required_checks", [])],
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
@@ -2001,6 +2007,17 @@ class Store:
             if name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
+            elif name == "workspace_collect":
+                request = _event(db, run, "run.queued")
+                _require(
+                    self.browser and request.get("browser") and request.get("browser_collection"),
+                    "browser_disabled",
+                )
+                files = collection.select(tree["files"], args)
+                bound["browser"] = collection.navigation(files, args)
+                bound["input_sha256"] = sha256(
+                    payload(files, None, browser=bound["browser"])
+                ).hexdigest()
             elif name in ("workspace_browser", "workspace_interact"):
                 request = _event(db, run, "run.queued")
                 _require(self.browser and request.get("browser"), "browser_disabled")
@@ -2117,6 +2134,7 @@ class Store:
                     "run_command": "execute",
                     "open_terminal": "interactive",
                     "workspace_browser": "browse",
+                    "workspace_collect": "collect",
                     "workspace_interact": "interact",
                 }.get(call["name"], "read")
             row = db.execute(
@@ -2346,8 +2364,13 @@ class Store:
                     _require(
                         call["name"] in ws.TOOLS
                         and (
+                            call["name"] != "workspace_collect"
+                            or call["browser"]["limits"] == collection.limits()
+                        )
+                        and (
                             self.browser
-                            or call["name"] not in ("workspace_browser", "workspace_interact")
+                            or call["name"]
+                            not in ("workspace_browser", "workspace_interact", "workspace_collect")
                         )
                         and call["policy"] == ws.POLICY
                         and self.workspace_image
@@ -2960,7 +2983,8 @@ class Store:
                 "step": approved["step"],
             }
             result = {"version": call["version"]}
-            browsing = call["name"] in ("workspace_browser", "workspace_interact")
+            collecting = call["name"] == "workspace_collect"
+            browsing = collecting or call["name"] in ("workspace_browser", "workspace_interact")
             if not browsing and call["name"] not in ("run_command", "open_terminal"):
                 if updated is not None:
                     result["published"] = _publish(
@@ -3058,7 +3082,11 @@ class Store:
         options = {}
         if browsing:
             navigation = call.get("browser", call["args"])
-            tree = ws.browser_files(tree, navigation)
+            tree = (
+                collection.select(tree, call["args"])
+                if collecting
+                else ws.browser_files(tree, navigation)
+            )
             options = {"browser": navigation}
         if interactive:
             control, finish_terminal = self._terminal_handler(run_id, generation, call)
@@ -3077,15 +3105,18 @@ class Store:
             command["input_sha256"] == call["input_sha256"] and command["image"] == call["image"],
             "invalid_receipt",
         )
+        body = None
         if browsing:
             try:
-                command = ws.browser_receipt(command, navigation, call["id"])
+                if collecting:
+                    command, body = collection.receipt(command, tree, call["args"])
+                else:
+                    command = ws.browser_receipt(command, navigation, call["id"])
             except ws.WorkspaceError as exc:
                 raise StorageError(str(exc)) from None
         if any(ws.SECRET.search(command.get(key, "")) for key in ("stdout", "stderr")):
             command = {k: v for k, v in command.items() if k not in ("stdout", "stderr")}
             command["output_withheld"] = True
-        body = None
         if call["name"] == "run_command" and call["args"]["argv"][0] == "python-export":
             body = artifacts.extract(call["args"]["argv"][1], command)
         result["command"] = command

@@ -117,6 +117,17 @@ def extract(name, command):
     ):
         return None
     try:
+        ref, raw = unpack(name, item)
+    except ValueError:
+        command.update(status="artifact_error", reason="invalid_output")
+        return None
+    command["artifact"] = ref
+    return raw
+
+
+def unpack(name, item):
+    """Verify a single complete transfer before assigning a private reference."""
+    try:
         encoded = item["data"]
         if not isinstance(encoded, str) or len(encoded) > 65536:
             raise ValueError()
@@ -131,13 +142,12 @@ def extract(name, command):
             raise ValueError()
         kind = _type(name, raw)
     except (ValueError, TypeError, KeyError, zlib.error):
-        command.update(status="artifact_error", reason="invalid_output")
-        return None
-    command["artifact"] = {
+        raise ValueError("invalid_output") from None
+    ref = {
         "id": str(uuid4()),
         "name": name,
         "format": kind,
         "bytes": len(raw),
         "sha256": digest,
     }
-    return raw
+    return ref, raw

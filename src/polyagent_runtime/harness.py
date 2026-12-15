@@ -105,6 +105,9 @@ def _generation_schema(model):
         items = properties["changes" if model is ws.Patch else "argv"]
         items.pop("minItems")
         items.pop("maxItems")
+    if model is ws.Collect:
+        properties["pages"].pop("minItems")
+        properties["pages"].pop("maxItems")
     if model is ws.Browser:
         for key in ("tabs", "files"):
             properties[key].pop("minItems")
@@ -405,6 +408,7 @@ def invoke(
                 t
                 for t in WORKSPACE_TOOLS
                 if (job.get("browser") or t["function"]["name"] != "workspace_browser")
+                and (job.get("browser_collection") or t["function"]["name"] != "workspace_collect")
                 and (
                     t["function"]["name"] != "workspace_interact"
                     or (

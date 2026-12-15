@@ -293,6 +293,139 @@ async function observe(browser, {files, browser: request}) {
   }
 }
 
+// Follow only literal, approved links in static synthetic documents. Every selected
+// file is in memory. The browser never receives a host path or a remote fallback.
+async function collect(browser, files, {pages, query, download}) {
+  const context = await browser.newContext({
+    javaScriptEnabled: false, serviceWorkers: 'block', acceptDownloads: !!download
+  })
+  context.setDefaultTimeout(2000)
+  let expected, unexpected = false
+  const requests = []
+  await context.route('**/*', async route => {
+    const req = route.request()
+    if (!expected || req.url() !== origin + expected || req.method() !== 'GET' ||
+        req.redirectedFrom() || (!req.isNavigationRequest() && expected !== download)) {
+      unexpected = true
+      return route.abort('blockedbyclient')
+    }
+    const name = expected
+    expected = null
+    requests.push(name)
+    return route.fulfill({
+      body: Buffer.from(files[name]),
+      contentType: name === download ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8',
+      headers: {
+        ...(name === download ? {'Content-Disposition': 'attachment; filename="' + name + '"'} : {}),
+        'Content-Security-Policy': "sandbox allow-downloads allow-same-origin; default-src 'none'; base-uri 'none'; form-action 'none'",
+        'X-Content-Type-Options': 'nosniff'
+      }
+    })
+  })
+  const page = await context.newPage()
+  page.on('popup', () => { unexpected = true })
+  const queue = [pages[0]]
+  const sources = [], hits = []
+  let omitted = 0, excluded = 0, selected
+  for (const path of queue) {
+    expected = path
+    const response = await page.goto(origin + path)
+    if (expected || !response?.ok() || page.url() !== origin + path || page.frames().length !== 1 ||
+        digest(await response.body()) !== digest(files[path])) throw Error('source mismatch')
+    const doc = await page.evaluate(({query, download}) => {
+      const tags = new Set('HTML HEAD TITLE META BODY P MAIN DIV SPAN ARTICLE SECTION NAV FOOTER HEADER H1 H2 H3 A UL OL LI TABLE THEAD TBODY TR TH TD BR B I EM STRONG'.split(' '))
+      const attrs = new Set(['lang', 'charset', 'href', 'download', 'id'])
+      for (const el of document.querySelectorAll('*')) {
+        if (!tags.has(el.tagName) || el.getAttributeNames().some(k => !attrs.has(k))) throw Error('active content')
+      }
+      const links = []
+      let index = -1, excluded = 0
+      const anchors = [...document.querySelectorAll('a')]
+      if (anchors.length > 64) throw Error('link limit')
+      anchors.forEach((node, i) => {
+        const path = node.getAttribute('href')
+        if (!node.checkVisibility() || !node.innerText.trim() || !path ||
+            node.href !== location.origin + '/' + path) {
+          excluded++
+        } else if (node.hasAttribute('download')) {
+          if (!download || path !== download || node.download !== download) excluded++
+          else if (index !== -1) throw Error('ambiguous download')
+          else index = i
+        } else links.push(path)
+      })
+      const matches = []
+      let count = 0
+      const blocks = document.querySelectorAll('h1,h2,h3,p,li,tr')
+      blocks.forEach((block, position) => {
+        if (!block.checkVisibility()) return
+        const line = block.innerText.trim()
+        const start = line.indexOf(query)
+        if (start === -1) return
+        count++
+        if (matches.length < 8) {
+          const snippet = Array.from(line.slice(start)).slice(0, 160).join('')
+          matches.push({position, tag: block.localName, snippet})
+        }
+      })
+      return {title: Array.from(document.title).slice(0, 80).join(''), matches, count, links, index, excluded}
+    }, {query, download})
+    const links = []
+    for (const link of doc.links) {
+      if (!pages.includes(link)) { excluded++; continue }
+      if (!links.includes(link)) links.push(link)
+      if (!queue.includes(link)) queue.push(link)
+    }
+    excluded += doc.excluded
+    sources.push({path, title: doc.title, links, sha256: digest(files[path]),
+      bytes: Buffer.byteLength(files[path]), count: doc.count})
+    const shown = doc.matches.slice(0, 8 - hits.length)
+    omitted += doc.count - shown.length
+    hits.push(...shown.map(hit => ({path, ...hit})))
+    if (doc.index !== -1) {
+      if (selected) throw Error('multiple download targets')
+      selected = {path, index: doc.index}
+    }
+  }
+  let artifact
+  if (download) {
+    if (!selected) throw Error('missing download')
+    if (page.url() !== origin + selected.path) {
+      expected = selected.path
+      await page.goto(origin + selected.path)
+      if (expected || page.url() !== origin + selected.path) throw Error('missing source')
+    }
+    const link = page.locator('a').nth(selected.index)
+    if (await link.getAttribute('download') !== download || await link.getAttribute('href') !== download)
+      throw Error('target changed')
+    expected = download
+    // A Chromium anchor download can bypass route interception. Use a routed
+    // navigation to the verified URI and an attachment response instead.
+    const [transfer] = await Promise.all([
+      page.waitForEvent('download'),
+      page.goto(origin + download).catch(error => {
+        if (!error.message.includes('Download is starting')) throw error
+      })
+    ])
+    if (transfer.url() !== origin + download || transfer.suggestedFilename() !== download)
+      throw Error('file mismatch')
+    let size = 0
+    const blocks = []
+    for await (const part of await transfer.createReadStream()) {
+      size += part.length
+      if (size > 49152) throw Error('oversized download')
+      blocks.push(part)
+    }
+    const bytes = Buffer.concat(blocks)
+    if (expected || await transfer.failure() || !bytes.equals(Buffer.from(files[download])))
+      throw Error('incomplete download')
+    artifact = {data: bytes.toString('base64'), sha256: digest(bytes), bytes: size}
+  }
+  await context.close()
+  if (unexpected) throw Error('unexpected request')
+  return {version: browser.version(), sources, hits, omitted, excluded, requests,
+    downloaded_from: selected?.path || '', artifact}
+}
+
 async function main() {
   let input = ''
   for await (const chunk of process.stdin) input += chunk
@@ -301,7 +434,10 @@ async function main() {
   })
   try {
     if (browser.version() !== '160.0.8195.19') throw Error('unexpected version')
-    const result = await observe(browser, JSON.parse(input))
+    const job = JSON.parse(input)
+    const result = job.browser.collection
+      ? await collect(browser, job.files, job.browser.collection)
+      : await observe(browser, job)
     process.stdout.write(JSON.stringify(result))
   } finally {
     await browser.close()
