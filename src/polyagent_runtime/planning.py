@@ -116,3 +116,11 @@ class PlanRevision(Draft):
             == {key for key in ("goal", "success") if getattr(t, key).strip() in proposed}
             for t in self.tasks
         )
+
+
+class PlanControl(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    action: Literal["pause", "resume", "cancel"]
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")

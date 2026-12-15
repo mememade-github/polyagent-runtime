@@ -114,6 +114,7 @@ runtime_request "$base/runs/$rid/events"
 | `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
 | `GET /runs/{id}/tasks` | Read the [task states](#run-and-review-a-planned-task) for a successful planning run. |
 | `POST /runs/{id}/revisions` | [Confirm or amend the complete plan](#confirm-a-plan) with an approval-enabled credential. |
+| `POST /runs/{id}/control` | [Pause, resume or cancel a confirmed plan](#control-a-plan) with an approval-enabled credential. |
 | `POST /runs/{id}/review` | Record a decision about one completed task run using its result digest. |
 | `GET /inbox` | Lists terminal runs awaiting a [receipt](#results-inbox) from this credential ID. |
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
@@ -199,11 +200,27 @@ Check `revision` on the tasks response for the latest decision. Compare its `cha
 
 For each ready task, send a separate assignment to the original session. To use a new child session, add `"branch_files":["square.py"]` inside `task` in the [assignment example](#run-and-review-a-planned-task). List every required workspace file exactly once. Omit anything that the guest should not read. The server copies just these files from the pinned parent. For a plan without a workspace use `"branch_files":[]`. Omit the field to keep serial execution in the parent.
 
-Each branch needs its own request key, approval and result review. Use multiple workers for concurrent execution. While children are active, the parent accepts other ready branches of the same plan and blocks ordinary submissions, serial assignments and uploads. No further run or upload can target a child session. Inspect each child's `session_id` and `run_id` in the task view. Pause, resume or cancel each child by its run ID. The planning run already ended. Its ID cannot stop active children.
+Each branch needs its own request key, approval and result review. Use multiple workers for concurrent execution. While children are active, the parent accepts other ready branches of the same plan and blocks ordinary submissions, serial assignments and uploads. No further run or upload can target a child session. Inspect each child's `session_id` and `run_id` in the task view. Use each child’s run ID for individual controls. Use the [plan control endpoint](#control-a-plan) to act on every active child.
 
 On a failed or interrupted branch inspect its effects and guest cleanup. Independent children can continue. A join waits for every task in its `after` list to be accepted. After a restart, read those decisions before submitting the join. Retry with its original key to recover the assigned run. Inspect `prerequisites` on the queued event for the results it references. Set up and review the combined test separately. A join runs against its own selection of the original files. It never merges edits or copies a child's output into another model request.
 
 The budget's `held_followups` counts places held for branch proposals. Each reduces `remaining` by one request and 8,192 tokens until it becomes a metered attempt or the branch ends. It does not count in `model_usage` before reservation.
+
+### Control a plan
+
+Use a credential with `approve`. Send the following body to `POST /runs/{plan_id}/control`, substituting the latest confirmed digest from the tasks response and a fresh ID of 32 lowercase hexadecimal digits.
+
+```json
+{"action":"pause","id":"<control ID>","digest":"<confirmed digest>"}
+```
+
+Read `GET /runs/{plan_id}/tasks` after the response. The response records a decision and the child runs it changed. An exact retry by the same credential returns the recorded decision. The task view reports the latest `control`, current `inactive` reason and child runs with `unreleased_guests`.
+
+- A pause blocks further assignments, decisions on task results and individual resumes. While `inactive` is `pausing`, a dispatched command may still return. Wait for `paused` and inspect individual outcomes. A deadline or failure may have ended a task.
+- Send `resume` with the matching pause ID. The plan resumes only the active children that it paused. Resume earlier individual pauses separately. Expired approvals and changed inputs cannot be reused. Resolve an expired wait before retrying.
+- Send `cancel` with a new ID to end outstanding work and prevent later assignments. The cancellation is final. Check each child's jobs and the list of unreleased guests until cleanup is confirmed. An operation that started without a receipt has an unknown effect. Reconcile it before assigning replacement work.
+
+The completed planning run keeps its original result. The ordinary run controls apply to one active run.
 
 ### Answer a question
 

@@ -159,6 +159,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS command_handoff ON events (run_id,(data->>'app
 CREATE UNIQUE INDEX IF NOT EXISTS plan_task ON events
     (session_id,(data->'task'->>'plan_id'),(data->'task'->>'id'))
     WHERE kind='run.queued' AND data ? 'task';
+CREATE UNIQUE INDEX IF NOT EXISTS plan_control ON events(run_id,(data->>'action'),(data->>'id'))
+    WHERE kind='plan.controlled';
 CREATE UNIQUE INDEX IF NOT EXISTS plan_revision ON events(run_id,(data->>'base'))
     WHERE kind='plan.confirmed';
 CREATE UNIQUE INDEX IF NOT EXISTS task_review ON events(run_id) WHERE kind='task.reviewed';
@@ -482,7 +484,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
         WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read',
             'pause.requested', 'run.paused', 'run.resumed')
         WHEN 'polyagent_approver' THEN kind IN (
-            'plan.confirmed', 'task.reviewed', 'preview.granted', 'preview.revoked', 'terminal.input', 'input.answered', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
+            'plan.controlled', 'plan.confirmed', 'task.reviewed', 'preview.granted', 'preview.revoked', 'terminal.input', 'input.answered', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
                     (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
                  OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))

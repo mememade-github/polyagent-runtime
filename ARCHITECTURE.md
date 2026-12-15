@@ -108,6 +108,8 @@ These checks apply to explicitly assigned tasks. An ordinary run cannot satisfy 
 
 Each branch spends from the same plan. When a worker proposes a tool it holds the next model turn against the shared budget. The hold becomes an attempt at reservation. An unused hold stops counting at termination. A pending or unreported attempt stays charged. A late overage and a new assignment take the same transaction advisory lock for the plan. Settlement locks active children by ID before locking the plan and rechecking outstanding reviews. Tool dispatch checks the remaining allowance again. Each child has its own lease, approval and guest. The plan is a completed proposal with no running worker.
 
+A [plan control](REFERENCE.md#control-a-plan) takes the membership lock, locks active children by ID and locks the submitting session. It records the affected child IDs and a single `plan.controlled` event under the approval role in the same transaction as the child transitions. A pause of a running child is a request for a checkpoint. Resume validates every surviving checkpoint it owns before the transaction can commit. A cancellation fences further execution under the run locks. Guest releases can arrive later. Successful results and decisions already committed remain inspectable.
+
 ### What a successful answer establishes
 
 The default success condition is an answer. A model can return the expected text without reading a document. For tasks that require specific reads, submit their paths and versions in [`required_reads`](REFERENCE.md#http-example). They are part of the idempotent request. The agent sees these references appended to the current question, and the normal context limit still applies. Each proposed read still needs a separate grant.

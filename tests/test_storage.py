@@ -11,7 +11,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from polyagent_runtime.planning import Assignment, PlanRevision
+from polyagent_runtime.planning import Assignment, PlanControl, PlanRevision
 from polyagent_runtime.storage import Limits, StorageError, Store, _binding
 
 PATH = "/memories/note.txt"
@@ -1563,3 +1563,75 @@ def test_parallel_hold_release_on_cancel_or_late_report(store, owner, overage):
             store.cancel(owner, r)
             assert store.tasks(owner, plan)["budget"]["remaining"]["tokens"] == (n + 1) * 8192
     assert store.tasks(owner, plan)["budget"]["held_followups"] == 0
+
+
+def test_pause_and_cancel_confirmed_plan(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(requests=5), 15, fork=True)
+    one = start("a")
+    individual = uuid4().hex
+    assert store.pause(owner, one, individual, "op") == "paused"
+    digest = store.tasks(owner, plan)["digest"]
+    pause = PlanControl(action="pause", id=uuid4().hex, digest=digest)
+    resume = PlanControl(action="resume", id=pause.id, digest=digest)
+    cancel = PlanControl(action="cancel", id=uuid4().hex, digest=digest)
+
+    def control(action):
+        return store.control_plan(owner, plan, action, "op")
+
+    with pytest.raises(StorageError, match="conflict"):
+        control(pause.model_copy(update={"digest": "0" * 64}))
+    assert control(pause)["children"] == []
+    with pytest.raises(StorageError, match="conflict"):
+        start("b")
+    with pytest.raises(StorageError, match="conflict"):
+        store.resume(owner, one, individual, "op")
+    assert control(resume)["children"] == []
+    assert store.get_run(owner, one)["status"] == "paused"
+    store.resume(owner, one, individual, "op")
+    two = start("b")
+    g = store.claim("worker", 60, "agent")["generation"]
+    store.request_approval(one, g, CALL, 60)
+    approval = store.get_run(owner, one)["approval"]
+    assert store.claim("other", 60, "agent")["id"] == two
+    pause = PlanControl(action="pause", id=uuid4().hex, digest=digest)
+    result = control(pause)
+    assert set(result["children"]) == {one, two}
+    assert control(pause) == result and store.tasks(owner, plan)["inactive"] == "pausing"
+    with pytest.raises(StorageError, match="conflict"):
+        store.decide(owner, approval["id"], approval["digest"], True, "op")
+    with pytest.raises(StorageError, match="conflict"):
+        control(PlanControl(action="resume", id=pause.id, digest=digest))
+    with pytest.raises(StorageError, match="paused"):
+        store.reserve(two, 1)
+    assert store.tasks(owner, plan)["inactive"] == "paused"
+    assert not store.claim("blocked", 60, "agent")
+    assert control(resume)["children"] == []
+    assert store.tasks(owner, plan)["inactive"] == "paused"
+    current = PlanControl(action="resume", id=pause.id, digest=digest)
+    assert set(control(current)["children"]) == {one, two}
+    store.decide(owner, approval["id"], approval["digest"], True, "op")
+    ready = store.claim("new", 60, "agent")
+    assert ready["id"] == one
+    assert set(control(cancel)["children"]) == {one, two}
+    assert control(cancel)["by"] == "op"
+    with pytest.raises(StorageError, match="conflict"):
+        store.execute_read(one, ready["generation"], CALL)
+    board = store.tasks(owner, plan)
+    assert board["inactive"] == "cancelled" and board["budget"]["held_followups"] == 0
+    assert {t["status"] for t in board["tasks"].values()} == {"cancelled"}
+    assert not store.claim("never", 60, "agent")
+    assert len([e for e in store.events(owner, plan) if e["kind"] == "plan.controlled"]) == 5
+
+
+def test_plan_pause_cannot_revive_replaced_inputs(store, owner):
+    fixed = Store(store.dsn, workspace_image="sha256:" + "b" * 64)
+    sid = fixed.create_session(owner)
+    fixed.put_workspace(owner, sid, {"input.py": "print(1)"}, 0)
+    binding = _draft(fixed, owner, sid, workspace=True)
+    plan = binding["plan_id"]
+    pause = PlanControl(action="pause", digest=binding["digest"], id=uuid4().hex)
+    fixed.control_plan(owner, plan, pause, "reviewer")
+    fixed.put_workspace(owner, sid, {"input.py": "print(2)"}, 1)
+    assert fixed.tasks(owner, plan)["inactive"] == "workspace_changed"
+    with pytest.raises(StorageError, match="conflict"):
+        fixed.control_plan(owner, plan, pause.model_copy(update={"action": "resume"}), "reviewer")

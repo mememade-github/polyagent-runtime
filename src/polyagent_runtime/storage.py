@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
-from .planning import OBSERVATIONS, Assignment, Draft, PlanRevision
+from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -546,6 +546,15 @@ def _result_digest(db, run_id):
     return _digest(rows)
 
 
+def _plan_control(db, plan_id):
+    row = db.execute(
+        """SELECT data FROM events WHERE run_id=%s AND kind='plan.controlled'
+           ORDER BY seq DESC LIMIT 1""",
+        (plan_id,),
+    ).fetchone()
+    return row and row["data"]
+
+
 def _tasks(db, session_id, plan_id):
     """Project one plan from an owner snapshot or under the session lock."""
     original = db.execute(
@@ -572,6 +581,11 @@ def _tasks(db, session_id, plan_id):
         tree = _snapshot(db, session_id, body=False)
         if (tree["version"], tree["digest"]) != (source["input_revision"], source["input_digest"]):
             stale = "workspace_changed"
+    control = _plan_control(db, plan_id)
+    if control and control["action"] == "cancel":
+        stale = "cancelled"
+    elif not stale and control and control["action"] == "pause":
+        stale = "paused"
     rows = db.execute(
         """SELECT r.id,r.session_id, r.status, q.data->'task' AS assignment, q.data->>'recipient' AS assignee,
                   f.data->>'error' AS error, v.data AS review,
@@ -617,7 +631,16 @@ def _tasks(db, session_id, plan_id):
             )
         else:
             item["status"] = "blocked" if (stale or missing or not revision) else "ready"
+    if stale == "paused" and any(t["status"] == "pausing" for t in items.values()):
+        stale = "pausing"
+    cleanup = db.execute(
+        """SELECT g.run_id FROM guests g JOIN runs r ON r.id=g.run_id
+           WHERE r.plan_id=%s AND g.released_at IS NULL ORDER BY g.run_id""",
+        (plan_id,),
+    ).fetchall()
     return {
+        "control": control,
+        "unreleased_guests": [g["run_id"] for g in cleanup],
         "plan_id": plan_id,
         "budget": _budget(db, plan_id),
         "prompt": source["prompt"],
@@ -685,6 +708,7 @@ class Store:
                           AND to_regclass('polyagent.cell_result') IS NOT NULL
                           AND to_regclass('polyagent.command_handoff') IS NOT NULL
                           AND to_regclass('polyagent.plan_task') IS NOT NULL
+                          AND to_regclass('polyagent.plan_control') IS NOT NULL
                           AND to_regclass('polyagent.plan_revision') IS NOT NULL
                           AND to_regclass('polyagent.task_review') IS NOT NULL
                           AND to_regclass('polyagent.plan_members') IS NOT NULL
@@ -932,6 +956,7 @@ class Store:
         _require(row, "conflict")
         if kind in (
             "plan.confirmed",
+            "plan.controlled",
             "task.reviewed",
             "input.answered",
             "terminal.input",
@@ -1000,6 +1025,64 @@ class Store:
             _require(changed, "conflict")
             data = {**decision, "digest": digest, "changed": changed}
             self._append(db, {**run, "worker": by}, "plan.confirmed", data)
+            return data
+
+    def control_plan(self, owner, plan_id, command: PlanControl, by):
+        """Fence new assignments and control all active members in one commit."""
+        _require(isinstance(command, PlanControl) and _text(by))
+        decision = {**command.model_dump(), "by": by, "basis": "approve_flag"}
+        with self._transaction("api", owner) as db:
+            _lock_members(db, plan_id)
+            if previous := db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='plan.controlled'
+                   AND data->>'action'=%s AND data->>'id'=%s""",
+                (plan_id, command.action, command.id),
+            ).fetchone():
+                data = previous["data"]
+                _require(all(data[k] == v for k, v in decision.items()), "conflict")
+                return data
+            children = db.execute(
+                """SELECT * FROM runs WHERE plan_id=%s AND status IN
+                   ('queued','running','awaiting_approval') ORDER BY id FOR UPDATE""",
+                (plan_id,),
+            ).fetchall()
+            plan = db.execute(
+                """SELECT r.* FROM runs r JOIN sessions s ON r.session_id=s.id
+                   WHERE r.id=%s AND r.status='succeeded' FOR UPDATE OF s""",
+                (plan_id,),
+            ).fetchone()
+            _require(plan, "not_found")
+            board = _tasks(db, plan["session_id"], plan_id)
+            _require(
+                board["revision"]
+                and board["digest"] == command.digest
+                and board["inactive"] in (None, "paused", "pausing")
+                and any(t["status"] != "accepted" for t in board["tasks"].values()),
+                "conflict",
+            )
+            prior = board["control"]
+            if command.action == "pause":
+                _require(not board["inactive"], "conflict")
+            elif command.action == "resume":
+                _require(board["inactive"] == "paused" and prior["id"] == command.id, "conflict")
+            changed = []
+            for child in children:
+                if command.action == "cancel":
+                    _release(db, child, "cancelled")
+                    self._append(
+                        db, {**child, "worker": by}, "run.cancelled", {"plan_control": command.id}
+                    )
+                elif command.action == "pause":
+                    if _pause(db, child):
+                        continue
+                    self._pause_run(db, child, command.id, by)
+                else:
+                    if child["id"] not in prior["children"]:
+                        continue
+                    self._resume_run(db, child, command.id, by)
+                changed.append(child["id"])
+            data = {**decision, "children": changed}
+            self._append(db, {**plan, "worker": by}, "plan.controlled", data)
             return data
 
     def review_task(self, owner, run_id, digest, accept, by):
@@ -1465,62 +1548,73 @@ class Store:
     def pause(self, owner, run_id, tag, by):
         with self._transaction("api", owner) as db:
             run = _run(db, run_id)
-            _require(run["status"] in ("queued", "running", "awaiting_approval"), "conflict")
-            previous = _pause(db, run)
-            if previous:
-                _require(previous["id"] == tag, "conflict")
-                return "paused" if previous["confirmed_at"] else "pausing"
-            row = db.execute(
-                """INSERT INTO pauses(run_id,session_id,tenant_id,user_id,id,requested_by)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
-                (run_id, run["session_id"], *owner, tag, by),
-            ).fetchone()
-            _require(row, "conflict")
-            actor = {**run, "worker": by}
-            self._append(db, actor, "pause.requested", {"id": tag})
-            if run["status"] == "running":
-                return "pausing"
-            self._confirm_pause(db, actor, row)
-            return "paused"
+            return self._pause_run(db, run, tag, by)
+
+    def _pause_run(self, db, run, tag, by):
+        run_id = run["id"]
+        _require(run["status"] in ("queued", "running", "awaiting_approval"), "conflict")
+        previous = _pause(db, run)
+        if previous:
+            _require(previous["id"] == tag, "conflict")
+            return "paused" if previous["confirmed_at"] else "pausing"
+        row = db.execute(
+            """INSERT INTO pauses(run_id,session_id,tenant_id,user_id,id,requested_by)
+               VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+            (run_id, run["session_id"], run["tenant_id"], run["user_id"], tag, by),
+        ).fetchone()
+        _require(row, "conflict")
+        actor = {**run, "worker": by}
+        self._append(db, actor, "pause.requested", {"id": tag})
+        if run["status"] == "running":
+            return "pausing"
+        self._confirm_pause(db, actor, row)
+        return "paused"
 
     def resume(self, owner, run_id, tag, by):
         with self._transaction("api", owner) as db:
             run = _run(db, run_id)
-            pause = db.execute(
-                "SELECT * FROM pauses WHERE run_id=%s AND id=%s", (run_id, tag)
-            ).fetchone()
-            _require(pause and pause["confirmed_at"], "conflict")
-            if pause["resumed_at"]:
-                return
-            checkpoint = _checkpoint(db, run, tag)
-            _require(
-                run["status"] == checkpoint["return_to"]
-                and run["generation"] == checkpoint["generation"]
-                and run["workspace_image"] == checkpoint["image"]
-                and (
-                    not run["workspace_image"]
-                    or (
-                        self.workspace_image == run["workspace_image"]
-                        and _snapshot(db, run["session_id"], body=False) == checkpoint["revision"]
-                    )
-                ),
-                "conflict",
-            )
-            _require(_time_remaining(db, run), "time_limit")
-            if run["status"] == "awaiting_approval":
-                approval = _approval(db, run)
-                _require(approval["id"] == checkpoint["approval_id"], "conflict")
-                _require(not _expired(db, approval), "expired")
-            self._append(
-                db,
-                {**run, "worker": by},
-                "run.resumed",
-                {"id": tag, "cursor": checkpoint["cursor"]},
-            )
-            db.execute(
-                "UPDATE pauses SET resumed_at=clock_timestamp() WHERE run_id=%s AND id=%s",
-                (run_id, tag),
-            )
+            if run["plan_id"]:
+                control = _plan_control(db, run["plan_id"])
+                _require(not control or control["action"] == "resume", "conflict")
+            self._resume_run(db, run, tag, by)
+
+    def _resume_run(self, db, run, tag, by):
+        run_id = run["id"]
+        pause = db.execute(
+            "SELECT * FROM pauses WHERE run_id=%s AND id=%s", (run_id, tag)
+        ).fetchone()
+        _require(pause and pause["confirmed_at"], "conflict")
+        if pause["resumed_at"]:
+            return
+        checkpoint = _checkpoint(db, run, tag)
+        _require(
+            run["status"] == checkpoint["return_to"]
+            and run["generation"] == checkpoint["generation"]
+            and run["workspace_image"] == checkpoint["image"]
+            and (
+                not run["workspace_image"]
+                or (
+                    self.workspace_image == run["workspace_image"]
+                    and _snapshot(db, run["session_id"], body=False) == checkpoint["revision"]
+                )
+            ),
+            "conflict",
+        )
+        _require(_time_remaining(db, run), "time_limit")
+        if run["status"] == "awaiting_approval":
+            approval = _approval(db, run)
+            _require(approval["id"] == checkpoint["approval_id"], "conflict")
+            _require(not _expired(db, approval), "expired")
+        self._append(
+            db,
+            {**run, "worker": by},
+            "run.resumed",
+            {"id": tag, "cursor": checkpoint["cursor"]},
+        )
+        db.execute(
+            "UPDATE pauses SET resumed_at=clock_timestamp() WHERE run_id=%s AND id=%s",
+            (run_id, tag),
+        )
 
     def cancel(self, owner: Owner, run_id: str) -> bool:
         """Fence further work and return whether guest cleanup remains unconfirmed."""
