@@ -22,7 +22,7 @@ from langchain_core.tools import StructuredTool
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
-from . import desktop, planning
+from . import desktop, guidance, planning
 from . import workspace as ws
 from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
 from .storage import QUESTION_POLICY, REQUEST_TOKENS, Question
@@ -529,6 +529,10 @@ def invoke(
         index = [{"role": "user", "content": "Memory index: " + json.dumps(entries)}]
 
     # Trim whole pairs before entering the graph. Keep the current prompt intact.
+    if bundle := job.get("workspace_guide"):
+        instructions = bundle["organization"] + "\n" + guidance.BOUNDARY + "\n" + instructions
+        offered = {item["function"]["name"] for item in model._definitions}
+        index = guidance.prefix(bundle, offered & set(job["policy_tools"])) + index
     limit = 16000 - (FOLLOW_UP if model._agent else 0) - _size(model._previous) - _size(index)
     while history and sum(len(row["content"]) for row in history) + len(prompt) > limit:
         history = history[2:]

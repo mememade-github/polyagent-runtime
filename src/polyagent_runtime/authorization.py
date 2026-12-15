@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import desktop
+from . import desktop, guidance
 from . import workspace as ws
 from .gateway import _endpoint, _service_url
 
@@ -37,6 +37,7 @@ class Channel(Record):
 
 
 class Subject(Record):
+    workspace_guide: guidance.Guide | None = Field(default=None, exclude_if=lambda v: v is None)
     capture: list[Literal["image", "screen", "audio"]] = Field(
         default_factory=list, exclude_if=lambda value: not value
     )
@@ -147,6 +148,11 @@ class Rules(Record):
                 raise ValueError("invalid_catalog")
         projects = set(self.document_projects.values())
         for s in self.subjects:
+            if s.workspace_guide and (
+                self.workspace not in s.access
+                or any(not set(entry.requires) <= TOOLS for entry in s.workspace_guide.skills)
+            ):
+                raise ValueError("invalid_workspace_guide")
             if len(projects.intersection(s.access)) > 1:
                 raise ValueError("multiple_memory_projects")
             if s.capture and (

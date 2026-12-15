@@ -139,6 +139,34 @@ runtime_request "$base/runs/$rid/events"
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
+### Pin workspace guidance
+
+Upgrade the API and workers together. To configure a requester, add an optional `workspace_guide` to that subject in the installed policy. It applies to every workspace run for that credential, including independent tasks. Use a different credential for a different project. Use only material cleared for the whole session and its authorized readers. The private journal includes the full guide, including metadata for unadvertised skills.
+
+Build the policy field from the reviewed UTF-8 text in the session file map. For example, given the approved map `files` and the requester dictionary `subject`, use the following code.
+
+```python
+from hashlib import sha256
+
+def pin(path):
+    return sha256(files[path].encode("utf-8")).hexdigest()
+
+path = "skills/review/SKILL.md"
+subject["workspace_guide"] = {
+    "organization": "Read only the approved project notes.",
+    "directory": "src",
+    "references": {p: pin(p) for p in ["AGENTS.md", "src/AGENTS.md"]},
+    "skills": [{
+        "name": "review", "description": "Review the project notes.",
+        "path": path, "sha256": pin(path), "requires": ["workspace_read"]
+    }]
+}
+```
+
+Select up to 16 files explicitly from the root through the named directory. An empty directory selects the root. The accepted filenames are `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `copilot-instructions.md`, ignoring case. Files appear from shallowest to deepest and then by path at each depth. Supply the same pinned files in any branch selection. Keep references short enough for the model input limit. An absent or changed file returns `context_changed`. Review changes and install the new hashes before retrying with a fresh key.
+
+Register at most 32 skills with unique lowercase names made of letters, digits and single internal hyphens. Each path ends in the registered name followed by `/SKILL.md`. The catalog displays metadata only for skills whose required tools and `workspace_read` are available. Inspect the path, revision and offset at each read approval. The ordinary workspace grants still control every file, including files absent from this catalog. Keep restricted materials out of the workspace. No repository script runs on discovery. Configure the actual tool restrictions in the policy classes. Inspect `run.queued`, `policy.model` and the proposed call together to resolve a conflict. After rotation discard stale proposals and resubmit under the new rules.
+
 ### Choose a memory index
 
 Upgrade the API and workers together after migration. An index needs an installed policy. List each memory path under `documents` with its content class. For a project path add an entry such as `"document_projects":{"/memories/red-note.txt":"red"}`. Define `red` as a separate class with the permitted purposes, targets and tools. Add it to the project credential's access and to the corresponding reviewer. A subject can hold at most one project class. Assign separate credential IDs to different projects. Keep project classes and their paths stable. Each logical path belongs to one owner-wide namespace. Use distinct names for different projects. Paths outside this map remain personal to the owner and are subject to their own classification.

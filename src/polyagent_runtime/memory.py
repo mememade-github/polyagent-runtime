@@ -10,6 +10,7 @@ from pydantic import Field, model_validator
 from . import access, authorization
 from . import workspace as ws
 from .storage import (
+    _check_guide_version,
     _completed,
     _digest,
     _memory_lock,
@@ -65,7 +66,7 @@ def _classes(rules, actor, path):
     return labels
 
 
-def _dependencies(db, rules, event_id, labels, proposed):
+def _dependencies(db, rules, version, event_id, labels, proposed):
     """Follow only selected summaries, sent history and completed document reads."""
     unavailable = authorization.unavailable(db, rules)
     pending = [event_id]
@@ -92,6 +93,7 @@ def _dependencies(db, rules, event_id, labels, proposed):
             _require(attempt["history_ids"] is not None, "memory_changed")
             pending.extend(attempt["history_ids"])
         request = run["data"]
+        _check_guide_version(request, version)
         for key in request.get("summaries", {}):
             predecessor = request["prerequisites"][key]["run_id"]
             prior = db.execute(
@@ -217,7 +219,7 @@ def _preview(db, owner, run_id, author, spec):
             "conflict",
         )
         data = spec.text if spec.text is not None else src["answer"]
-        sources = _dependencies(db, rules, spec.event_id, labels, data)
+        sources = _dependencies(db, rules, version, spec.event_id, labels, data)
         if op in ("insert", "rename", "retire"):
             sources.extend(prior["sources"])
         if op == "insert":

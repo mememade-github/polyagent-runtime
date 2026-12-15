@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import access, artifacts, authorization, collection, desktop, retrieval, uploads
+from . import access, artifacts, authorization, collection, desktop, guidance, retrieval, uploads
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -183,6 +183,26 @@ def _sent_history(db, run, messages):
     return [p["id"] for p in pairs]
 
 
+def _check_guide_version(request, version):
+    if guide := request.get("workspace_guide"):
+        _require(guide["policy"] == version, "policy_changed")
+
+
+def _changed_guidance(db, session, request):
+    if "workspace_image" not in request:
+        return False
+    guide = request.get("workspace_guide")
+    return db.execute(
+        """SELECT 1 FROM sessions s JOIN events q ON q.session_id=s.id
+                JOIN events a ON a.run_id=q.run_id AND a.kind='run.succeeded'
+               WHERE s.id=%s AND a.seq>s.history_after AND q.kind='run.queued'
+                 AND q.data ? 'workspace_image'
+                 AND (q.data->'workspace_guide') IS DISTINCT FROM %s::jsonb
+               LIMIT 1""",
+        (session, Jsonb(guide) if guide else None),
+    ).fetchone()
+
+
 def _stale_history(db, session):
     # Later answers can repeat an indexed version or an approved read even
     # after the original successful turn falls out of the context window.
@@ -215,7 +235,8 @@ def _stale_history(db, session):
 
 def _check_summaries(db, request):
     """Follow only reviews selected for delivery, including their own inputs."""
-    unavailable = authorization.unavailable(db, authorization.current(db)[1])
+    version, rules = authorization.current(db)
+    unavailable = authorization.unavailable(db, rules)
     pending = [request]
     visited = set()
     while pending:
@@ -246,6 +267,7 @@ def _check_summaries(db, request):
                         and _latest_version(db, call["path"]) == call["version"],
                         "memory_changed",
                     )
+            _check_guide_version(row["data"], version)
             pending.append(row["data"])
 
 
@@ -442,6 +464,7 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         actor = evidence["subject"]
     else:
         request = _event(db, run, "run.queued")
+        _check_guide_version(request, version)
         actor = request.get("recipient")
     subject, labels, _, permissions = authorization.context(db, rules, run, actor, call)
     if not prior:
@@ -1948,7 +1971,13 @@ class Store:
                 # A retry cannot assign an old run to a new recipient.
                 if "recipient" not in before:
                     request.pop("recipient", None)
-                for field in ("prerequisites", "branch_source", "summaries", "memory_index"):
+                for field in (
+                    "prerequisites",
+                    "branch_source",
+                    "summaries",
+                    "memory_index",
+                    "workspace_guide",
+                ):
                     if field in before:
                         request[field] = before[field]
                 # Replays use the original pin. Older uploads had no input pin.
@@ -2061,6 +2090,15 @@ class Store:
             if workspace:
                 initial = _snapshot(db, session_id, body=False)
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
+                revision, rules = authorization.current(db)
+                subject = rules and rules.subject(owner, recipient)
+                if subject and subject.workspace_guide:
+                    try:
+                        request["workspace_guide"] = guidance.build(
+                            subject.workspace_guide, revision, _snapshot(db, session_id)["files"]
+                        )
+                    except ValueError:
+                        raise StorageError("context_changed") from None
             if memory is not None:
                 version, rules = authorization.current(db)
                 _memory_lock(db, owner)
@@ -2169,7 +2207,9 @@ class Store:
             if request.get("summaries"):
                 _memory_lock(db, owner)
                 _check_summaries(db, request)
-            if not opening and _stale_history(db, session_id):
+            if not opening and (
+                _stale_history(db, session_id) or _changed_guidance(db, session_id, request)
+            ):
                 # The session lock and single active run place this boundary
                 # after all prior turns and before the newly queued one.
                 db.execute("UPDATE sessions SET history_after=seq WHERE id=%s", (session_id,))
@@ -2836,6 +2876,15 @@ class Store:
                 self._append(db, run, "run.claimed", {"background": True})
                 return claim
             self._append(db, run, "run.claimed", {})
+            policy_tools = []
+            if "workspace_guide" in request:
+                _, current = authorization.current(db)
+                if current:
+                    grants = authorization.context(
+                        db, current, run, request.get("recipient"), request
+                    )[-1]
+                    if grants:
+                        policy_tools = sorted(grants[1])
             return {
                 **claim,
                 "owner": owner,
@@ -2844,6 +2893,8 @@ class Store:
                 "speech": bool(request.get("channel", {}).get("speech")),
                 "partial_output": request.get("partial_output", False),
                 "memory_index": request.get("memory_index"),
+                "workspace_guide": request.get("workspace_guide"),
+                "policy_tools": policy_tools,
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -3015,6 +3066,42 @@ class Store:
                 authorization.remember(db, run["session_id"], labels, origins)
                 target = rules.resolve(destination)
                 permitted = names & permissions[1] if permissions else set()
+                guide = request.get("workspace_guide")
+                profile = subject and subject.workspace_guide if run["workspace_image"] else None
+                context = {}
+                if guide or profile:
+                    _require(guide and profile and guide["policy"] == version, "policy_changed")
+                    try:
+                        actual = guidance.build(
+                            profile, version, _snapshot(db, run["session_id"])["files"]
+                        )
+                    except ValueError:
+                        raise StorageError("context_changed") from None
+                    _require(guide == actual, "context_changed")
+                    prefix = guidance.prefix(guide, permitted)
+                    _require(
+                        messages
+                        and messages[0]["role"] == "system"
+                        and guide["organization"] + "\n" + guidance.BOUNDARY
+                        in messages[0]["content"]
+                        and messages[1 : 1 + len(prefix)] == prefix,
+                        "context_changed",
+                    )
+                    context = {
+                        "context": {
+                            "version": version,
+                            "guide": _digest(guide),
+                            "messages": _digest(messages),
+                            "precedence": "organization",
+                            "directory": guide["directory"],
+                            "references": [item["path"] for item in guide["references"]],
+                            "skills": [
+                                item["name"]
+                                for item in guide["skills"]
+                                if guidance.available(item, permitted)
+                            ],
+                        }
+                    }
                 if (
                     not permissions
                     or not authorization.matches(subject, request)
@@ -3086,6 +3173,7 @@ class Store:
                         "deployment": rules.targets[target].deployment if target else None,
                         "tools": sorted(permitted) if not reason else [],
                         "decision": reason or "allowed",
+                        **context,
                     },
                 )
                 names = permitted
@@ -4650,7 +4738,10 @@ class Store:
                     self._stop(db, run, "required_check_failed", tokens)
                     return
             answer = {"result": result, **tokens}
-            if _event(db, run, "run.queued").get("planning"):
+            request = _event(db, run, "run.queued")
+            if "workspace_guide" in request:
+                _check_guide_version(request, authorization.current(db)[0])
+            if request.get("planning"):
                 try:
                     draft = Draft.parse_answer(result)
                 except (ValueError, RecursionError):

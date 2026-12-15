@@ -346,6 +346,7 @@ def create_app(
             "policy_reviewer": 403,
             "policy_changed": 409,
             "memory_changed": 409,
+            "context_changed": 409,
             "time_limit": 410,
             "expired": 410,
         }.get(str(exc), 422)
