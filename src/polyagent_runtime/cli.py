@@ -7,6 +7,7 @@ import signal
 import subprocess
 from threading import Event
 
+import httpx
 import psycopg
 import uvicorn
 from pydantic import TypeAdapter
@@ -15,6 +16,7 @@ from .api import Principal, create_app, unique_fields
 from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .git_snapshot import SnapshotError, prepare
+from .grading import grade
 from .runner import Worker
 from .storage import StorageError, Store
 from .telemetry import configure_tracing
@@ -54,11 +56,28 @@ def main():
     snapshot.add_argument("commit")
     snapshot.add_argument("paths", nargs="+")
     snapshot.add_argument("--if-version", required=True, type=int)
+    verify = commands.add_parser(
+        "grade", help="Review or grade a terminal revision on the control host"
+    )
+    verify.add_argument("run_id")
+    verify.add_argument("suite")
+    verify.add_argument("report")
+    verify.add_argument("--port", type=int, default=8787)
+    verify.add_argument("--approve", action="append")
     serving = commands.add_parser("serve")
     serving.add_argument("--host", default="127.0.0.1")
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
+
+    if args.action == "grade":
+        try:
+            launcher = Executor(required("RUNTIME_KVM_IMAGE"), int(required("RUNTIME_KVM_GID")))
+            raise SystemExit(grade(args, required("RUNTIME_REVIEW_TOKEN"), launcher))
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, httpx.HTTPError):
+            raise SystemExit(
+                "Review failed. Check the target, suite, approvals and report."
+            ) from None
 
     if args.action == "prepare-git":
         try:

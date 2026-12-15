@@ -391,3 +391,105 @@ def test_lost_model_send_consumes_the_only_turn(store, processes):
         assert kinds(store, owner, run)[-2:] == ["limit.exceeded", "run.failed"]
     finally:
         leave(store, owner, run)
+
+
+def test_independent_grade_uses_run_revision_and_private_fixtures(store, processes, tmp_path):
+    image = os.getenv("RUNTIME_TEST_KVM_IMAGE")
+    if not image:
+        pytest.skip("Requires KVM")
+    store = Store(store.dsn, workspace_image=image)
+    owner = (uuid4().hex, "operator")
+    sid = store.create_session(owner)
+    port = free_port()
+    token = token_urlsafe()
+    target = {
+        "answer.py": "def compute(a,b): return a-b\n",
+        "judge.py": "print('PASS')",
+        "conftest.py": "raise RuntimeError('bad fixture')",
+    }
+    initial = store.put_workspace(owner, sid, target, 0)
+    ident = {"id": "operator", "tenant": owner[0], "user": owner[1], "token": token}
+    case = {
+        "include": ["answer.py"],
+        "fixtures": {
+            "judge.py": "from answer import compute\nimport os\nassert not os.path.exists('conftest.py') and 'RUNTIME_REVIEW_TOKEN' not in os.environ\nprint('private-answer',compute(117,5))"
+        },
+        "argv": ["python", "judge.py", "held-out-case"],
+        "expected_stdout": "private-answer 122\n",
+    }
+    suite = tmp_path / "private.json"
+    suite.write_text(json.dumps([case]))
+    review_env = {
+        "PATH": os.environ["PATH"],
+        "RUNTIME_KVM_IMAGE": image,
+        "RUNTIME_KVM_GID": os.environ["RUNTIME_TEST_KVM_GID"],
+        "RUNTIME_REVIEW_TOKEN": token,
+    }
+    with FakeInference(KEY, replies=[text("all tests pass"), text("all tests pass")]) as fake:
+        env = environment(
+            store,
+            fake,
+            RUNTIME_KVM_IMAGE=image,
+            RUNTIME_KVM_GID=review_env["RUNTIME_KVM_GID"],
+            RUNTIME_IDENTITIES=json.dumps([ident]),
+        )
+        api = start(processes, env, "serve", "--external-worker", "--port", str(port))
+
+        def ready():
+            try:
+                return httpx.get(f"http://127.0.0.1:{port}/health/live", trust_env=False).is_success
+            except httpx.ConnectError:
+                return False
+
+        until(ready, "review API")
+
+        def grade(run, record, grant=None, code=0):
+            cmd = ["grade", run, str(suite), str(record), "--port", str(port)]
+            if grant:
+                cmd.extend(["--approve", grant])
+            proc = start(processes, review_env, *cmd)
+            out, err = proc.communicate(timeout=60)
+            assert proc.returncode == code, (out, err)
+            assert all(s not in out + err for s in ("private-answer", "held-out-case", token))
+            return [json.loads(line) for line in out.splitlines()]
+
+        def run(key):
+            rid = store.enqueue(owner, sid, key, "fix", "agent", workspace=True)
+            assert once(processes, env) == "processed"
+            assert store.get_run(owner, rid)["status"] == "succeeded"
+            return rid
+
+        first = run("first")
+        store.put_workspace(
+            owner, sid, {**target, "answer.py": target["answer.py"].replace("a-b", "a+b")}, 1
+        )
+        second = run("second")
+        old = tmp_path / "before"
+        new = tmp_path / "after"
+        plan = grade(first, old)[0]
+        assert plan["digest"] == initial["digest"] and plan["version"] == 1 and not old.exists()
+        grant = plan["cases"][0]["approval"]
+        assert grade(second, old, grant, 1) == [] and not old.exists()
+        suite.write_text(json.dumps([{**case, "expected_stdout": "PASS\n"}]))
+        assert grade(first, old, grant, 1) == [] and not old.exists()
+        suite.write_text(json.dumps([case]))
+        wrong = grade(first, old, grant, 1)
+        assert wrong[-1]["cases"][0]["verdict"] == "wrong_output"
+        assert grade(first, old, grant, 1) == []
+        assert [json.loads(row) for row in old.read_text().splitlines()] == wrong
+        plan = grade(second, new)[0]
+        right = grade(second, new, plan["cases"][0]["approval"])
+        assert plan["version"] == 2 and right[-1]["passed"] == right[-1]["total"] == 1
+        assert [r["event"] for r in right] == ["start", "dispatch", "result", "summary"]
+        assert new.stat().st_mode & 0o777 == 0o600
+        assert len(fake.requests) == 2
+        public = json.dumps(
+            [
+                fake.requests,
+                store.events(owner, first),
+                store.events(owner, second),
+                store.workspace(owner, sid),
+            ]
+        )
+        assert all(w not in public for w in ("private-answer", "held-out-case", token))
+        assert api.poll() is None

@@ -1140,3 +1140,30 @@ def test_import_git_revision_then_inspect_and_compare(db, tmp_path):
             assert c.get(url + "/diff?base=1&target=3").status_code == 404
             with pytest.raises(StorageError, match="not_found"):
                 store.workspace_diff((owner[0], "other"), sid, 1, 2)
+
+
+def test_grade_export_replays_granted_edits_and_ignores_later_uploads(db):
+    store, owner, sid = db
+    run, generation = setup_run(db, {"task.py": "bad"})
+    with pytest.raises(StorageError, match="conflict"):
+        store.run_workspace(owner, run)
+    call = proposal("workspace_patch", {"changes": [change("replace", "task.py", "bad", "fixed")]})
+    job = grant(db, run, generation, call)
+    store.execute_workspace(
+        run, job["generation"], job["approved"], Executor(store.workspace_image, 991)
+    )
+    store.finish(run, job["generation"], "done", None)
+    store.put_workspace(owner, sid, {"task.py": "unrelated"}, 2)
+    assert store.enqueue(owner, sid, "id", "fix", "agent", workspace=True) == run
+    saved = store.run_workspace(owner, run)
+    assert saved["version"] == 2 and saved["files"] == {"task.py": "fixed"}
+    with pytest.raises(StorageError, match="not_found"):
+        store.run_workspace((owner[0], "other"), run)
+    nothing = store.enqueue(owner, sid, "next", "fix", "agent", workspace=True)
+    store.cancel(owner, nothing)
+    assert store.run_workspace(owner, nothing)["run_status"] == "cancelled"
+    assert store.run_workspace(owner, nothing)["version"] == 3
+    ordinary = store.enqueue(owner, sid, "ordinary", "fix", "agent")
+    store.cancel(owner, ordinary)
+    with pytest.raises(StorageError, match="not_found"):
+        store.run_workspace(owner, ordinary)

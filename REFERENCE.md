@@ -7,7 +7,7 @@
 
 Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
 
-[`prepare-git`](#import-selected-git-files) prepares a local upload. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
+[`prepare-git`](#import-selected-git-files) prepares a local upload. [`grade`](#independent-workspace-checks) checks the output of a terminal workspace run. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
 
 ### Persistent database
 
@@ -112,6 +112,7 @@ runtime_request "$base/runs/$rid/events"
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status and an approval, result or error code when available. |
+| `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
@@ -281,6 +282,41 @@ Set `required_checks` on a workspace run to check exact standard output against 
 Each distinct argument vector needs its own grant and one place in the tool limit, in addition to any required document reads. The example must be nonempty UTF-8 text of at most 8,192 bytes without NUL or a replacement character. The request event retains a SHA-256 digest of the expected text. Short answers can be guessed from a digest. Use synthetic examples. The model sees each required vector and any observed output. It can propose other calls subject to the usual approvals.
 
 Check `checks` on the run. For each vector, compare the latest tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
+
+### Independent workspace checks
+
+On the dedicated trusted control host, use `grade` to evaluate a terminal run separately from the agent. Set `RUNTIME_REVIEW_TOKEN` to a credential for the session owner. Set `RUNTIME_KVM_IMAGE` to the original reviewed image ID and `RUNTIME_KVM_GID` for the control host. Use only the trusted local API on IPv4 loopback, port 8787 by default. Do not give the token, suite, reports or control socket to the agent.
+
+Create a private JSON array of at most 16 examples, up to 262,144 bytes in total. Prepare the suite independently and validate it with known correct and incorrect submissions. For example, test an implementation of `compute` in `answer.py` with a reviewer-owned driver.
+
+```json
+[
+  {
+    "include": ["answer.py"],
+    "fixtures": {"judge.py":"from answer import compute\nprint(compute(117,5))"},
+    "argv": ["python", "judge.py"],
+    "expected_stdout": "122\n"
+  }
+]
+```
+
+Each case selects at least one submitted file. Exclude submission-side test runners, configuration and support modules unless explicitly required. All other files are absent. The optional `fixtures` supply separate files such as the reviewer's driver. A submission's own `judge.py` is omitted here. Listing a path in both sets is an error. Each guest can inspect that case's arguments and files. Keep the expected result solely in the host criterion. The [exact output and optional build hash](#required-command-outputs) rules apply. Mark a deliberately excluded example with `"skip":true`.
+
+```bash
+polyagent-runtime grade "$RUN_ID" "$SUITE_FILE" "$NEW_REPORT"
+```
+
+Review the trusted suite, selected source and image. This first invocation prints the plan and starts no guest. Its zero exit indicates a fully collected plan. Check each case by zero-based index. To authorize execution, supply the exact approval value for each pending case once, repeating `--approve` for additional cases. Missing, duplicate or stale values prevent execution. For the single example above:
+
+```bash
+polyagent-runtime grade "$RUN_ID" "$SUITE_FILE" "$NEW_REPORT" --approve "$CASE_APPROVAL"
+```
+
+Use the same optional `--port` on both invocations. Each approval binds the target, suite, verifier fingerprint, selected input and report location. These digests confirm a local operator's selection. They are neither credentials nor signatures. The run's existing tool grants do not authorize the verifier. A new private report file is required. Keep reports in a trusted directory. The verifier writes the population before execution, a container and daemon reference before each dispatch, one result per observed case and a final summary. It does not store the arguments, expected answers or captured streams there. Treat the hashes as sensitive. A small answer space may be guessable.
+
+An execution exits zero only when every case passed. Examine the report for skipped cases (including exit 77), missing input, collection errors, empty output, failed commands, wrong answers and verifier errors. A verifier error stops further dispatch. Count remaining pending cases in the population. Retain the review output for empty or malformed suites and the failed attempt when setup or authorization fails before a report can be created. No final summary means the attempt is incomplete. Inspect any unresolved dispatch by full container ID on the original daemon before considering a fresh review. No automatic retry or background cleanup is provided for this standalone command.
+
+Separate the recorded run status and reported model usage from the case verdicts and elapsed times. A cancelled or failed run can leave a useful partial result. A pass describes only the selected observations. It does not certify a model, verify an arbitrary test framework's own claims or change the run's status.
 
 ### Offline Python builds
 

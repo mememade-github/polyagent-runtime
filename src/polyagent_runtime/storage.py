@@ -257,12 +257,7 @@ def _read_evidence(db, run):
     return {"completed": completed, "required": required, "missing": missing}
 
 
-def _checks(db, run):
-    """A later edit invalidates all checks, even if it restores identical text."""
-    request = _event(db, run, "run.queued")
-    required = request.get("required_checks", [])
-    if not required:
-        return []
+def _workspace_chain(db, run, request):
     version, digest = request["input_revision"], request["input_digest"]
     observed = {}
     for call, receipt in _completed(db, run):
@@ -290,6 +285,16 @@ def _checks(db, run):
                 "conflict",
             )
             observed[tuple(call["args"]["argv"])] = (call, command, receipt["approval_id"])
+    return version, digest, observed
+
+
+def _checks(db, run):
+    """A later edit invalidates all checks, even if it restores identical text."""
+    request = _event(db, run, "run.queued")
+    required = request.get("required_checks", [])
+    if not required:
+        return []
+    version, digest, observed = _workspace_chain(db, run, request)
     results = []
     for item in required:
         entry = observed.get(tuple(item["argv"]))
@@ -609,19 +614,18 @@ class Store:
                 (session_id, key),
             ).fetchone()
             if existing:
-                if required_checks:
+                if workspace:
                     before = _event(db, existing, "run.queued")
-                    _require("input_revision" in before and "input_digest" in before, "conflict")
-                    digest = _digest(
-                        {
-                            **request,
-                            "input_revision": before["input_revision"],
-                            "input_digest": before["input_digest"],
-                        }
-                    )
+                    # Replays use the original pin. Older uploads had no input pin.
+                    if "input_revision" in before:
+                        request.update(
+                            input_revision=before["input_revision"],
+                            input_digest=before["input_digest"],
+                        )
+                        digest = _digest(request)
                 _require(existing["request_digest"] == digest, "conflict")
                 return existing["id"]
-            if required_checks:
+            if workspace:
                 initial = _snapshot(db, session_id, body=False)
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
                 digest = _digest(request)
@@ -644,6 +648,28 @@ class Store:
             ).fetchone()
             self._append(db, run, "run.queued", request)
             return run["id"]
+
+    def run_workspace(self, owner: Owner, run_id: str) -> dict:
+        """Export the revision produced by this run, even after a later upload."""
+        _require(self.workspace_image, "workspace_disabled")
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            _require(run["status"] in ("succeeded", "failed", "cancelled"), "conflict")
+            request = _event(db, run, "run.queued")
+            _require(run["workspace_image"] and "input_revision" in request, "not_found")
+            version, digest, _ = _workspace_chain(db, run, request)
+            snapshot = _snapshot(db, run["session_id"], version)
+            _require(snapshot["digest"] == digest, "conflict")
+            return {
+                "run_id": run_id,
+                "session_id": run["session_id"],
+                "run_status": run["status"],
+                "model_usage": _meter(db, run),
+                "image": run["workspace_image"],
+                "version": version,
+                "digest": digest,
+                "files": snapshot["files"],
+            }
 
     def get_run(self, owner: Owner, run_id: str) -> dict:
         with self._transaction("api", owner) as db:

@@ -250,6 +250,10 @@ def create_app(
     def run(run_id: UUID, caller: Caller):
         return store.get_run(caller.owner, str(run_id))
 
+    @app.get("/runs/{run_id}/workspace")
+    def run_workspace(run_id: UUID, caller: Caller):
+        return store.run_workspace(caller.owner, str(run_id))
+
     @app.get("/runs/{run_id}/events")
     def events(
         run_id: UUID, caller: Caller, after: int = 0, last_event_id: int | None = Header(None)
