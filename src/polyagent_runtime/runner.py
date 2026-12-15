@@ -7,7 +7,7 @@ from uuid import uuid4
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
-from . import desktop
+from . import desktop, mcp_calls, mcp_client
 from .executor import Executor
 from .gateway import Gateway, GatewayError, TokenDetail
 from .harness import Usage, invoke
@@ -35,12 +35,28 @@ class _RunGateway:
                 # An unverified route has no matching permission. Preserve a
                 # denial event with the current policy, without deployment data.
                 destination = None
+        menu = None
+        if any(d["function"]["name"] == mcp_calls.NAME for d in definitions):
+            menu = self.store.mcp_menu(self.run, self.generation, args[0])
+            definitions = [
+                {
+                    **d,
+                    "function": {
+                        **d["function"],
+                        "description": d["function"]["description"] + " Entries: " + menu,
+                    },
+                }
+                if d["function"]["name"] == mcp_calls.NAME
+                else d
+                for d in definitions
+            ]
         ordinal, version, names, frame = self.store.begin_model(
             self.run,
             self.generation,
             destination,
             args[0],
             {d["function"]["name"] for d in definitions},
+            **({"menu": menu} if menu else {}),
         )
         if version:
             kwargs["deployment"] = destination["deployment"]
@@ -160,6 +176,8 @@ class Worker:
         usage = Usage()
 
         def execute(call):
+            if call["name"] == mcp_calls.NAME:
+                return self.store.execute_mcp(run, generation, call)
             if call["name"] == "ask_user":
                 return self.store.consume_answer(run, generation, call)
             if call["name"] in desktop.TOOLS:
@@ -247,7 +265,7 @@ class Worker:
             # A lost acknowledgement may follow a commit. Reclaim via the log.
             raise
         except Exception as exc:  # noqa: BLE001 - never log raw SDK errors or abandon a claim
-            if isinstance(exc, (GatewayError, StorageError)):
+            if isinstance(exc, (GatewayError, StorageError, mcp_client.Unavailable)):
                 code = str(exc)
             elif isinstance(exc, ValidationError):
                 code = "invalid_arguments"

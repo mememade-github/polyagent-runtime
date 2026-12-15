@@ -5,12 +5,12 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import desktop, guidance, mcp_client
+from . import desktop, guidance, mcp_calls, mcp_client
 from . import workspace as ws
 from .gateway import _endpoint, _service_url
 
 Name = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
-TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user"}
+TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user", mcp_calls.NAME}
 
 
 class Record(BaseModel):
@@ -307,6 +307,9 @@ def provenance(db, rules, session):
             labels.add(rules.legacy)
         elif source == "@workspace":
             labels.add(rules.workspace)
+        elif source.startswith("@mcp/"):
+            server = rules.mcp.get(source[5:])
+            labels.add(server.result if server else "!unknown")
         elif source in ("@image", "@screen", "@audio", "@caption"):
             labels.add(rules.frames.get(source[1:], "!unknown"))
         else:

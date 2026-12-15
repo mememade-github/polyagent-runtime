@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import Field
 
+from . import mcp_calls
 from . import workspace as ws
 from .api import unique_fields
 from .executor import ExecutionError, payload
@@ -24,6 +25,7 @@ from .storage import MAX_TOOL_CALLS, QUESTION_POLICY, Question, _digest
 class Step(ws.Arguments):
     tool: Literal[
         "ask_user",
+        "mcp_request",
         "read_document",
         "workspace_read",
         "read_output",
@@ -49,6 +51,15 @@ class Task(ws.Arguments):
             if step.tool == "ask_user":
                 _require(self.request.get("allow_questions") is True)
                 _require(step.args == {} and step.output is not None)
+            elif step.tool == mcp_calls.NAME:
+                _require(
+                    self.request.get("mode") == "agent"
+                    and self.request.get("mcp")
+                    and self.request.get("mcp_policy")
+                )
+                mcp_calls.Request.model_validate(step.args).arguments()
+                if step.output is not None:
+                    json.loads(step.output, object_pairs_hook=unique_fields)
             elif step.tool == "read_document":
                 Read.model_validate(step.args)
             else:
@@ -217,6 +228,32 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
         seen.add((field, value))
     if question:
         _require(call["policy"] == QUESTION_POLICY and proposal["effect"] == "input")
+    elif step.tool == mcp_calls.NAME:
+        remote = mcp_calls.Request.model_validate(step.args)
+        _require(
+            call["policy"] == mcp_calls.POLICY
+            and call["server"] == request["mcp"]
+            and call["version"] == request["mcp_policy"] == proposal["authority"]["version"]
+            and proposal["authority"]["subject"] == request["recipient"]
+            and proposal["effect"] == ("remote_call" if remote.kind == "tools" else "remote_read")
+            and _digest(remote.arguments()) == _digest(call["arguments"])
+        )
+        exposure = None
+        for event in events:
+            if event["kind"] == "policy.model":
+                exposure = event["data"]
+            if event["kind"] == "approval.requested" and event["data"]["id"] == proposal["id"]:
+                break
+        _require(
+            exposure
+            and exposure["decision"] == "allowed"
+            and mcp_calls.NAME in exposure["tools"]
+            and exposure["version"] == call["version"]
+            and exposure["mcp"]["alias"] == call["server"]
+            and exposure["mcp"]["identity"] == call["identity"]
+            and {"kind": remote.kind, "name": remote.name, "sha256": call["definition_sha256"]}
+            in exposure["mcp"]["definitions"]
+        )
     elif step.tool == "read_document":
         _require(call["policy"] == POLICY and proposal["effect"] == "read")
     else:
@@ -274,6 +311,9 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
 
     if step.tool in ("run_command", "workspace_browser", "workspace_interact"):
         _require(receipt("tool.started")["input_sha256"] == digest)
+    elif step.tool == mcp_calls.NAME:
+        _require(decision["by"] != request["recipient"])
+        receipt("tool.started")
     result = receipt("tool.completed")["result"]
     if background:
         # Cancellation or failure can win after a confirmed effect but before handoff.
@@ -301,6 +341,14 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
         _require(
             page["text"] == step.output
             and _digest({k: v for k, v in result.items() if k != "content"}) == _digest(expected)
+            and _digest(json.loads(result["content"], object_pairs_hook=unique_fields))
+            == _digest(expected)
+        )
+    elif step.tool == mcp_calls.NAME:
+        data = json.loads(step.output, object_pairs_hook=unique_fields)
+        expected = {"untrusted": True, "kind": remote.kind, "name": remote.name, "data": data}
+        _require(
+            _digest(result["data"]) == _digest(data)
             and _digest(json.loads(result["content"], object_pairs_hook=unique_fields))
             == _digest(expected)
         )
@@ -407,7 +455,17 @@ def evaluate(args, token):
     passed = 0
     code = [
         Path(__file__).with_name(f"{name}.py").read_text()
-        for name in ("evaluation", "grading", "workspace", "executor", "storage", "harness", "api")
+        for name in (
+            "evaluation",
+            "grading",
+            "workspace",
+            "executor",
+            "storage",
+            "harness",
+            "api",
+            "mcp_calls",
+            "mcp_client",
+        )
     ]
     fd = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with (

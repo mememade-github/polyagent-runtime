@@ -137,6 +137,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    mcp: str | None = Field(default=None, pattern=r"^[\w.-]{1,64}$")
     continuity: Continuity | None = None
     partial_output: bool = False
     memory: MemoryPage | None = None
@@ -579,6 +580,7 @@ def create_app(
             browser_collection=body.browser_collection,
             browser_upload=body.browser_upload,
             desktop_name=body.desktop,
+            mcp=body.mcp,
             allow_questions=body.allow_questions,
             required_checks=body.required_checks,
             limits=body.limits,

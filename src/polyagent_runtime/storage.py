@@ -23,6 +23,7 @@ from . import (
     continuity,
     desktop,
     guidance,
+    mcp_calls,
     mcp_client,
     retrieval,
     uploads,
@@ -248,6 +249,8 @@ def _sent_history(db, run, messages):
 
 
 def _check_context_version(request, version):
+    if "mcp" in request:
+        _require(request.get("mcp_policy") == version, "policy_changed")
     if guide := request.get("workspace_guide"):
         _require(guide["policy"] == version, "policy_changed")
     if "continuity_version" in request:
@@ -544,6 +547,15 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
     name = call["name"]
     _require(permissions and name in permissions[1], "policy_tool")
     results = {rules.results[name]}
+    if name == mcp_calls.NAME:
+        alias = call["server"]
+        _require(rules.permits_mcp(subject, labels, alias), "policy_tool")
+        selected = rules.mcp[alias]
+        _require(
+            version == call["version"] and selected.identity(alias) == call["identity"],
+            "policy_changed",
+        )
+        results.add(selected.result)
 
     def check_access():
         _require(rules.eligible(subject, labels | results), "policy_access")
@@ -698,7 +710,7 @@ def _workspace_chain(db, run, request, *, revisions=None):
         ).fetchall()
         _require([row["seq"] for row in logged] == [seq for _, _, seq in completed], "conflict")
     for call, receipt, seq in completed:
-        if call["name"] in ("read_document", "ask_user"):
+        if call["name"] in ("read_document", "ask_user", mcp_calls.NAME):
             continue
         _require(
             call["image"] == request["workspace_image"]
@@ -1894,6 +1906,7 @@ class Store:
         workstation: dict | None = None,
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
+        mcp: str | None = None,
         partial_output: bool = False,
         memory: MemoryPage | None = None,
         checkpoint: continuity.Continuity | None = None,
@@ -1942,6 +1955,15 @@ class Store:
             )
         else:
             _require(initial_files is None and git_source is None)
+        if mcp is not None:
+            _require(
+                _text(mcp)
+                and mode == "agent"
+                and recipient
+                and not (task or planning or desktop_name or channel or arrival or workstation),
+                "policy_tool",
+            )
+            request["mcp"] = mcp
         if checkpoint is not None:
             _require(
                 mode == "agent"
@@ -2138,6 +2160,7 @@ class Store:
                     "summaries",
                     "memory_index",
                     "workspace_guide",
+                    "mcp_policy",
                     "continuity_version",
                     "context_plan",
                     "context_summary",
@@ -2153,6 +2176,10 @@ class Store:
                 _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
             _require(not opening or created, "conflict")
+            if mcp:
+                version, rules = authorization.current(db)
+                _require(rules and mcp in rules.mcp and rules.mcp[mcp].entries, "policy_tool")
+                request["mcp_policy"] = version
             if speech:
                 revision, rules = authorization.current(db)
                 member = rules and rules.subject(owner, recipient)
@@ -2368,6 +2395,12 @@ class Store:
                     db, rules, run, recipient, [request, files]
                 )
                 _require(permissions and authorization.matches(subject, request), "policy_access")
+                if mcp:
+                    _require(
+                        mcp_calls.NAME in permissions[1]
+                        and rules.permits_mcp(subject, labels, mcp),
+                        "policy_tool",
+                    )
                 if partial_output:
                     _require(_can_stream(rules, subject, labels), "policy_access")
                 if speech:
@@ -3106,6 +3139,7 @@ class Store:
                 "frame": bool(request.get("channel", {}).get("frame")),
                 "speech": bool(request.get("channel", {}).get("speech")),
                 "partial_output": request.get("partial_output", False),
+                "mcp": request.get("mcp"),
                 "memory_index": request.get("memory_index"),
                 "workspace_guide": request.get("workspace_guide"),
                 "policy_tools": policy_tools,
@@ -3232,7 +3266,7 @@ class Store:
         with self._transaction("worker") as db:
             return bool(db.execute("SELECT 1 FROM model_policies LIMIT 1").fetchone())
 
-    def begin_model(self, run_id, generation, destination, messages, names):
+    def begin_model(self, run_id, generation, destination, messages, names, *, menu=None):
         """Take a single policy snapshot for admission, audit and cost reservation."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
             version, rules = authorization.current(db)
@@ -3262,6 +3296,8 @@ class Store:
             visual = None
             if rules:
                 request = _event(db, run, "run.queued")
+                if request.get("mcp"):
+                    _check_context_version(request, version)
                 if request.get("context_plan"):
                     boundary = db.execute(
                         "SELECT seq FROM events WHERE run_id=%s AND kind='run.queued'", (run_id,)
@@ -3306,9 +3342,24 @@ class Store:
                 subject, labels, origins, permissions = authorization.context(
                     db, rules, run, actor, [request, messages]
                 )
+                if mcp_calls.NAME in names:
+                    alias = request.get("mcp")
+                    _require(
+                        menu
+                        and permissions
+                        and mcp_calls.NAME in permissions[1]
+                        and rules.permits_mcp(subject, labels, alias),
+                        "policy_tool",
+                    )
+                    labels.update(rules.classify(menu))
+                    labels.add(rules.mcp[alias].result)
+                    origins.add("@mcp/" + alias)
+                    permissions = rules.eligible(subject, labels)
                 authorization.remember(db, run["session_id"], labels, origins)
                 target = rules.resolve(destination)
                 permitted = names & permissions[1] if permissions else set()
+                if mcp_calls.NAME in permitted and not rules.permits_mcp(subject, labels, alias):
+                    permitted.remove(mcp_calls.NAME)
                 guide = request.get("workspace_guide")
                 profile = subject and subject.workspace_guide if run["workspace_image"] else None
                 context = {}
@@ -3416,6 +3467,20 @@ class Store:
                         "deployment": rules.targets[target].deployment if target else None,
                         "tools": sorted(permitted) if not reason else [],
                         "decision": reason or "allowed",
+                        **(
+                            {
+                                "mcp": {
+                                    "alias": alias,
+                                    "identity": rules.mcp[alias].identity(alias),
+                                    "definitions": [
+                                        e.model_dump() for e in rules.mcp[alias].entries
+                                    ],
+                                    "menu_sha256": _digest(menu),
+                                }
+                            }
+                            if mcp_calls.NAME in permitted and not reason
+                            else {}
+                        ),
                         **context,
                     },
                 )
@@ -3659,12 +3724,23 @@ class Store:
         tokens = _usage(usage, usage_partial)
         _require(type(attempts) is int and 0 <= attempts <= 3)
         _require(isinstance(call, dict) and _text(call.get("id")))
+        remote = call.get("name") == mcp_calls.NAME
         question = call.get("name") == "ask_user"
         document = call.get("name") == "read_document"
         if document:
             _require(set(call) == {"id", "name", "path", "version", "policy"})
             _require(type(call["version"]) is int and call["version"] > 0)
             _require(call["policy"] == self.policy, "conflict")
+        elif remote:
+            _require(
+                set(call) == {"name", "id", "args", "policy"}
+                and call["policy"] == mcp_calls.POLICY,
+                "invalid_arguments",
+            )
+            args = mcp_calls.Request.model_validate(call["args"])
+            parsed = args.arguments()
+            client = self._mcp_client(run_id, generation, [call, parsed])
+            entry = mcp_calls.select(client.review(), args)
         elif question:
             _require(
                 set(call) == {"id", "name", "args", "policy"} and call["policy"] == QUESTION_POLICY
@@ -3706,6 +3782,22 @@ class Store:
                 )
                 call = {**call, "version": 1}
                 effect = "input"
+            elif remote:
+                server = client.server
+                alias = request["mcp"]
+                call = {
+                    **call,
+                    "version": request["mcp_policy"],
+                    "server": alias,
+                    "identity": server.identity(alias),
+                    "destination": server.url,
+                    "issuer": server.issuer,
+                    "external": server.external,
+                    "server_version": server.version,
+                    "definition_sha256": entry["sha256"],
+                    "arguments": parsed,
+                }
+                effect = "remote_call" if args.kind == "tools" else "remote_read"
             elif call["name"] in desktop.TOOLS:
                 call = self._desktop_call(db, run, request, call)
                 effect = "observe_screen" if call["name"] == "desktop_observe" else "control_screen"
@@ -3721,6 +3813,8 @@ class Store:
                     "workspace_interact": "interact",
                 }.get(call["name"], "read")
             authority = _tool_authority(db, run, call)
+            if remote:
+                authorization.remember(db, run["session_id"], set(authority["authority"]["labels"]))
             if document:
                 _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             row = db.execute(
@@ -3961,7 +4055,13 @@ class Store:
             elif approve:
                 call = approval["call"]
                 _tool_authority(db, run, call, prior=approval, reviewer=by)
-                if call["name"] in desktop.TOOLS:
+                if call["name"] == mcp_calls.NAME:
+                    _require(
+                        call["policy"] == mcp_calls.POLICY
+                        and by != approval["authority"]["subject"],
+                        "role_mismatch",
+                    )
+                elif call["name"] in desktop.TOOLS:
                     # The approver can read the bound proposal but not the run's prompt or tool results.
                     device = self._registered(run, call["display"])
                     _require(by == device.approver, "role_mismatch")
@@ -4040,6 +4140,97 @@ class Store:
             p["args"]["action"] for p, _, _ in prior if p["name"] == "desktop_input"
         ]
         return bound
+
+    def _mcp_client(self, run_id, generation, data):
+        def current(db, run):
+            request = _event(db, run, "run.queued")
+            version, rules = authorization.current(db)
+            alias = request.get("mcp")
+            _require(alias and rules, "policy_tool")
+            _check_context_version(request, version)
+            actor, labels, _, grants = authorization.context(
+                db, rules, run, request["recipient"], data
+            )
+            _require(
+                authorization.matches(actor, request)
+                and grants
+                and mcp_calls.NAME in grants[1]
+                and rules.permits_mcp(actor, labels, alias),
+                "policy_tool",
+            )
+            return alias, rules
+
+        def authorize():
+            with self._leased(run_id, generation, boundary=True) as (db, run):
+                current(db, run)
+
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            alias, rules = current(db, run)
+        return mcp_client.Discovery(
+            alias, rules.mcp[alias], mcp_client.credential(alias), rules.network, authorize
+        )
+
+    def mcp_menu(self, run_id, generation, messages):
+        client = self._mcp_client(run_id, generation, messages)
+        return mcp_calls.menu(client.review())
+
+    def execute_mcp(self, run_id, generation, call):
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            approval = _approved(db, run)
+            _require(
+                approval and call == approval["call"] and call["name"] == mcp_calls.NAME, "conflict"
+            )
+            _tool_authority(db, run, call, prior=approval)
+            if receipt := _receipt(db, run, approval):
+                return receipt["result"]
+            _require(not _outstanding(db, run_id), "mcp_unresolved")
+            _require(not _expired(db, approval), "expired")
+            _capacity(db, run)
+        client = self._mcp_client(run_id, generation, call)
+        args = mcp_calls.Request.model_validate(call["args"])
+        entry = mcp_calls.select(client.review(), args)
+        _require(
+            entry["sha256"] == call["definition_sha256"]
+            and args.arguments() == call["arguments"]
+            and client.server.identity(call["server"]) == call["identity"],
+            "conflict",
+        )
+        op = {
+            "approval_id": approval["id"],
+            "digest": approval["digest"],
+            "step": approval["step"],
+            "call_id": call["id"],
+        }
+
+        def admit():
+            with self._leased(run_id, generation, boundary=True) as (db, run):
+                _require(
+                    _approved(db, run) == approval and not _receipt(db, run, approval), "conflict"
+                )
+                _tool_authority(db, run, call, prior=approval)
+                _require(not _outstanding(db, run_id), "mcp_unresolved")
+                _require(not _expired(db, approval), "expired")
+                _capacity(db, run)
+                self._append(db, run, "tool.started", op)
+
+        with tool_span(approval):
+            result = mcp_calls.dispatch(client, args, entry, admit)
+        with self._leased(run_id, generation, settle=True) as (db, run):
+            _require(_approved(db, run) == approval and _outstanding(db, run_id) == op, "conflict")
+            _require(not _expired(db, approval), "expired")
+            _tool_authority(db, run, call, prior=approval)
+            _, rules = authorization.current(db)
+            actor, labels, _, _ = authorization.context(
+                db, rules, run, approval["authority"]["subject"], result
+            )
+            labels.update(approval["authority"]["results"])
+            _require(rules.eligible(actor, labels), "policy_access")
+            authorization.remember(
+                db, run["session_id"], labels, {mcp_calls.NAME, "@mcp/" + call["server"]}
+            )
+            result.update(version=call["version"])
+            self._append(db, run, "tool.completed", {**op, "result": result})
+            return result
 
     def execute_desktop(self, run_id, generation, call):
         # Commit the one-use dispatch record before any device I/O.

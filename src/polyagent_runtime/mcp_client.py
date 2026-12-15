@@ -1,4 +1,4 @@
-"""One MCP 2026-07-28 discovery pass. No connection or metadata survives the pass."""
+"""One MCP 2026-07-28 discovery pass and at most one associated call."""
 
 import json
 import os
@@ -134,7 +134,7 @@ class Discovery:
         self._token = credential.token
         self.deadline = monotonic() + 12
 
-    def _request(self, url, method=None, params=None):
+    def _request(self, url, method=None, params=None, name=None):
         headers = {"accept": "application/json", "accept-encoding": "identity"}
         data = None
         if method:
@@ -148,6 +148,8 @@ class Discovery:
                     "mcp-method": method,
                 }
             )
+            if name is not None:
+                headers["mcp-name"] = name
             rid = str(uuid4())
             data = {
                 "jsonrpc": "2.0",
@@ -197,11 +199,17 @@ class Discovery:
         _check(info["name"] == self.server.name and info["version"] == self.server.version)
         return result
 
+    def call(self, method, params, name):
+        return self._guard(lambda: self._request(self.server.url, method, params, name))
+
     def inspect(self):
+        items = self._guard(self._catalog)
+        self.authorize()
+        return items
+
+    def _guard(self, operation):
         try:
-            items = self._catalog()
-            self.authorize()
-            return items
+            return operation()
         except Unavailable:
             raise
         except (
