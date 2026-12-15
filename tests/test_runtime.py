@@ -352,6 +352,23 @@ def test_text_answer_without_a_call_succeeds():
     assert reply == ("No document is needed.", None, 1)
 
 
+def test_matching_answer_can_succeed_without_reading_the_document(store):
+    owner = (uuid4().hex, "reader")
+    store.put_memory(owner, "/memories/note.txt", DOC, 0)
+    prompt = "Read /memories/note.txt version 1 and return the contents."
+    run = store.enqueue(owner, store.create_session(owner), "guess", prompt, "agent")
+    with FakeInference(KEY, MODEL, [text(DOC)]) as fake:
+        assert Worker(store, Gateway(fake.url, MODEL, KEY), "agent").once()
+    assert len(fake.requests) == 1
+    assert DOC not in json.dumps(fake.requests[0]["messages"])
+    assert store.get_run(owner, run)["result"] == DOC
+    assert [e["kind"] for e in store.events(owner, run)] == [
+        "run.queued",
+        "run.claimed",
+        "run.succeeded",
+    ]
+
+
 def test_agent_run_is_approved_and_resumed_by_a_new_worker(store, monkeypatch):
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
