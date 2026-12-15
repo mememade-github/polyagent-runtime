@@ -497,6 +497,7 @@ class Gateway:
         tool_choice: str | None = None,
         deployment: str | None = None,
         upstream: str | None = None,
+        frame: tuple[dict, bytes] | None = None,
     ) -> Completion:
         """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -505,6 +506,30 @@ class Gateway:
             raise GatewayError("invalid_messages")
         if not all(_message(m, tools is not None) for m in messages):
             raise GatewayError("invalid_messages")
+        if frame is not None:
+            from .vision import png_url
+
+            if (
+                not deployment
+                or not upstream
+                or tools is not None
+                or len(messages) != 1
+                or messages[0]["role"] != "user"
+            ):
+                raise GatewayError("invalid_frame")
+            try:
+                url = png_url(*frame)
+            except (ValueError, KeyError, TypeError):
+                raise GatewayError("invalid_frame") from None
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": messages[0]["content"]},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                }
+            ]
         request = {
             "messages": messages,
             "model": deployment if deployment is not None else self.model,

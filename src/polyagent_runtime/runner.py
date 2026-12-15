@@ -34,7 +34,7 @@ class _RunGateway:
                 # An unverified route has no matching permission. Preserve a
                 # denial event with the current policy, without deployment data.
                 destination = None
-        ordinal, version, names = self.store.begin_model(
+        ordinal, version, names, frame = self.store.begin_model(
             self.run,
             self.generation,
             destination,
@@ -44,6 +44,8 @@ class _RunGateway:
         if version:
             kwargs["deployment"] = destination["deployment"]
             kwargs["upstream"] = destination["upstream"]
+        if frame:
+            kwargs["frame"] = frame
         if version and definitions:
             kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
         with span(
@@ -156,6 +158,18 @@ class Worker:
                         answer["usage"],
                         usage_partial=answer.get("usage_partial", False),
                     )
+                    return True
+                if job.get("frame"):
+                    gateway = _RunGateway(self.gateway, self.store, run, generation)
+                    try:
+                        response = gateway.complete(
+                            [{"role": "user", "content": job["prompt"]}], max_tokens=1024
+                        )
+                    except GatewayError as exc:
+                        usage.add(exc.usage)
+                        raise
+                    usage.add(response.usage_total)
+                    self.store.finish(run, generation, response.text, usage.total)
                     return True
                 history = self.store.history(
                     job["owner"], job["session_id"], self.mode, job["workspace_image"]

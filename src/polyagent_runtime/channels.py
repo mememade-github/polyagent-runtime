@@ -13,7 +13,8 @@ from pydantic import Field, model_validator
 
 from . import authorization
 from .authorization import Name, Record
-from .storage import StorageError, _digest, _require, _validate_upload
+from .storage import Limits, StorageError, _digest, _require, _validate_upload
+from .vision import Frame
 
 
 class Work(Record):
@@ -86,7 +87,7 @@ class Receipt(Query):
 
 
 class Envelope(Record):
-    body: Message | Event | Schedule | Retire | Resolve | History | Receipt | Query
+    body: Message | Frame | Event | Schedule | Retire | Resolve | History | Receipt | Query
     signature: str = Field(pattern=r"^[a-f0-9]{128}$")
 
 
@@ -138,6 +139,22 @@ def handle(store, caller, envelope):
         return store.channel_delivery(
             owner, actor, _key(reply), reply, body.event_id if isinstance(body, Receipt) else None
         )
+    if isinstance(body, Frame):
+        _require(not source.service, "role_mismatch")
+        reply = {"source": source.model_dump(), "message": body.message}
+        frame = body.manifest()
+        rid = store.enqueue(
+            owner,
+            None,
+            _key(reply),
+            body.prompt,
+            "agent",
+            recipient=actor,
+            channel={**reply, "frame": frame},
+            frame_data=body.pixels(),
+            limits=Limits(requests=1),
+        )
+        return {"id": rid, "message": body.message, "sha256": frame["sha256"]}
     if isinstance(body, Message):
         _require(not source.service, "role_mismatch")
         return _admit(store, owner, actor, source, body, body.message)

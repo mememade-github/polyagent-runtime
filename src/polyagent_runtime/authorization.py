@@ -18,6 +18,7 @@ class Record(BaseModel):
 
 
 class Target(Record):
+    vision: bool = Field(default=False, exclude_if=lambda value: not value)
     url: str
     model: str = Field(min_length=1, max_length=128)
     deployment: str = Field(pattern="^[0-9a-f]{64}$")
@@ -36,6 +37,9 @@ class Channel(Record):
 
 
 class Subject(Record):
+    capture: list[Literal["image", "screen"]] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     channel: Channel | None = Field(default=None, exclude_if=lambda value: value is None)
     tenant: Name
     user: Name
@@ -48,7 +52,19 @@ class Subject(Record):
 
 class Class(Record):
     delivery: list[
-        Literal["share", "artifact", "preview", "form", "git", "transfer", "trace", "channel"]
+        Literal[
+            "share",
+            "artifact",
+            "preview",
+            "form",
+            "git",
+            "transfer",
+            "trace",
+            "channel",
+            "frame_store",
+            "image",
+            "screen",
+        ]
     ] = Field(default_factory=list)
     purposes: list[Name]
     targets: list[Name]
@@ -56,6 +72,9 @@ class Class(Record):
 
 
 class Rules(Record):
+    frames: dict[Literal["image", "screen"], Name] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     network: Literal["offline", "hybrid"]
     collector: str | None = None
     subjects: list[Subject]
@@ -78,6 +97,7 @@ class Rules(Record):
         labels = {
             self.legacy,
             self.workspace,
+            *self.frames.values(),
             *self.documents.values(),
             *self.results.values(),
             *self.markers.values(),
@@ -90,6 +110,10 @@ class Rules(Record):
         ) != len(channels):
             raise ValueError("duplicate_channel")
         for s in self.subjects:
+            if s.capture and (
+                not s.channel or s.channel.service or not set(s.capture) <= self.frames.keys()
+            ):
+                raise ValueError("invalid_capture")
             if s.channel and s.approve:
                 raise ValueError("channel_cannot_approve")
             if s.initial not in s.access:
@@ -161,7 +185,7 @@ class Rules(Record):
             (
                 key
                 for key, t in self.targets.items()
-                if t.model_dump(exclude={"external"}) == destination
+                if t.model_dump(exclude={"external", "vision"}) == destination
             ),
             None,
         )
@@ -186,6 +210,8 @@ def provenance(db, rules, session):
             labels.add(rules.legacy)
         elif source == "@workspace":
             labels.add(rules.workspace)
+        elif source in ("@image", "@screen"):
+            labels.add(rules.frames.get(source[1:], "!unknown"))
         else:
             mapping = rules.documents if source.startswith("/") else rules.results
             # Outside the Name alphabet. Deny until an operator restores the source.

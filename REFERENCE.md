@@ -250,6 +250,30 @@ The signing input is the ASCII serialization of `["polyagent.channel.v1", tenant
 
 A retry of the same message with the same contents returns the run and file digests. Different contents conflict. Poll the signed query again after disconnection. Stop when `acknowledged` is true. A terminal response carries a stable event ID, status and the answer if successful. Store it once at the destination before acknowledging that exact event. A lost acknowledgement response permits a retry. Access removal blocks the next operation. Remove the policy subject before retiring the bearer on each API replica. Cancel active work separately and reconcile any dispatched effects. A restored enrollment can recover an unacknowledged result when its current permissions allow it.
 
+### Send one image or still screen capture
+
+Run `migrate` and upgrade **all** workers and APIs before enabling frames. Use a trusted [channel device](#receive-a-request-from-a-channel-device) with a user present. The device must obtain local consent, stop capture on withdrawal and clear pending local data. The server trusts that device to distinguish the source and capture time. It has no access to the camera or desktop.
+
+1. Map each allowed kind to its data class in the policy, for example `"frames":{"image":"internal","screen":"restricted"}`. Grant the device subject `"capture":["image"]` or include `"screen"` if separately authorized. A service cannot submit frames.
+2. Permit `frame_store` delivery for transient storage and the exact kind for model delivery on **each** applicable class. Permit `channel` for the answer. Check clearance, purpose and target restrictions on those classes. Set `vision` to true only on an approved image deployment that accepts a PNG data URL. Missing grants default to disabled.
+3. Use the signing helper above. Supply tightly packed RGB8 rows from top to bottom, with no padding, file metadata or alpha. Each dimension is 1 through 256 pixels, canonical base64 is limited to 87,384 characters and the complete request must fit the API body limit. Reduce resolution locally before signing.
+
+```python
+from base64 import b64encode
+from polyagent_runtime.vision import Frame
+
+frame = Frame(kind="image", message="pic-01", stream="camera-a", sequence=1,
+              timestamp_ms=captured_ms, expires_ms=captured_ms + 60000,
+              prompt="What colour is visible?", width=width, height=height,
+              rgb=b64encode(pixels).decode("ascii"))
+accepted = exchange(frame)
+reply = exchange(Query(message=frame.message))
+```
+
+Use Unix milliseconds and synchronized clocks. Advance the sequence by one per admitted frame on that device stream. Capture time must never decrease. On lost admission retry the same signed input. For conversational ordering wait for the terminal result before submitting a new frame. Runs execute independently. Use the normal event receipt for delivery.
+
+Expiry limits admission and dispatch. A pending row can retain pixels until a worker processes it or the run is cancelled. Cancel queued work on withdrawal. A crash after a worker takes the pixels can leave the outcome unknown. Reconcile before requesting a new capture with a new ID. Protect prompts, answers, database backups and proxy records as sensitive content.
+
 ### Admit signed events and schedules
 
 Run `migrate` before enabling automation. Give the [channel device](#receive-a-request-from-a-channel-device) a dedicated service identity. Include the same stable `service` name in the channel on the credential and on the policy subject. Restrict its purpose, allowed classes, tools and model destinations. A service signs events and schedules. An ordinary device signs direct requests. Neither can approve a tool.
@@ -505,7 +529,7 @@ Inspect `policy.model` in the run events for the policy version, actor, purpose,
 
 When a [policy is installed](#govern-model-and-tool-calls), register every credential, including viewers, as a subject under its own tenant and user. Assign each credential a stable ID and an initial class it may use. The API still requires its own approval, revision or viewer flag. Set the policy's `approve` flag as well for positive grants, revisions, reviews, task assignment, interactive control and form submissions. An owner can have credentials with different clearances. A page containing inaccessible jobs or inbox entries can be denied as a whole.
 
-For every class involved, explicitly set `delivery` to the allowed channels. Options are `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) and `trace` for the internal collector. An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
+For every class involved, explicitly set `delivery` to the allowed channels. Options are `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) `trace` for the internal collector and `frame_store`, `image` and `screen` for [still images](#send-one-image-or-still-screen-capture). An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
 
 For a [paired transfer](#transfer-a-workstation-run), install identical rules on both services and register both operators, the receiver and each permitted deployment. Review the server policy version, selection and manifest together. If either service changes policy, obtain the current signed target and check for any prior acceptance before trying again. A change to a sealed manifest requires reconciliation. A source policy change cannot recall a packet already issued. Keep both policies current and expire outstanding packets before relying on a source-only change. Keep the original synthetic-only restriction and separate approval.
 

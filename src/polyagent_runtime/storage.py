@@ -565,6 +565,8 @@ def _checkpoint(db, run, tag):
 
 
 def _release(db, run, status):
+    if status in ("succeeded", "failed", "cancelled"):
+        db.execute("UPDATE visual_inputs SET pixels=NULL WHERE run_id=%s", (run["id"],))
     db.execute(
         "UPDATE runs SET status=%s, worker=NULL, lease_until=NULL WHERE id=%s",
         (status, run["id"]),
@@ -1383,6 +1385,7 @@ class Store:
         *,
         recipient: str | None = None,
         channel: dict | None = None,
+        frame_data: bytes | None = None,
         admission=None,
         scheduled_labels: tuple[str, ...] = (),
         arrival: dict | None = None,
@@ -1531,6 +1534,17 @@ class Store:
             if admission is not None
             else self._transaction("api", owner) as db
         ):
+            frame = channel and channel.get("frame")
+            if frame:
+                _, rules = authorization.current(db)
+                member = rules and rules.subject(owner, recipient)
+                _require(
+                    member
+                    and frame["kind"] in member.capture
+                    and frame_data
+                    and sha256(frame_data).hexdigest() == frame["sha256"],
+                    "policy_access",
+                )
             if arrival is not None:
                 version, rules = authorization.current(db)
                 target = arrival.get("target", {})
@@ -1597,6 +1611,24 @@ class Store:
                 _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
             _require(not opening or created, "conflict")
+            if frame:
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (_digest([*owner, recipient, frame["stream"]]),),
+                )
+                previous = db.execute(
+                    """SELECT position,observed FROM visual_inputs WHERE actor=%s AND stream=%s ORDER BY position DESC LIMIT 1""",
+                    (recipient, frame["stream"]),
+                ).fetchone()
+                _require(
+                    frame["sequence"] == (previous["position"] + 1 if previous else 1)
+                    and (not previous or previous["observed"] <= frame["timestamp_ms"]),
+                    "conflict",
+                )
+                now = db.execute(
+                    "SELECT extract(epoch FROM clock_timestamp())*1000 AS ms"
+                ).fetchone()["ms"]
+                _require(frame["timestamp_ms"] <= now < frame["expires_ms"], "expired")
             if channel and "event" in channel:
                 event = channel["event"]
                 now = db.execute("SELECT extract(epoch FROM clock_timestamp()) AS now").fetchone()[
@@ -1683,6 +1715,10 @@ class Store:
             ).fetchone()
             _, rules = authorization.current(db)
             if rules:
+                if frame:
+                    authorization.remember(
+                        db, session_id, {rules.frames[frame["kind"]]}, {"@" + frame["kind"]}
+                    )
                 if scheduled_labels:
                     authorization.remember(db, session_id, set(scheduled_labels))
                 if arrival is not None:
@@ -1699,6 +1735,25 @@ class Store:
                     db, rules, run, recipient, [request, files]
                 )
                 _require(permissions and authorization.matches(subject, request), "policy_access")
+                if frame:
+                    _require(
+                        all("frame_store" in rules.classes[c].delivery for c in labels),
+                        "policy_access",
+                    )
+                    db.execute(
+                        """INSERT INTO visual_inputs(run_id,session_id,tenant_id,user_id,actor,stream,position,observed,pixels)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (
+                            run["id"],
+                            session_id,
+                            *owner,
+                            recipient,
+                            frame["stream"],
+                            frame["sequence"],
+                            frame["timestamp_ms"],
+                            frame_data,
+                        ),
+                    )
                 authorization.remember(db, session_id, labels, origins)
             self._append(db, run, "run.queued", request)
             return run["id"]
@@ -2304,6 +2359,7 @@ class Store:
                 **claim,
                 "owner": owner,
                 "prompt": request["prompt"],
+                "frame": bool(request.get("channel", {}).get("frame")),
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -2428,8 +2484,10 @@ class Store:
         with self._leased(run_id, generation, boundary=True) as (db, run):
             version, rules = authorization.current(db)
             reason = None
+            visual = None
             if rules:
                 request = _event(db, run, "run.queued")
+                frame = request.get("channel", {}).get("frame")
                 actor = request.get("recipient")
                 subject, labels, origins, permissions = authorization.context(
                     db, rules, run, actor, [request, messages]
@@ -2441,6 +2499,35 @@ class Store:
                     reason = "policy_access"
                 elif target not in permissions[0]:
                     reason = "policy_destination"
+                elif frame:
+                    if (
+                        names
+                        or frame["kind"] not in subject.capture
+                        or not rules.targets[target].vision
+                        or not all(
+                            {frame["kind"], "frame_store"} <= set(rules.classes[c].delivery)
+                            for c in labels
+                        )
+                    ):
+                        reason = "policy_capture"
+                    else:
+                        row = db.execute(
+                            """SELECT pixels,extract(epoch FROM clock_timestamp())*1000 AS now FROM visual_inputs WHERE run_id=%s FOR UPDATE""",
+                            (run_id,),
+                        ).fetchone()
+                        if (
+                            not row
+                            or row["pixels"] is None
+                            or sha256(row["pixels"]).hexdigest() != frame["sha256"]
+                        ):
+                            reason = "frame_unavailable"
+                        elif row["now"] >= frame["expires_ms"]:
+                            reason = "frame_expired"
+                        else:
+                            visual = (frame, bytes(row["pixels"]))
+                            db.execute(
+                                "UPDATE visual_inputs SET pixels=NULL WHERE run_id=%s", (run_id,)
+                            )
                 elif names and not permitted:
                     reason = "policy_tools"
                 self._append(
@@ -2462,7 +2549,7 @@ class Store:
             if not reason:
                 ordinal = self._reserve(db, run)
                 self._dispatch(db, run, ordinal)
-                return ordinal, version, names
+                return ordinal, version, names, visual
         raise StorageError(reason)
 
     def settle(
