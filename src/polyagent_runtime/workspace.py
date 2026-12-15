@@ -80,6 +80,36 @@ class Command(Arguments):
     argv: list[str] = Field(min_length=1, max_length=64)
 
 
+class Terminal(Command):
+    """Start an interactive program in a fresh offline VM for up to 90 seconds.
+    The operator controls the terminal. Only the outcome returns to the model."""
+
+    rows: int = Field(ge=1, le=500)
+    columns: int = Field(ge=1, le=500)
+
+
+class Control(Arguments):
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    call_id: str = Field(min_length=1, max_length=64)
+    generation: int = Field(ge=1, lt=2**63)
+    action: Literal["write", "resize", "interrupt", "stop"]
+    text: str | None = Field(default=None, min_length=1, max_length=512)
+    rows: int | None = Field(default=None, ge=1, le=500)
+    columns: int | None = Field(default=None, ge=1, le=500)
+
+    def message(self):
+        body = self.model_dump(exclude_none=True)
+        fields = set(body) - {"id", "call_id", "generation", "action"}
+        required = {"write": {"text"}, "resize": {"rows", "columns"}}.get(self.action, set())
+        if (
+            fields != required
+            or self.text
+            and ("\0" in self.text or len(self.text.encode()) > 512 or SECRET.search(self.text))
+        ):
+            raise WorkspaceError("invalid_control")
+        return body
+
+
 class Check(Command):
     """Owner-supplied exact text observation for one required argument vector."""
 
@@ -125,6 +155,7 @@ TOOLS = {
     "workspace_symbols": Symbols,
     "workspace_patch": Patch,
     "run_command": Command,
+    "open_terminal": Terminal,
 }
 
 

@@ -422,6 +422,7 @@ class Store:
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
+                          AND to_regclass('polyagent.terminal_action') IS NOT NULL
                           AND has_column_privilege('runs','workspace_image','SELECT')
                           AND has_column_privilege('workspace_revisions','digest','SELECT')
                           AND EXISTS (SELECT 1 FROM pg_attribute
@@ -537,6 +538,9 @@ class Store:
             (run["session_id"],),
         ).fetchone()
         _require(row, "conflict")
+        if kind == "terminal.input":
+            # Lock and read as the API, then require the approval role for the write.
+            db.execute("SET LOCAL ROLE polyagent_approver")
         db.execute(
             """INSERT INTO events
                    (session_id, tenant_id, user_id, run_id, seq, generation, actor,
@@ -949,8 +953,11 @@ class Store:
             if name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
-            elif name == "run_command":
-                bound["input_sha256"] = sha256(payload(tree["files"], args["argv"])).hexdigest()
+            elif name in ("run_command", "open_terminal"):
+                screen = (args["rows"], args["columns"]) if name == "open_terminal" else None
+                bound["input_sha256"] = sha256(
+                    payload(tree["files"], args["argv"], screen=screen)
+                ).hexdigest()
             else:
                 ws.observe(tree["files"], name, args)
         except (KeyError, ValidationError, ExecutionError):
@@ -1002,9 +1009,11 @@ class Store:
                 _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             else:
                 call, _, _ = self._workspace_target(db, run, call)
-                effect = {"workspace_patch": "edit", "run_command": "execute"}.get(
-                    call["name"], "read"
-                )
+                effect = {
+                    "workspace_patch": "edit",
+                    "run_command": "execute",
+                    "open_terminal": "interactive",
+                }.get(call["name"], "read")
             row = db.execute(
                 """INSERT INTO approvals(run_id, session_id, tenant_id, user_id, digest, expires_at)
                    VALUES (%s,%s,%s,%s,%s,clock_timestamp()+%s * interval '1 second')
@@ -1184,6 +1193,126 @@ class Store:
             _require(updated.rowcount == 1, "conflict")
             return True
 
+    def terminal_input(self, owner, run_id, request: ws.Control, by):
+        try:
+            item = {**request.message(), "by": by}
+        except ws.WorkspaceError as exc:
+            raise StorageError(str(exc)) from None
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            current = db.execute(
+                """SELECT data FROM events WHERE run_id=%s
+                AND kind='terminal.input' AND data->>'id'=%s""",
+                (run_id, request.id),
+            ).fetchone()
+            if current:
+                _require(current["data"] == item, "conflict")
+                return
+            _require(
+                run["status"] == "running"
+                and run["generation"] == request.generation
+                and self.workspace_image
+                and run["workspace_image"] == self.workspace_image
+                and _time_remaining(db, run),
+                "conflict",
+            )
+            _owns_lease(db, run, request.generation)
+            ready = db.execute(
+                """SELECT 1 FROM events e JOIN guests g ON g.run_id=e.run_id
+                AND g.call_id=e.data->>'call_id'
+                WHERE e.kind='terminal.ready' AND e.run_id=%s AND e.generation=%s
+                AND g.call_id=%s AND g.released_at IS NULL""",
+                (run_id, request.generation, request.call_id),
+            ).fetchone()
+            _require(ready, "conflict")
+            counts = db.execute(
+                """SELECT count(*) FILTER(WHERE kind='terminal.input') AS sent,
+                count(*) FILTER(WHERE kind='terminal.ack') AS acked FROM events
+                WHERE run_id=%s AND generation=%s AND data->>'call_id'=%s""",
+                (run_id, request.generation, request.call_id),
+            ).fetchone()
+            _require(counts["sent"] == counts["acked"] and counts["sent"] < 32, "conflict")
+            self._append(db, {**run, "worker": by}, "terminal.input", item)
+
+    def _terminal_ack(self, db, run, call_id, ack):
+        if not ack:
+            return
+        sent = db.execute(
+            """SELECT 1 FROM events WHERE run_id=%s AND generation=%s
+            AND kind='terminal.dispatch' AND data->>'call_id'=%s AND data->>'id'=%s""",
+            (run["id"], run["generation"], call_id, ack["id"]),
+        ).fetchone()
+        _require(sent, "conflict")
+        self._append(db, run, "terminal.ack", {**ack, "call_id": call_id})
+
+    def _terminal_handler(self, run_id, generation, call):
+        previous = ""
+        pid = None
+        withheld = False
+
+        def observe(db, run, frame):
+            nonlocal previous, pid, withheld
+            if "pid" not in frame:
+                return
+            if pid is None:
+                pid = frame["pid"]
+                self._append(
+                    db,
+                    run,
+                    "terminal.ready",
+                    {
+                        "call_id": call["id"],
+                        "pid": pid,
+                        "cwd": "/work",
+                        "rows": call["args"]["rows"],
+                        "columns": call["args"]["columns"],
+                        "environment": "offline-pty-v1",
+                    },
+                )
+            _require(frame["pid"] == pid, "conflict")
+            self._terminal_ack(db, run, call["id"], frame["ack"])
+            output = frame.get("stdout", "")
+            if not withheld and (output != previous or frame.get("output_withheld")):
+                withheld = bool(
+                    frame.get("output_withheld") or ws.SECRET.search(output)
+                ) or not output.startswith(previous)
+                self._append(
+                    db,
+                    run,
+                    "terminal.output",
+                    {
+                        "call_id": call["id"],
+                        "offset": len(previous),
+                        "text": "" if withheld else output[len(previous) :],
+                        "withheld": withheld,
+                    },
+                )
+                previous = output
+
+        def handle(frame):
+            with self._leased(run_id, generation) as (db, run):
+                observe(db, run, frame)
+                row = db.execute(
+                    """SELECT i.data FROM events i WHERE i.run_id=%s
+                    AND i.kind='terminal.input' AND i.generation=%s AND i.data->>'call_id'=%s
+                    AND NOT EXISTS (SELECT 1 FROM events s WHERE s.run_id=i.run_id
+                      AND s.kind='terminal.dispatch' AND s.data->>'id'=i.data->>'id')
+                    ORDER BY i.seq LIMIT 1""",
+                    (run_id, generation, call["id"]),
+                ).fetchone()
+                if row:
+                    control = ws.Control.model_validate(
+                        {k: v for k, v in row["data"].items() if k != "by"}
+                    )
+                    item = control.message()
+                    self._append(
+                        db, run, "terminal.dispatch", {"call_id": call["id"], "id": control.id}
+                    )
+                    return {k: v for k, v in item.items() if k not in ("generation", "call_id")}
+                return None
+
+        return handle, observe
+
     def execute_workspace(self, run_id, generation, call, executor: Executor):
         """One atomic observation or edit, or one non-replayable offline launch."""
         with self._leased(run_id, generation) as (db, run):
@@ -1218,7 +1347,7 @@ class Store:
                 "step": approved["step"],
             }
             result = {"version": call["version"]}
-            if call["name"] != "run_command":
+            if call["name"] not in ("run_command", "open_terminal"):
                 if updated is not None:
                     result["published"] = _publish(
                         db,
@@ -1275,8 +1404,18 @@ class Store:
             with self._leased(run_id, generation):
                 pass
 
+        interactive = call["name"] == "open_terminal"
+        options = {}
+        if interactive:
+            control, finish_terminal = self._terminal_handler(run_id, generation, call)
+            options = {
+                "screen": (call["args"]["rows"], call["args"]["columns"]),
+                "handle": control,
+            }
         try:
-            command = executor.run(tree, call["args"]["argv"], before_start=dispatch, check=active)
+            command = executor.run(
+                tree, call["args"]["argv"], before_start=dispatch, check=active, **options
+            )
         except ExecutionError as exc:
             raise StorageError(str(exc)) from None
         _require(
@@ -1288,7 +1427,15 @@ class Store:
             command["output_withheld"] = True
         result["command"] = command
         try:
-            result["content"] = ws.content(result)
+            visible = result
+            if interactive:
+                visible = {
+                    **result,
+                    "command": {
+                        k: v for k, v in command.items() if k not in ("stdout", "stderr", "ack")
+                    },
+                }
+            result["content"] = ws.content(visible)
         except ws.WorkspaceError as exc:
             raise StorageError(str(exc)) from None
         with self._leased(run_id, generation) as (db, run):
@@ -1308,6 +1455,8 @@ class Store:
                 started and started["data"] == {**operation, "input_sha256": call["input_sha256"]},
                 "conflict",
             )
+            if interactive:
+                finish_terminal(db, run, command)
             self._append(db, run, "tool.completed", {**operation, "result": result})
         return result
 

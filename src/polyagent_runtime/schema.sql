@@ -90,6 +90,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS completed_call ON events (run_id, (data->>'cal
     WHERE kind='tool.completed';
 CREATE UNIQUE INDEX IF NOT EXISTS started_call ON events (run_id, (data->>'call_id'))
     WHERE kind='tool.started';
+CREATE UNIQUE INDEX IF NOT EXISTS terminal_action ON events(run_id, kind, (data->>'id'))
+    WHERE kind IN ('terminal.input','terminal.dispatch','terminal.ack');
 CREATE INDEX IF NOT EXISTS event_order ON events (run_id, seq);
 
 -- A worker claims only runs of its own mode. Earlier runs take the mode of their
@@ -294,7 +296,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
     CASE current_user
         WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled')
         WHEN 'polyagent_approver' THEN kind IN (
-            'approval.granted', 'approval.rejected', 'approval.expired')
+            'terminal.input', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
                     (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
                  OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))
@@ -302,6 +304,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.status='awaiting_approval' AND r.deadline <= r.approval_until
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
+            'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack',
             'run.claimed', 'approval.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id

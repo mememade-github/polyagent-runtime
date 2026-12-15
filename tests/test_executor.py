@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from polyagent_runtime.executor import ExecutionError, Executor, payload
+from polyagent_runtime.executor import DOCKER, ExecutionError, Executor, payload
 
 
 @pytest.fixture(scope="module")
@@ -217,3 +217,127 @@ def test_locked_python_and_build_refusals(executor):
         assert output["status"] == "artifact_error" and "artifact" not in output
     existing = executor.run({**tree, "build.out": "old"}, ["python-build", "-c", "pass"])
     assert existing["reason"] == "preexisting_output" and "code" not in existing
+
+
+def test_pty_interrupt_resize_unicode_and_stop(executor):
+    source = """import os,signal,time
+assert not os.access('/dev/ttyS0',os.R_OK|os.W_OK)
+assert os.getpgrp()==os.tcgetpgrp(0)
+assert os.getuid()==10001 and os.isatty(2)
+assert not os.path.exists('/run/docker.sock')
+signal.signal(signal.SIGINT,lambda *args:print('interrupted'))
+data='한'.encode()
+os.write(1,data[:1])
+time.sleep(.6)
+os.write(1,data[1:])
+while True: time.sleep(.1)
+"""
+    sent = []
+
+    def handle(frame):
+        assert "�" not in frame["stdout"]
+        if "한" in frame["stdout"] and not sent:
+            sent.append("interrupt")
+            return {"id": 1, "action": "interrupt"}
+        if "interrupted" in frame["stdout"] and sent == ["interrupt"]:
+            sent.append("stop")
+            return {"id": 2, "action": "stop"}
+
+    result = executor.run(
+        {"term.py": source}, ["python", "term.py"], screen=(32, 100), handle=handle
+    )
+    assert sent == ["interrupt", "stop"], result
+    assert result["status"] == "signalled" and result["code"] == -9
+    assert result["ack"] == {"id": 2, "status": "applied"}
+
+
+def test_terminal_rechecks_inspection_before_writing(executor, monkeypatch):
+    from polyagent_runtime import executor as module
+
+    docker = module._docker
+    seen = []
+
+    def changed(*args):
+        raw = docker(*args)
+        if args[0] == "inspect":
+            seen.append(args[1])
+            if len(seen) > 1:
+                parsed = json.loads(raw)
+                parsed[0]["Mounts"] = [{"Destination": "/run/docker.sock"}]
+                return json.dumps(parsed)
+        return raw
+
+    monkeypatch.setattr(module, "_docker", changed)
+    with pytest.raises(ExecutionError, match="unsafe_executor"):
+        executor.run(
+            {},
+            ["python", "-c", "input()"],
+            screen=(20, 40),
+            handle=lambda frame: {"id": 1, "action": "write", "text": "no\n"},
+        )
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert not docker("ps", "-aq", "--filter", "id=" + seen[0])
+
+
+def test_terminal_bounded_output_and_launch_failure(executor):
+    with pytest.raises(ExecutionError, match="invalid_screen"):
+        executor.run({}, ["python"], screen=(0, 40), handle=lambda f: None)
+    cmd = ["python", "-c", "import os; os.write(2,b'a'*9000)"]
+    launched = executor.run({}, cmd, screen=(40, 120), handle=lambda f: None)
+    assert launched["code"] == 0 and launched["stdout_truncated"]
+    assert launched["stdout"] == "a" * 8192
+    error = executor.run({}, ["missing"], screen=(40, 120), handle=lambda f: None)
+    assert error["status"] == "launch_error" and error["errno"] == 2
+
+
+def test_terminal_private_paths_and_descendant_listener(executor, tmp_path):
+    import subprocess
+
+    secret = tmp_path / "outside"
+    canary = uuid4().hex
+    secret.write_text(canary)
+    code = """import os,socket,subprocess,sys,time
+from pathlib import Path
+link=Path('link')
+link.symlink_to(sys.argv[1])
+for name in (sys.argv[1],link):
+    try: print(Path(name).read_bytes())
+    except FileNotFoundError: continue
+    raise AssertionError('private path visible')
+child=subprocess.Popen(['python','-c', '''
+import socket,time
+sock=socket.socket()
+sock.bind(("", 28080))
+sock.listen(1)
+print("listening",flush=True)
+time.sleep(150)
+''','old-pty-child'],start_new_session=True)
+print('descendant',child.pid)
+time.sleep(150)
+"""
+    containers = []
+
+    def stop(frame):
+        if "listening" in frame["stdout"]:
+            return {"id": 1, "action": "stop"}
+
+    result = executor.run(
+        {"term.py": code},
+        ["python", "term.py", str(secret)],
+        screen=(24, 80),
+        handle=stop,
+        before_start=lambda cid, daemon: containers.append(cid),
+    )
+    assert result["status"] == "signalled" and result["ack"]["status"] == "applied", result
+    assert "descendant" in result["stdout"] and canary not in json.dumps(result)
+    assert len(containers) == 1
+    assert not subprocess.check_output(
+        [*DOCKER, "ps", "-aq", "--no-trunc", "--filter", "id=" + containers[0]]
+    )
+    # The new VM must have neither the old command line nor its listener.
+    probe = """import socket
+from pathlib import Path
+assert not any(b'old-pty-child' in f.read_bytes() for f in Path('/proc').glob('[0-9]*/cmdline'))
+with socket.socket() as s: s.bind(('',28080))
+"""
+    assert executor.run({"probe.py": probe}, ["python", "probe.py"])["code"] == 0

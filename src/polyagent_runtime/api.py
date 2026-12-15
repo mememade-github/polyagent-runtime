@@ -19,7 +19,7 @@ from .git_snapshot import GitSource
 from .harness import Read
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
-from .workspace import Check
+from .workspace import Check, Control
 
 
 def unique_fields(pairs):
@@ -265,6 +265,13 @@ def create_app(
             f"id: {row['seq']}\nevent: {row['kind']}\ndata: {json.dumps(row)}\n\n" for row in rows
         )
         return Response(body, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    @app.post("/runs/{run_id}/terminal", status_code=202)
+    def control(run_id: UUID, body: Control, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.terminal_input(caller.owner, str(run_id), body, caller.id)
+        return {"id": body.id}
 
     @app.post("/runs/{run_id}/cancel", status_code=204)
     def cancel(run_id: UUID, caller: Caller):

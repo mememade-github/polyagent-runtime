@@ -537,7 +537,8 @@ def test_missing_usage_exhausts_allowance_before_workspace_approval(db):
     assert not any(e["kind"].startswith(("approval.", "tool.")) for e in store.events(owner, run))
 
 
-def test_worker_death_reaps_only_the_original_guest(db):
+@pytest.mark.parametrize("interactive", [False, True])
+def test_worker_death_reaps_only_the_original_guest(db, interactive):
     import subprocess
     import sys
     import time
@@ -548,7 +549,12 @@ def test_worker_death_reaps_only_the_original_guest(db):
         pytest.skip("Requires KVM")
     store, owner, sid = db
     run, generation = setup_run(db)
-    job = grant(db, run, generation, proposal("run_command", {"argv": ["sleep", "60"]}))
+    operation = (
+        proposal("open_terminal", {"argv": ["sleep", "60"], "rows": 24, "columns": 80})
+        if interactive
+        else proposal("run_command", {"argv": ["sleep", "60"]})
+    )
+    job = grant(db, run, generation, operation)
     executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
     code = """
 import os,json,sys
@@ -574,6 +580,10 @@ store.execute_workspace(rid,generation,call,executor)
                     "inspect", "--format", "{{.State.Running}}", slot["container_id"]
                 )
                 == "true"
+                and (
+                    not interactive
+                    or any(e["kind"] == "terminal.ready" for e in store.events(owner, run))
+                )
             ):
                 break
             time.sleep(0.15)

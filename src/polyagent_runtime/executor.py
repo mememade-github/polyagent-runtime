@@ -22,7 +22,7 @@ class ExecutionError(ValueError):
     """Public codes only. Do not forward daemon diagnostics or guest data as errors."""
 
 
-def payload(files: dict[str, str], argv: list[str]) -> bytes:
+def payload(files: dict[str, str], argv: list[str], *, screen=None) -> bytes:
     if (
         not isinstance(files, dict)
         or len(files) > 128
@@ -40,7 +40,15 @@ def payload(files: dict[str, str], argv: list[str]) -> bytes:
         or not argv[0]
     ):
         raise ExecutionError("invalid_job")
-    data = json.dumps({"files": files, "argv": argv}, sort_keys=True).encode() + b"\n"
+    job = {"files": files, "argv": argv}
+    if screen is not None:
+        if not isinstance(screen, tuple) or len(screen) != 2:
+            raise ExecutionError("invalid_screen")
+        rows, columns = screen
+        if not all(type(v) is int and 1 <= v <= 500 for v in screen):
+            raise ExecutionError("invalid_screen")
+        job = {"files": files, "terminal": {"argv": argv, "rows": rows, "columns": columns}}
+    data = json.dumps(job, sort_keys=True).encode() + b"\n"
     if len(data) > MAX_INPUT:
         raise ExecutionError("job_too_large")
     return data
@@ -70,7 +78,7 @@ def _remove(container):
         raise ExecutionError("guest_cleanup_failed")
 
 
-def _exchange(container, data, check):
+def _exchange(container, data, check, handle=None):
     # The Docker CLI can detach from the output stream on input EOF. Keep stdin
     # open until we receive a complete reply. Bound both directions and elapsed time.
     with (
@@ -84,7 +92,7 @@ def _exchange(container, data, check):
         ) as proc,
         selectors.DefaultSelector() as poll,
     ):
-        end = time.monotonic() + 40
+        end = time.monotonic() + (115 if handle else 40)
         poll.register(proc.stdin, selectors.EVENT_WRITE)
         poll.register(proc.stdout, selectors.EVENT_READ)
         reply = bytearray()
@@ -106,6 +114,17 @@ def _exchange(container, data, check):
                         if not chunk or len(reply) + len(chunk) > MAX_OUTPUT:
                             raise ExecutionError("executor_unavailable")
                         reply.extend(chunk)
+                        if handle and b"\n" in reply:
+                            frame = json.loads(reply)
+                            if "terminal" in frame:
+                                if data:
+                                    raise ExecutionError("invalid_receipt")
+                                command = handle(frame["terminal"])
+                                data = json.dumps(command, ensure_ascii=True).encode() + b"\n"
+                                if len(data) > 4096:
+                                    raise ExecutionError("terminal_input_limit")
+                                poll.register(proc.stdin, selectors.EVENT_WRITE)
+                                reply.clear()
             proc.stdin.close()
             if data or proc.wait(timeout=5):
                 raise ExecutionError("executor_unavailable")
@@ -168,10 +187,21 @@ class Executor:
         ):
             raise ExecutionError("guest_cleanup_failed") from None
 
-    def run(self, files: dict[str, str], argv: list[str], *, before_start=None, check=None) -> dict:
-        data = payload(files, argv)
+    def run(
+        self,
+        files: dict[str, str],
+        argv: list[str],
+        *,
+        before_start=None,
+        check=None,
+        screen=None,
+        handle=None,
+    ) -> dict:
+        if (screen is None) != (handle is None):
+            raise ExecutionError("invalid_screen")
+        data = payload(files, argv, screen=screen)
         try:
-            return self._launch(data, before_start, check)
+            return self._launch(data, before_start, check, handle)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -182,7 +212,7 @@ class Executor:
         ):
             raise ExecutionError("executor_unavailable") from None
 
-    def _launch(self, data, before_start, check):
+    def _launch(self, data, before_start, check, handle):
         released = None
         user = f"65532:{self.kvm_gid}"
         container = _docker(
@@ -207,7 +237,8 @@ class Executor:
         )
         if not re.fullmatch(r"[a-f0-9]{64}", container):
             raise ExecutionError("invalid_container")
-        try:
+
+        def inspect():
             spec = json.loads(_docker("inspect", container))[0]
             cfg = spec["HostConfig"]
             if (
@@ -244,10 +275,25 @@ class Executor:
                 or cfg["LogConfig"]["Type"] != "none"
             ):
                 raise ExecutionError("unsafe_executor")
-            if before_start:
+
+        try:
+            inspect()
+            if handle or before_start:
                 daemon = _daemon()
+
+            def checked_handle(frame):
+                action = handle(frame)
+                if action is not None:
+                    if _daemon() != daemon:
+                        raise ExecutionError("wrong_executor_host")
+                    inspect()
+                    if check:
+                        check()
+                return action
+
+            if before_start:
                 released = before_start(container, daemon)
-            result = _exchange(container, data, check)
+            result = _exchange(container, data, check, checked_handle if handle else None)
             if not isinstance(result, dict) or result.get("status") not in (
                 "exited",
                 "signalled",

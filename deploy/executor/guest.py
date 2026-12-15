@@ -74,7 +74,133 @@ def restrict():
         resource.setrlimit(kind, (limit, limit))
 
 
-def execute(job):
+def interact(cmd, nonce):
+    """Give the child a PTY. The serial console stays with the guest supervisor."""
+    import codecs
+    import errno
+    import fcntl
+    import select
+    import termios
+    import time
+    import tty
+
+    # The guest supervisor starts no threads. The child must acquire the
+    # controlling terminal after setsid and before executing the submitted program.
+    if len(list(Path("/proc/self/task").iterdir())) != 1:
+        raise RuntimeError("Expected a single-threaded supervisor")
+    tty.setraw(0)
+    master, slave = os.openpty()
+    os.set_blocking(master, False)
+    termios.tcsetwinsize(slave, (cmd["rows"], cmd["columns"]))
+
+    def take_terminal():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    try:
+        child = subprocess.Popen(
+            cmd["argv"],
+            cwd=WORK,
+            env={"HOME": "/work", "PATH": "/usr/local/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb"},
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            user=10001,
+            group=10001,
+            extra_groups=[],
+            umask=0o077,
+            start_new_session=True,
+            preexec_fn=take_terminal,  # noqa: PLW1509 -- single-threaded guest only
+        )
+    except OSError as exc:
+        return {"status": "launch_error", "errno": exc.errno}
+    finally:
+        os.close(slave)
+    end = time.monotonic() + 90
+    output = bytearray()
+    received = 0
+    ack = None
+
+    def collect():
+        nonlocal received
+        try:
+            block = os.read(master, 4096)
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EIO):
+                raise
+            return False
+        received += len(block)
+        output.extend(block[: OUTPUT - len(output)])
+        return bool(block)
+
+    def snapshot(final=False):
+        # An input character can span two PTY reads. Do not emit a partial suffix.
+        value = codecs.utf_8_decode(bytes(output), "replace", final)[0]
+        text = value.replace("\0", "�").encode()
+        return {
+            "pid": child.pid,
+            "stdout": text[:OUTPUT].decode("utf-8", "ignore"),
+            "stdout_truncated": received > OUTPUT or len(text) > OUTPUT,
+            "ack": ack,
+        }
+
+    def read_control():
+        # A controller can stall even partway through a record. Never wait
+        # beyond the command deadline or apply a late reply.
+        line = bytearray()
+        while not line.endswith(b"\n"):
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not select.select([0], [], [], remaining)[0]:
+                return None
+            chunk = os.read(0, 4096 - len(line))
+            if not chunk:
+                raise ValueError("Invalid terminal control")
+            line.extend(chunk)
+        return json.loads(line)
+
+    while child.poll() is None:
+        if time.monotonic() >= end:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            status = "timeout"
+            break
+        for _ in range(16):
+            if not collect():
+                break
+        print(nonce, json.dumps({"terminal": snapshot()}, ensure_ascii=True), flush=True)
+        ack = None
+        control = read_control()
+        if time.monotonic() >= end:
+            continue
+        if control:
+            ack = {"id": control["id"], "status": "applied"}
+            try:
+                if child.poll() is not None:
+                    ack["status"] = "closed"
+                elif control["action"] == "write":
+                    data = control["text"].encode()
+                    ack["bytes"] = os.write(master, data)
+                    if ack["bytes"] != len(data):
+                        ack["status"] = "partial"
+                elif control["action"] == "resize":
+                    termios.tcsetwinsize(master, (control["rows"], control["columns"]))
+                elif control["action"] == "interrupt":
+                    os.killpg(child.pid, signal.SIGINT)
+                elif control["action"] == "stop":
+                    os.killpg(child.pid, signal.SIGKILL)
+                else:
+                    ack["status"] = "refused"
+            except OSError:
+                ack["status"] = "rejected"
+        time.sleep(max(0, min(0.2, end - time.monotonic())))
+    else:
+        status = "exited" if child.returncode >= 0 else "signalled"
+    for _ in range(16):
+        if not collect():
+            break
+    return {**snapshot(final=True), "code": child.returncode, "status": status}
+
+
+def execute(job, nonce):
     if os.getuid() != 0 or WORK.stat().st_uid != 10001:
         raise RuntimeError("Invalid guest mount")
     if any(Path(path).exists() for path in ("/run/docker.sock", "/dev/kvm")):
@@ -99,6 +225,9 @@ def execute(job):
             if parent == WORK:
                 break
             os.chown(parent, 10001, 10001)
+    if "terminal" in job:
+        restrict()
+        return interact(job["terminal"], nonce)
     argv = job["argv"]
     if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
         raise ValueError("Invalid command")
@@ -161,5 +290,7 @@ if __name__ == "__main__":
     nonce, raw = Path("/job").read_bytes().split(b"\n", 1)
     Path("/job").unlink()
     print(
-        nonce.decode("ascii"), json.dumps(execute(json.loads(raw)), ensure_ascii=True), flush=True
+        nonce.decode("ascii"),
+        json.dumps(execute(json.loads(raw), nonce.decode("ascii")), ensure_ascii=True),
+        flush=True,
     )

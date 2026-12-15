@@ -5,5 +5,7 @@ exec </dev/ttyS0 >/dev/ttyS0 2>&1
 /bin/busybox mount -t proc -o hidepid=2,nosuid,nodev,noexec proc /proc
 /bin/busybox mount -t tmpfs -o size=12m,nodev,nosuid,mode=1777 tmpfs /tmp
 /bin/busybox mount -t tmpfs -o size=24m,nodev,nosuid,uid=10001,gid=10001,mode=0700 tmpfs /work
+/bin/busybox mkdir -p /dev/pts
+/bin/busybox mount -t devpts -o mode=620,ptmxmode=0666 devpts /dev/pts
 /usr/local/bin/python3.11 -I -B /guest.py
 exec /bin/busybox poweroff -f

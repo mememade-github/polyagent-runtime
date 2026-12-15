@@ -493,3 +493,132 @@ def test_independent_grade_uses_run_revision_and_private_fixtures(store, process
         )
         assert all(w not in public for w in ("private-answer", "held-out-case", token))
         assert api.poll() is None
+
+
+def test_terminal_controls_require_live_grant_and_resume_by_cursor(store, processes):
+    image = os.getenv("RUNTIME_TEST_KVM_IMAGE")
+    if not image:
+        pytest.skip("Requires KVM")
+    store = Store(store.dsn, workspace_image=image)
+    owner = (uuid4().hex, "operator")
+    sid = store.create_session(owner)
+    source = """import os
+assert os.isatty(0) and os.getuid()==10001
+print('start',os.getpid(),os.get_terminal_size())
+v=int(input())
+print('saved',v,os.get_terminal_size())
+print('total',v+int(input()))
+"""
+    store.put_workspace(owner, sid, {"driver.py": source}, 0)
+    identities = [
+        {"tenant": owner[0], "user": u, "approve": allowed, "id": label, "token": token_urlsafe()}
+        for u, allowed, label in (
+            (owner[1], True, "operator"),
+            (owner[1], False, "view"),
+            ("other", True, "other"),
+        )
+    ]
+    port = free_port()
+    args = {"argv": ["python", "driver.py"], "rows": 25, "columns": 80}
+    with FakeInference(
+        KEY, replies=[tool_call(json.dumps(args), name="open_terminal"), text("done")]
+    ) as fake:
+        env = environment(
+            store,
+            fake,
+            RUNTIME_KVM_IMAGE=image,
+            RUNTIME_KVM_GID=os.environ["RUNTIME_TEST_KVM_GID"],
+            RUNTIME_IDENTITIES=json.dumps(identities),
+        )
+        start(processes, env, "serve", "--external-worker", "--port", str(port))
+        base = f"http://127.0.0.1:{port}"
+
+        def headers(i):
+            return {"Authorization": "Bearer " + identities[i]["token"]}
+
+        def ready():
+            try:
+                return httpx.get(base + "/health/live", trust_env=False).is_success
+            except httpx.ConnectError:
+                return False
+
+        until(ready, "terminal API")
+        run = store.enqueue(owner, sid, "console", "open the console", "agent", workspace=True)
+        assert once(processes, env) == "processed"
+        approval = store.get_run(owner, run)["approval"]
+        assert approval["effect"] == "interactive" and approval["call"]["args"] == args
+        store.decide(owner, approval["id"], approval["digest"], True, "operator")
+        worker = start(processes, env, "once")
+        call = approval["call"]["id"]
+        url = base + "/runs/" + run
+        with httpx.Client(headers=headers(0), trust_env=False) as c:
+
+            def journal(seq=0):
+                response = c.get(url + "/events", headers={"Last-Event-ID": str(seq)})
+                return [
+                    json.loads(row[6:])
+                    for row in response.raise_for_status().text.splitlines()
+                    if row.startswith("data: ")
+                ]
+
+            def wait_event(kind, fragment=""):
+                def found():
+                    assert worker.poll() is None, worker.communicate()
+                    return any(e["kind"] == kind and fragment in str(e["data"]) for e in journal())
+
+                until(found, kind, 20)
+
+            wait_event("terminal.output", "start")
+            page = journal()
+            ready_event = next(e for e in page if e["kind"] == "terminal.ready")
+            generation = ready_event["generation"]
+            assert str(ready_event["data"]["pid"]) in page[-1]["data"]["text"]
+
+            def send(control, i=0):
+                return c.post(url + "/terminal", json=control, headers=headers(i)).status_code
+
+            resize = {
+                "generation": generation,
+                "call_id": call,
+                "id": uuid4().hex,
+                "action": "resize",
+                "rows": 47,
+                "columns": 101,
+            }
+            assert send(resize, 1) == 403 and send(resize, 2) == 404
+            assert send({**resize, "generation": generation + 1}) == 409
+            assert send({**resize, "call_id": str(uuid4())}) == 409
+            assert send(resize) == send(resize) == 202
+            assert send({**resize, "columns": 42}) == 409
+            wait_event("terminal.ack", resize["id"])
+            marker = journal()[-1]["seq"]
+        with httpx.Client(headers=headers(0), trust_env=False) as c:
+            write = {
+                "generation": generation,
+                "call_id": call,
+                "id": uuid4().hex,
+                "action": "write",
+                "text": "117\n",
+            }
+            assert send({**write, "text": "password=secret"}) == 422
+            assert send(write) == 202
+            wait_event("terminal.output", "saved 117")
+            subsequent = journal(marker)
+            assert all(e["seq"] > marker for e in subsequent)
+            output = "".join(
+                e["data"]["text"] for e in subsequent if e["kind"] == "terminal.output"
+            )
+            assert "start" not in output and "columns=101, lines=47" in output
+            assert send({**write, "id": uuid4().hex, "text": "5\n"}) == 202
+            assert result(worker) == "processed"
+            assert send({**write, "id": uuid4().hex}) == 409
+            events = journal()
+            for name in ("terminal.input", "terminal.dispatch", "terminal.ack"):
+                assert len([e for e in events if e["kind"] == name]) == 3
+            last = next(e["data"]["result"] for e in events if e["kind"] == "tool.completed")
+            assert "total 122" in last["command"]["stdout"]
+            assert "total 122" not in last["content"] and "saved 117" not in str(fake.requests)
+            assert (
+                c.get(url).json()["status"] == "succeeded"
+                and not c.get(url).json()["guest_allocated"]
+            )

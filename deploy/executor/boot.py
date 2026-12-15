@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -11,6 +12,43 @@ import tempfile
 from pathlib import Path
 
 MAX_INPUT = 262144
+
+
+def terminal(command, prefix):
+    """Relay bounded records in lockstep. The guest never selects a host operation."""
+
+    def expired(*_):
+        raise TimeoutError("Terminal lifetime exceeded")
+
+    signal.signal(signal.SIGALRM, expired)
+    signal.alarm(105)
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        while line := proc.stdout.readline(65537):
+            if len(line) > 65536:
+                raise ValueError("Invalid serial record")
+            if not line.startswith(prefix):
+                continue
+            message = json.loads(line[len(prefix) :])
+            if "terminal" not in message:
+                return message
+            print(json.dumps(message, ensure_ascii=True), flush=True)
+            action = sys.stdin.buffer.readline(4096)
+            if not action.endswith(b"\n"):
+                raise ValueError("Invalid controller record")
+            try:
+                proc.stdin.write(action)
+                proc.stdin.flush()
+            except BrokenPipeError:
+                # The guest can time out during a stalled controller read.
+                # Still require a complete final receipt on stdout.
+                continue
+        raise RuntimeError("Terminal disconnected")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=3)
+        signal.alarm(0)
 
 
 def boot():
@@ -39,37 +77,40 @@ def boot():
                 stdout=output,
                 check=True,
             )
+        command = [
+            "qemu-system-x86_64",
+            "-machine",
+            "pc,accel=kvm",
+            "-cpu",
+            "host",
+            "-m",
+            "384M",
+            "-smp",
+            "1",
+            "-no-reboot",
+            "-nodefaults",
+            "-no-user-config",
+            "-nic",
+            "none",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            "-serial",
+            "stdio",
+            "-sandbox",
+            "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            "-kernel",
+            "/executor/linux",
+            "-initrd",
+            str(archive),
+            "-append",
+            "console=ttyS0 panic=-1 quiet loglevel=0 init=/init",
+        ]
+        if "terminal" in json.loads(request):
+            return terminal(command, nonce.encode() + b" ")
         proc = subprocess.run(
-            [
-                "qemu-system-x86_64",
-                "-machine",
-                "pc,accel=kvm",
-                "-cpu",
-                "host",
-                "-m",
-                "384M",
-                "-smp",
-                "1",
-                "-no-reboot",
-                "-nodefaults",
-                "-no-user-config",
-                "-nic",
-                "none",
-                "-display",
-                "none",
-                "-monitor",
-                "none",
-                "-serial",
-                "stdio",
-                "-sandbox",
-                "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-                "-kernel",
-                "/executor/linux",
-                "-initrd",
-                str(archive),
-                "-append",
-                "console=ttyS0 panic=-1 quiet loglevel=0 init=/init",
-            ],
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             timeout=30,
