@@ -1,4 +1,4 @@
-"""Deep Agents owns the turn loop. The worker can replay one approved read."""
+"""Deep Agents owns the turn loop. Each proposed call requires a fresh grant."""
 
 import json
 import re
@@ -121,6 +121,18 @@ def _size(wire: list[dict]) -> int:
     )
 
 
+def _exchange(call, content):
+    function = {"name": call["name"], "arguments": json.dumps(call["args"])}
+    return [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": call["id"], "type": "function", "function": function}],
+        },
+        {"role": "tool", "tool_call_id": call["id"], "content": content},
+    ]
+
+
 @dataclass
 class Usage:
     """One claim, including all proposal attempts and any response rejected by the worker."""
@@ -147,6 +159,8 @@ class SessionModel(BaseChatModel):
     _agent: bool = PrivateAttr(default=False)
     _renew: Callable[[], None] | None = PrivateAttr(default=None)
     _read: dict | None = PrivateAttr(default=None)
+    _previous: list[dict] = PrivateAttr(default_factory=list)
+    _more: bool = PrivateAttr(default=False)
     _turns: int = PrivateAttr(default=0)
     _usage: Usage = PrivateAttr(default_factory=Usage)
     _attempts: int = PrivateAttr(default=0)
@@ -185,8 +199,7 @@ class SessionModel(BaseChatModel):
             raise GatewayError("response_limit")
         return reply
 
-    def _propose(self, messages, current) -> AIMessage:
-        wire = convert_to_openai_messages(messages)
+    def _propose(self, wire, current) -> AIMessage:
         codes = []
         while self._attempts < 3:
             self._attempts += 1
@@ -218,16 +231,15 @@ class SessionModel(BaseChatModel):
         call, result = self._read, messages[-1]
         if result.tool_call_id != call["id"] or not isinstance(result.content, str):
             raise GatewayError("approval_mismatch")
-        function = {"name": call["name"], "arguments": json.dumps(call["args"])}
+        # Reconstruct prior exchanges only on the wire. The SDK must never
+        # dispatch a historical tool call as part of the current turn.
         wire = [
             *convert_to_openai_messages(messages[:-2]),
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"id": call["id"], "type": "function", "function": function}],
-            },
-            {"role": "tool", "tool_call_id": call["id"], "content": result.content},
+            *self._previous,
+            *_exchange(call, result.content),
         ]
+        if self._more:
+            return self._propose(wire, current)
         reply = self._request(wire, current, tools=[TOOL], tool_choice="none")
         if reply.call is not None:
             raise GatewayError("unexpected_tool_call")
@@ -249,7 +261,7 @@ class SessionModel(BaseChatModel):
                 # A recorded call is replayed without asking the model again.
                 reply = AIMessage(content="", tool_calls=[self._read])
             elif self._agent:
-                reply = self._propose(messages, current)
+                reply = self._propose(convert_to_openai_messages(messages), current)
             elif self._gateway:
                 payload = convert_to_openai_messages(messages)
                 reply = AIMessage(content=self._request(payload, current).text)
@@ -280,6 +292,12 @@ def invoke(
             raise GatewayError("invalid_route")
         model._gateway, model._agent = gateway, job["mode"] == "agent"
         if approved:
+            for prior, content in job.get("previous", ()):
+                if prior["policy"] != POLICY or prior["name"] != "read_document":
+                    raise GatewayError("approval_mismatch")
+                args = Read(path=prior["path"], version=prior["version"]).model_dump()
+                model._previous.extend(_exchange({**prior, "args": args}, content))
+            model._more = job.get("step", 1) < job.get("max_tool_calls", 1)
             args = Read(path=approved["path"], version=approved["version"]).model_dump()
             proposal = {"id": approved["id"], "name": "read_document", **args, "policy": POLICY}
             model._read = {"id": approved["id"], "name": "read_document", "args": args}
@@ -309,8 +327,18 @@ def invoke(
         with span("execute_tool", **{"gen_ai.tool.name": "read_document"}):
             return read(approved)["content"]
 
+    def needs_review(request):
+        candidate = request.tool_call
+        return (
+            not approved
+            or model._call is not None
+            or candidate["id"] != approved["id"]
+            or candidate["name"] != approved["name"]
+            or candidate["args"] != model._read["args"]
+        )
+
     # Trim whole pairs before entering the graph. Keep the current prompt intact.
-    limit = 16000 - (FOLLOW_UP if model._agent else 0)
+    limit = 16000 - (FOLLOW_UP if model._agent else 0) - _size(model._previous)
     while history and sum(len(row["content"]) for row in history) + len(job["prompt"]) > limit:
         history = history[2:]
     tools = [read_document] if proposal or model._agent else []
@@ -319,7 +347,14 @@ def invoke(
             agent = create_deep_agent(
                 model=model,
                 tools=tools,
-                interrupt_on={"read_document": True} if tools and not approved else None,
+                interrupt_on={
+                    "read_document": {
+                        "allowed_decisions": ["approve", "reject"],
+                        "when": needs_review,
+                    }
+                }
+                if tools
+                else None,
                 checkpointer=False,
             )
             result = agent.invoke(
@@ -332,7 +367,7 @@ def invoke(
     if model._call:
         args = model._call["args"]
         proposal = {"id": model._call["id"], "name": "read_document", **args, "policy": POLICY}
-    if proposal and not approved:
+    if model._call or (proposal and not approved):
         if not result.get("__interrupt__"):
             raise GatewayError("approval_missing")
         request = result["__interrupt__"][0].value["action_requests"]

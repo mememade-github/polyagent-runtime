@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
+MAX_TOOL_CALLS = 8
 MODES = ("demo", "local", "agent")
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_)[\w-]{20,}|"
@@ -101,17 +102,73 @@ def _binding(run, call):
 
 
 def _approval(db, run):
-    row = db.execute(
-        "SELECT id, digest, expires_at FROM approvals WHERE run_id=%s", (run["id"],)
+    request = db.execute(
+        """SELECT data FROM events WHERE run_id=%s AND kind='approval.requested'
+           ORDER BY seq DESC LIMIT 1""",
+        (run["id"],),
     ).fetchone()
-    if not row:
+    if not request:
         return None
-    request = _event(db, run, "approval.requested")
-    _require(request and request["id"] == row["id"], "conflict")
-    row["call"] = request["call"]
-    _require(row["digest"] == request["digest"] == _binding(run, row["call"]), "conflict")
-    row["expires_at"] = row["expires_at"].isoformat()
-    return row
+    data = request["data"]
+    row = db.execute(
+        "SELECT id, digest, expires_at FROM approvals WHERE run_id=%s AND id=%s",
+        (run["id"], data["id"]),
+    ).fetchone()
+    _require(row and row["digest"] == data["digest"] == _binding(run, data["call"]), "conflict")
+    return {
+        **row,
+        "call": data["call"],
+        "step": data.get("step", 1),
+        "effect": "read",
+        "expires_at": row["expires_at"].isoformat(),
+    }
+
+
+def _receipt(db, run, approval):
+    event = db.execute(
+        """SELECT data FROM events WHERE run_id=%s AND kind='tool.completed'
+           AND data->>'approval_id'=%s""",
+        (run["id"], approval["id"]),
+    ).fetchone()
+    if not event:
+        return None
+    receipt = event["data"]
+    _require(
+        receipt["digest"] == approval["digest"] and receipt["call_id"] == approval["call"]["id"],
+        "conflict",
+    )
+    return receipt
+
+
+def _previous(db, run, approval):
+    if not approval or approval["step"] == 1:
+        return []
+    rows = db.execute(
+        """SELECT q.data AS proposal, g.data AS grant_data, t.data AS receipt
+           FROM events q JOIN events g ON g.run_id=q.run_id AND g.kind='approval.granted'
+             AND g.data->>'id'=q.data->>'id' AND g.seq>q.seq
+           JOIN events t ON t.run_id=q.run_id AND t.kind='tool.completed'
+             AND t.data->>'approval_id'=q.data->>'id' AND t.seq>g.seq
+           WHERE q.run_id=%s AND q.kind='approval.requested' AND q.data->>'id'<>%s
+           ORDER BY q.seq""",
+        (run["id"], approval["id"]),
+    ).fetchall()
+    _require(len(rows) == approval["step"] - 1, "conflict")
+    previous = []
+    for step, row in enumerate(rows, 1):
+        request, receipt = row["proposal"], row["receipt"]
+        call = request["call"]
+        _require(
+            step == request.get("step", 1)
+            and receipt["call_id"] == call["id"]
+            and receipt["digest"]
+            == row["grant_data"]["digest"]
+            == request["digest"]
+            == _binding(run, call),
+            "conflict",
+        )
+        previous.append((call, receipt["result"]["content"]))
+    return previous
 
 
 def _expired(db, approval):
@@ -124,7 +181,11 @@ def _expired(db, approval):
 def _approved(db, run):
     approval = _approval(db, run)
     if approval:
-        granted = _event(db, run, "approval.granted")
+        granted = db.execute(
+            """SELECT data->>'id' AS id, data->>'digest' AS digest FROM events
+               WHERE run_id=%s AND kind='approval.granted' AND data->>'id'=%s""",
+            (run["id"], approval["id"]),
+        ).fetchone()
         _require(
             granted and (granted["id"], granted["digest"]) == (approval["id"], approval["digest"]),
             "conflict",
@@ -169,7 +230,8 @@ class Store:
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
                 grants = db.execute(
-                    """SELECT has_table_privilege('events', 'INSERT')
+                    """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
+                          AND has_table_privilege('events', 'INSERT')
                           AND has_column_privilege('sessions','seq','UPDATE')
                           AND has_column_privilege('runs','status','UPDATE')
                           AND CASE current_user
@@ -248,9 +310,22 @@ class Store:
             ),
         )
 
-    def enqueue(self, owner: Owner, session_id: str, key: str, prompt: str, mode: str) -> str:
+    def enqueue(
+        self,
+        owner: Owner,
+        session_id: str,
+        key: str,
+        prompt: str,
+        mode: str,
+        *,
+        max_tool_calls: int = 1,
+    ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
+        _require(type(max_tool_calls) is int and 1 <= max_tool_calls <= MAX_TOOL_CALLS)
+        if max_tool_calls != 1:
+            _require(mode == "agent")
+            request["max_tool_calls"] = max_tool_calls
         digest = _digest(request)
         with self._transaction("api", owner) as db:
             session = db.execute(
@@ -362,6 +437,9 @@ class Store:
                 "mode": request["mode"],
                 "generation": run["generation"],
                 "approved": approved and approved["call"],
+                "max_tool_calls": request.get("max_tool_calls", 1),
+                "step": approved["step"] if approved else 0,
+                "previous": _previous(db, run, approved),
             }
 
     @contextmanager
@@ -403,8 +481,19 @@ class Store:
         _require(type(call["version"]) is int and call["version"] > 0)
         _require(call["policy"] == self.policy, "conflict")
         with self._leased(run_id, generation) as (db, run):
-            _require(_event(db, run, "run.queued")["mode"] in ("demo", "agent"), "conflict")
-            _require(not _approval(db, run), "conflict")
+            request = _event(db, run, "run.queued")
+            _require(request["mode"] in ("demo", "agent"), "conflict")
+            previous = _approved(db, run)
+            step = previous["step"] + 1 if previous else 1
+            _require(step <= request.get("max_tool_calls", 1), "conflict")
+            if previous:
+                _require(_receipt(db, run, previous), "conflict")
+                replay = db.execute(
+                    """SELECT 1 FROM events WHERE run_id=%s AND kind='approval.requested'
+                       AND data->'call'->>'id'=%s""",
+                    (run_id, call["id"]),
+                ).fetchone()
+                _require(not replay, "conflict")
             _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             row = db.execute(
                 """INSERT INTO approvals(run_id, session_id, tenant_id, user_id, digest, expires_at)
@@ -421,7 +510,14 @@ class Store:
             ).fetchone()
             row["expires_at"] = row["expires_at"].isoformat()
             # Usage and attempts sit outside the call, so the digest does not cover them.
-            data = {**row, "call": call, **tokens, "attempts": attempts}
+            data = {
+                **row,
+                "call": call,
+                "step": step,
+                "effect": "read",
+                **tokens,
+                "attempts": attempts,
+            }
             self._append(db, run, "approval.requested", data)
             _release(db, run, "awaiting_approval")
 
@@ -434,7 +530,7 @@ class Store:
             run = _run(db, row["run_id"])
             _require(run["status"] == "awaiting_approval", "conflict")
             approval = _approval(db, run)
-            _require(digest == approval["digest"], "conflict")
+            _require(approval_id == approval["id"] and digest == approval["digest"], "conflict")
             expired = _expired(db, approval)
             if expired:
                 decision = "approval.expired"
@@ -462,7 +558,7 @@ class Store:
                 call["policy"] == self.policy and _binding(run, call) == approved["digest"],
                 "conflict",
             )
-            receipt = _event(db, run, "tool.completed")
+            receipt = _receipt(db, run, approved)
             if receipt:
                 return receipt["result"]
             # Never fetch a newer revision into the worker, even to reject it.
@@ -481,6 +577,7 @@ class Store:
                 "tool.completed",
                 {
                     "approval_id": approved["id"],
+                    "step": approved["step"],
                     "digest": approved["digest"],
                     "call_id": call["id"],
                     "result": result,
@@ -500,8 +597,8 @@ class Store:
         _require(isinstance(result, str) and "\x00" not in result)
         tokens = _usage(usage, usage_partial)
         with self._leased(run_id, generation) as (db, run):
-            if _approved(db, run):
-                _require(_event(db, run, "tool.completed"), "conflict")
+            if approved := _approved(db, run):
+                _require(_receipt(db, run, approved), "conflict")
             self._append(db, run, "run.succeeded", {"result": result, **tokens})
             _release(db, run, "succeeded")
 

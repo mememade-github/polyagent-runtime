@@ -395,3 +395,72 @@ def test_agent_approval_records_usage_outside_the_digest_and_who_decided(store, 
         "basis": "approve_flag",
     }
     assert store.claim("worker", 60, "agent")["approved"] == CALL
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "expire"])
+def test_second_step_keeps_the_first_receipt(store, owner, decision):
+    store.put_memory(owner, PATH, "first", 0)
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "key", "Compare", "agent", max_tool_calls=2)
+    job = store.claim("proposer", 60, "agent")
+    store.request_approval(run, job["generation"], CALL, 60)
+    first = store.get_run(owner, run)["approval"]
+
+    def grant():
+        store.decide(owner, first["id"], first["digest"], True, by="reader")
+
+    with ThreadPoolExecutor(2) as pool:
+        decisions = [pool.submit(grant) for _ in range(2)]
+    errors = [job.exception() for job in decisions if job.exception()]
+    assert len(errors) == 1 and isinstance(errors[0], StorageError) and str(errors[0]) == "conflict"
+    job = store.claim("reader", 60, "agent")
+    generation = job["generation"]
+    second = {**CALL, "id": "different"}
+    with pytest.raises(StorageError, match="conflict"):
+        store.request_approval(run, generation, second, 60)
+    assert store.execute_read(run, generation, CALL)["content"] == "first"
+    with pytest.raises(StorageError, match="conflict"):
+        store.request_approval(run, generation, CALL, 60)
+    store.request_approval(run, generation, second, 1 if decision == "expire" else 60)
+    waiting = store.get_run(owner, run)["approval"]
+    assert waiting["step"] == 2 and waiting["digest"] != first["digest"]
+    for bad_id, bad_digest in (
+        (first["id"], waiting["digest"]),
+        (waiting["id"], first["digest"]),
+    ):
+        with pytest.raises(StorageError, match="conflict"):
+            store.decide(owner, bad_id, bad_digest, True, by="reader")
+    args = (owner, waiting["id"], waiting["digest"])
+    if decision == "expire":
+        time.sleep(1.05)
+        with pytest.raises(StorageError, match="expired"):
+            store.decide(*args, True, by="reader")
+    else:
+        store.decide(*args, decision == "approve", by="reader")
+    if decision == "approve":
+        job = store.claim("replacement", 60, "agent")
+        assert job["previous"] == [(CALL, "first")]
+        generation = job["generation"]
+        with pytest.raises(StorageError, match="conflict"):
+            store.finish(run, generation, "missing second receipt", 0)
+        with pytest.raises(StorageError, match="conflict"):
+            store.execute_read(run, generation, CALL)
+        assert store.execute_read(run, generation, second) == store.execute_read(
+            run, generation, second
+        )
+        with pytest.raises(StorageError, match="conflict"):
+            store.request_approval(run, generation, {**CALL, "id": "third"}, 60)
+        store.finish(run, generation, "done", 0)
+    events = store.events(owner, run)
+    receipts = [e["data"] for e in events if e["kind"] == "tool.completed"]
+    assert receipts[0]["result"]["content"] == "first"
+    assert receipts[0]["approval_id"] == first["id"]
+    if decision == "approve":
+        assert [r["call_id"] for r in receipts] == ["call", "different"]
+        assert receipts[1]["approval_id"] == waiting["id"]
+    else:
+        assert len(receipts) == 1
+        assert store.get_run(owner, run)["status"] == "cancelled"
+        assert events[-1]["kind"] == (
+            "approval.expired" if decision == "expire" else "approval.rejected"
+        )

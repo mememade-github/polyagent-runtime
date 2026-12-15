@@ -73,9 +73,31 @@ CREATE TABLE IF NOT EXISTS events (
     FOREIGN KEY (run_id, session_id, tenant_id, user_id)
         REFERENCES runs(id, session_id, tenant_id, user_id)
 );
--- One read-only tool in this protocol. Its completion event is the receipt.
-CREATE UNIQUE INDEX IF NOT EXISTS one_per_run ON events (run_id, kind)
-    WHERE kind <> 'run.claimed';
+-- The single-step schema cannot safely accept a second grant. Leave the
+-- source database intact during a side-by-side upgrade (see REFERENCE.md).
+DO $$
+BEGIN
+    IF to_regclass('polyagent.one_per_run') IS NOT NULL
+       OR to_regclass('polyagent.approvals_run_id_key') IS NOT NULL THEN
+        RAISE EXCEPTION 'Single-step database: restore data into a fresh schema first';
+    END IF;
+END $$;
+
+-- A legacy request has no ordinal and represents step one.
+CREATE UNIQUE INDEX IF NOT EXISTS run_event ON events (run_id, kind)
+    WHERE kind IN ('run.queued','run.succeeded','run.failed','run.cancelled');
+CREATE UNIQUE INDEX IF NOT EXISTS requested_step ON events
+    (run_id, (coalesce((data->>'step')::integer, 1))) WHERE kind='approval.requested';
+CREATE UNIQUE INDEX IF NOT EXISTS requested_call ON events
+    (run_id, (data->'call'->>'id')) WHERE kind='approval.requested';
+CREATE UNIQUE INDEX IF NOT EXISTS requested_id ON events
+    (run_id, (data->>'id')) WHERE kind='approval.requested';
+CREATE UNIQUE INDEX IF NOT EXISTS decided_id ON events (run_id, (data->>'id'))
+    WHERE kind IN ('approval.granted','approval.rejected','approval.expired');
+CREATE UNIQUE INDEX IF NOT EXISTS completed_id ON events (run_id, (data->>'approval_id'))
+    WHERE kind='tool.completed';
+CREATE UNIQUE INDEX IF NOT EXISTS completed_call ON events (run_id, (data->>'call_id'))
+    WHERE kind='tool.completed';
 CREATE INDEX IF NOT EXISTS event_order ON events (run_id, seq);
 
 -- A worker claims only runs of its own mode. Earlier runs take the mode of their
@@ -92,7 +114,7 @@ ALTER TABLE runs ALTER COLUMN mode SET NOT NULL;
 -- proposed arguments and record who approved, rejected or cancelled them.
 CREATE TABLE IF NOT EXISTS approvals (
     id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
-    run_id text NOT NULL UNIQUE,
+    run_id text NOT NULL,
     session_id text NOT NULL,
     tenant_id text NOT NULL,
     user_id text NOT NULL,

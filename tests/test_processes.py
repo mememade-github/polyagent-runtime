@@ -328,3 +328,39 @@ def test_two_worker_race(store, processes):
         assert len(proposals(fake)) == 1 and len(fake.requests) == 2
     finally:
         leave(store, owner, run)
+
+
+def test_restart_after_second_read_replays_both_receipts(store, processes):
+    owner = (uuid4().hex, "alex")
+    paths = ["/memories/one.txt", "/memories/two.txt"]
+    for name in paths:
+        store.put_memory(owner, name, "original " + name, 0)
+    run = store.enqueue(
+        owner, store.create_session(owner), "key", "Compare", "agent", max_tool_calls=2
+    )
+    replies = [tool_call(call(name), usage=USAGE) for name in paths] + [text("lost"), text(ANSWER)]
+    try:
+        with FakeInference(KEY, MODEL, replies) as fake:
+            env = environment(store, fake)
+            for name in paths:
+                assert once(processes, env) == "processed"
+                assert approve(store, owner, run)["call"]["path"] == name
+            fake.hold()
+            worker = start(processes, env, "once")
+            held(fake, worker)
+            assert kinds(store, owner, run).count("tool.completed") == 2
+            worker.kill()
+            assert worker.wait(timeout=10) == -9
+            fake.release.set()
+            for name in paths:
+                store.put_memory(owner, name, "changed", 1)
+            expire_lease(store, run)
+            assert once(processes, env) == "processed"
+        assert store.get_run(owner, run)["result"] == ANSWER
+        assert kinds(store, owner, run).count("tool.completed") == 2
+        assert len(proposals(fake)) == 2 and fake.requests[-2] == fake.requests[-1]
+        assert [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"] == [
+            "original " + name for name in paths
+        ]
+    finally:
+        leave(store, owner, run)

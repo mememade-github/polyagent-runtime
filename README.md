@@ -8,7 +8,7 @@ Polyagent Runtime runs the agent and owns that history. [Polyagent Inference](ht
 | --- | --- | --- |
 | `demo` | A scripted model proposes one versioned read. The SDK pauses for approval. Other messages are echoed. | State goes to PostgreSQL. No model endpoint is called. |
 | `local` | A text model answers through a keyed LiteLLM proxy in front of the inference service. | The system prompt, current question and recent successful local turns go to the proxy. No tools are offered. |
-| `agent` | The model may propose one versioned read. It runs after approval, and the model then answers once more with the document. With the pinned inference service these runs end with `strict_unsupported`, because it refuses the required [generation guarantee](ARCHITECTURE.md#tool-generation-decision). | The system prompt, current question, recent successful agent turns and the tool definition go to the proxy. After approval the call and the document content go there too. |
+| `agent` | The model proposes at most one versioned read per reply. Each read needs its own approval. The [request limit](REFERENCE.md#http-example) defaults to one read per run. With the pinned inference service these runs end with `strict_unsupported`, because it refuses the required [generation guarantee](ARCHITECTURE.md#tool-generation-decision). | The system prompt, current question, recent successful agent turns and the tool definition go to the proxy. After approval the call and the document content go there too. |
 
 This is an initial single-host implementation. Keep the API on loopback and use synthetic data. Shell access, workspace file operations, external actions and cloud model routes are disabled. The optional development container has access to the host Docker daemon.
 

@@ -22,7 +22,7 @@ export PGPASSWORD="$POSTGRES_PASSWORD"
 export DATABASE_URL='host=127.0.0.1 port=55432 dbname=runtime user=postgres'
 ```
 
-For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event. Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
+For an existing database, stop the old API servers and all workers before migrating. Back up the database. An old worker can claim an `agent` run and fail it with `route_changed`. The migration fills `runs.mode` from each recorded `run.queued` event. For an installation that limits approvals to one per run, follow the [separate database upgrade](#upgrading-a-single-step-database) first. Give every credential an [ID](#identities-and-startup) before starting the new servers. Restart only the new API and workers after migration succeeds.
 
 Initialize or migrate the schema using the owner connection.
 
@@ -47,6 +47,20 @@ Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc`.
 2. Restore into an empty database with `pg_restore --exit-on-error` using an account able to restore ownership and grants. Leave the application stopped if any step fails. Start from a fresh target for another attempt.
 3. Using the matching application revision and service logins, check readiness and compare run status, decisions, events, document versions and receipts with the backup point. In a disposable rehearsal use synthetic runs, including a rejected request and an unexpired pending approval. Resume the latter and check for one receipt and the expected document version.
 4. Account for work after the backup point before resuming workers. A restored database alone cannot establish what happened after that point.
+
+### Upgrading a single-step database
+
+If the source has `polyagent.one_per_run` or `polyagent.approvals_run_id_key`, the new migration refuses in-place conversion. Keep the old service stopped and the source intact. Use the original release to complete its migrations, including `runs.mode`. Follow the [backup procedure](#restoring-a-database-dump) first. Provision a separate empty database and service roles on a compatible cluster. Run the **new** migration there. Transfer only the data so that the old unique indexes stay on the source.
+
+Use a private backup directory with restricted access. With PostgreSQL service names configured for backup and restore accounts that can bypass row security, run:
+
+```bash
+umask 077
+pg_dump -Fc --schema=polyagent --data-only -f runtime-data.dump 'service=runtime_source'
+pg_restore --exit-on-error --single-transaction --data-only -d 'service=runtime_target' runtime-data.dump
+```
+
+Run the new migration again on the target. Before switching all clients and workers together, compare the five tables and confirm that the same pending approval ID, digest, call and expiry appear as step one. Legacy requests keep the one-read limit. Expiry time continues to run during the transfer. Only resume the source if the target has never taken work or all subsequent effects have been reconciled. Protect the data dump as session content.
 
 ### Identities and startup
 
@@ -94,11 +108,13 @@ runtime_request "$base/runs/$rid/events"
 | `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the [model gateway](#model-gateway). Readiness does not send a prompt or probe external workers. |
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
-| `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. Returns 202 and an ID. |
+| `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status and an approval, result or error code when available. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `POST /runs/{id}/cancel` | Invalidates pending work. Returns 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+For example, a compatible agent can receive `{"prompt":"Compare the two notes","max_tool_calls":2}`. Inspect each waiting step separately. Submit only the ID and digest you inspected. After a grant, poll again until the next approval or a terminal state. The limit permits early answers. To verify an actual read, match the request and grant to a `tool.completed` event using its `approval_id`, `call_id` and digest.
 
 Errors include 401 for missing or invalid authentication, 403 for insufficient approval permission, 404 for invisible rows, 409 for conflicts, 410 for a late decision, 422 for invalid fields and 503 for unavailable dependencies. See [execution semantics](ARCHITECTURE.md) for limits on cancellation and recovery.
 

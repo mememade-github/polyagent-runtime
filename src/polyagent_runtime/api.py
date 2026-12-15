@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from .gateway import Gateway, GatewayError
 from .runner import Worker
-from .storage import StorageError, Store
+from .storage import MAX_TOOL_CALLS, StorageError, Store
 
 
 def unique_fields(pairs):
@@ -75,6 +75,7 @@ class Principal(Input):
 
 class Start(Input):
     prompt: str = Field(min_length=1, max_length=4096)
+    max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
 
 
 class Document(Input):
@@ -197,7 +198,14 @@ def create_app(
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
     ):
         return {
-            "id": store.enqueue(caller.owner, str(session_id), idempotency_key, body.prompt, mode)
+            "id": store.enqueue(
+                caller.owner,
+                str(session_id),
+                idempotency_key,
+                body.prompt,
+                mode,
+                max_tool_calls=body.max_tool_calls,
+            )
         }
 
     @app.get("/runs/{run_id}")

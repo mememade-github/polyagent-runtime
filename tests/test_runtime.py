@@ -602,3 +602,65 @@ def test_otlp_endpoint_follows_the_model_address_rule(monkeypatch):
     )
     assert stopped.returncode == 1 and not stopped.stdout
     assert stopped.stderr.strip() == "Tracing setup failed (invalid_otlp_endpoint)"
+
+
+def test_sequential_reads_rebuild_context_and_interrupt_again(store):
+    p = person(uuid4().hex, approve=True)
+    other = NOTE.replace("note.txt", "other.txt")
+    replies = [
+        tool_call(NOTE, usage=USAGE),
+        tool_call("{}", usage=USAGE),
+        tool_call(other, usage=USAGE),
+        text("Both approved", usage=USAGE),
+    ]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(store, [p], gateway, mode="agent", embedded_worker=False)
+        with TestClient(app, headers=auth(p)) as c:
+            sid = c.post("/sessions").json()["id"]
+            for name in ["note", "other"]:
+                c.put(
+                    f"/memories/{name}.txt", json={"content": name, "if_version": 0}
+                ).raise_for_status()
+            url = f"/sessions/{sid}/runs"
+            headers = {"Idempotency-Key": "both"}
+            body = {"prompt": "compare"}
+            for bad in [False, 0, 9, 1.0]:
+                assert (
+                    c.post(url, json={**body, "max_tool_calls": bad}, headers=headers).status_code
+                    == 422
+                )
+            start = {**body, "max_tool_calls": 2}
+            rid = c.post(url, json=start, headers=headers).raise_for_status().json()["id"]
+            assert c.post(url, json=body, headers=headers).status_code == 409
+            assert c.post(url, json=start, headers=headers).json()["id"] == rid
+            ids = []
+            for step, arguments in enumerate([NOTE, other], 1):
+                assert Worker(Store(store.dsn), gateway, "agent").once()
+                approval = c.get(f"/runs/{rid}").json()["approval"]
+                assert approval["step"] == step and approval["effect"] == "read"
+                assert approval["call"]["path"] == json.loads(arguments)["path"]
+                ids.append(approval["call"]["id"])
+                assert not Worker(store, gateway, "agent").once()
+                assert (
+                    sum(e["kind"] == "tool.completed" for e in store.events(p.owner, rid))
+                    == step - 1
+                )
+                if step == 2:
+                    store.put_memory(p.owner, "/memories/note.txt", "changed", 1)
+                c.post(
+                    f"/approvals/{approval['id']}/decision",
+                    json={"digest": approval["digest"], "approve": True},
+                ).raise_for_status()
+            assert Worker(Store(store.dsn), gateway, "agent").once()
+            assert c.get(f"/runs/{rid}").json()["result"] == "Both approved"
+    assert ids[0] != ids[1]
+    assert [r["tool_choice"] for r in fake.requests] == ["auto", "auto", "auto", "none"]
+    assert all(r["parallel_tool_calls"] is False and r["tools"] == [TOOL] for r in fake.requests)
+    final = fake.requests[-1]["messages"]
+    assert fake.requests[1]["messages"] == final[:-2]
+    assert [(m["tool_call_id"], m["content"]) for m in final if m["role"] == "tool"] == list(
+        zip(ids, ["note", "other"], strict=True)
+    )
+    proposals = [e["data"] for e in store.events(p.owner, rid) if e["kind"] == "approval.requested"]
+    assert [(r["attempts"], r["usage"]) for r in proposals] == [(1, 35), (2, 70)]
