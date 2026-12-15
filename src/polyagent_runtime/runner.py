@@ -1,13 +1,14 @@
 """One claim at a time. No local queue or session data survives a claim."""
 
 import logging
+import os
 from threading import Event
 from uuid import uuid4
 
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
-from . import desktop, mcp_calls, mcp_client
+from . import desktop, mcp_calls, mcp_client, mcp_tasks
 from .executor import Executor
 from .gateway import Gateway, GatewayError, TokenDetail
 from .harness import Usage, invoke
@@ -162,6 +163,12 @@ class Worker:
 
     def once(self) -> bool:
         expired = self.store.expire_one(self.identity, self.mode)
+        cancelled = (
+            self.mode == "agent"
+            and not self.background
+            and bool(os.getenv("RUNTIME_MCP_CREDENTIALS"))
+            and self.store.reap_mcp()
+        )
         cleaned = False
         if self.executor:
             try:
@@ -171,7 +178,7 @@ class Worker:
                 logger.error("Guest cleanup pending (%s)", exc)
         job = self.store.claim(self.identity, 120, self.mode, background=self.background)
         if not job:
-            return expired or cleaned
+            return expired or cleaned or cancelled
         run, generation = job["id"], job["generation"]
         usage = Usage()
 
@@ -259,7 +266,7 @@ class Worker:
                     self.store.finish(
                         run, generation, response, usage.total, usage_partial=usage.partial
                     )
-        except (LimitExceeded, RunPaused):
+        except (LimitExceeded, RunPaused, mcp_tasks.Waiting):
             return True
         except DatabaseError:
             # A lost acknowledgement may follow a commit. Reclaim via the log.

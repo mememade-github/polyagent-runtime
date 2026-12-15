@@ -331,6 +331,11 @@ END $$;
 
 -- Start the clock at first claim. Neither a review nor reclaim resets it.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_poll_at timestamptz;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_cancel text
+    CHECK (mcp_cancel IN ('unconfirmed','acknowledged','blocked'));
+CREATE UNIQUE INDEX IF NOT EXISTS mcp_task_origin ON events ((data->>'server_task'))
+    WHERE kind='mcp.created';
 -- A verification task shares the original planning allowance. Retain even
 -- failed attempts and cap the deadline of existing active assignments.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS plan_id text REFERENCES runs(id);
@@ -711,7 +716,7 @@ END $$;
 
 -- Apply these changes to existing service roles as well as new installations.
 ALTER POLICY queue_insert ON runs WITH CHECK (
-    status='queued' AND generation=0 AND background_approval IS NULL);
+    status='queued' AND generation=0 AND background_approval IS NULL AND mcp_poll_at IS NULL AND mcp_cancel IS NULL);
 ALTER POLICY approval_view ON events USING (
     kind IN ('approval.requested','input.requested','approval.revised','approval.granted','approval.rejected','approval.expired','run.resumed')
     OR (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
@@ -731,6 +736,13 @@ WITH CHECK (
         WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
             OR (status='queued' AND EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                 AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL))
+            OR (status='queued' AND mcp_poll_at IS NOT NULL AND background_approval IS NULL
+                AND EXISTS (SELECT FROM events e JOIN events t ON t.run_id=e.run_id
+                    AND t.kind='tool.started' AND t.data->>'digest'=e.data->>'digest'
+                    WHERE e.run_id=runs.id AND e.kind IN ('mcp.created','mcp.progress')
+                    AND e.generation=runs.generation))
+            OR (status='cancelled' AND mcp_cancel IS NOT NULL AND mcp_poll_at IS NOT NULL
+                AND EXISTS (SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='run.cancelled'))
             OR (status='queued' AND background_approval IS NULL AND EXISTS (
                 SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='command.returned'
                     AND e.generation=runs.generation))
@@ -752,7 +764,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
             'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld', 'terminal.cell',
-            'policy.model', 'context.compacted', 'model.partial', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'mcp.created', 'mcp.progress', 'policy.model', 'context.compacted', 'model.partial', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))
@@ -795,7 +807,7 @@ GRANT SELECT, INSERT ON delivery_receipts, workspace_branches, schedules, occurr
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(background_approval) ON runs TO polyagent_approver, polyagent_worker;
-GRANT UPDATE(generation, approval_until, deadline, followup) ON runs TO polyagent_worker;
+GRANT UPDATE(generation, approval_until, deadline, followup, mcp_poll_at, mcp_cancel) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens, prompt_tokens, completion_tokens, cached_tokens, invalid_detail) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;

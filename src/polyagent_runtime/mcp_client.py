@@ -18,12 +18,17 @@ from .gateway import _internal, _reject_constant, _service_url, _unique_object
 
 VERSION = "2026-07-28"
 PREFIX = "io.modelcontextprotocol/"
+TASKS = PREFIX + "tasks"
 KINDS = {"tools": "name", "resources": "uri", "prompts": "name"}
 MAX_BYTES = 262144
 
 
 class Unavailable(ValueError):
     """Stable codes only. Response bodies and transport errors can contain credentials."""
+
+
+class PollInterrupted(Unavailable):
+    """A read-only status request lost its connection."""
 
 
 class Record(BaseModel):
@@ -37,6 +42,7 @@ class Entry(Record):
 
 
 class Server(Record):
+    tasks: bool = Field(default=False, exclude_if=lambda v: not v)
     result: str = Field(min_length=1, max_length=64)
     tenant: str = Field(min_length=1, max_length=64)
     user: str = Field(min_length=1, max_length=64)
@@ -159,7 +165,9 @@ class Discovery:
                     "_meta": {
                         PREFIX + "protocolVersion": VERSION,
                         PREFIX + "clientInfo": {"name": "polyagent-runtime", "version": "0.1.0"},
-                        PREFIX + "clientCapabilities": {},
+                        PREFIX + "clientCapabilities": {"extensions": {TASKS: {}}}
+                        if self.server.tasks
+                        else {},
                     },
                     **(params or {}),
                 },
@@ -194,13 +202,38 @@ class Discovery:
             and envelope["id"] == rid
         )
         result = envelope["result"]
-        _check(isinstance(result, dict) and result.get("resultType") == "complete")
-        info = result["_meta"][PREFIX + "serverInfo"]
-        _check(info["name"] == self.server.name and info["version"] == self.server.version)
+        _check(
+            isinstance(result, dict)
+            and (
+                result.get("resultType") == "complete"
+                or (
+                    result.get("resultType") == "task"
+                    and method == "tools/call"
+                    and self.server.tasks
+                )
+            )
+        )
+        metadata = result.get("_meta", {})
+        _check(isinstance(metadata, dict))
+        if (
+            method == "server/discover"
+            or PREFIX + "serverInfo" in metadata
+            or not self.server.tasks
+        ):
+            info = metadata[PREFIX + "serverInfo"]
+            _check(info["name"] == self.server.name and info["version"] == self.server.version)
         return result
 
     def call(self, method, params, name):
-        return self._guard(lambda: self._request(self.server.url, method, params, name))
+        def send():
+            try:
+                return self._request(self.server.url, method, params, name)
+            except httpx.TransportError:
+                if method == "tasks/get":
+                    raise PollInterrupted("mcp_poll_interrupted") from None
+                raise
+
+        return self._guard(send)
 
     def inspect(self):
         items = self._guard(self._catalog)
@@ -253,6 +286,9 @@ class Discovery:
         )
         caps = server["capabilities"]
         _check(isinstance(caps, dict))
+        if self.server.tasks:
+            extensions = caps.get("extensions")
+            _check(isinstance(extensions, dict) and extensions.get(TASKS) == {})
         items = {}
         for kind, key in KINDS.items():
             if kind not in caps:

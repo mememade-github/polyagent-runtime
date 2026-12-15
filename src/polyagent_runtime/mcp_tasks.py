@@ -1,0 +1,96 @@
+"""Read the MCP Tasks 2026-07-28 status attached to one approved operation."""
+
+import re
+from datetime import datetime, timedelta
+
+from .mcp_client import Unavailable
+
+
+class Waiting(Exception):
+    """A new worker can take the next poll after the committed interval."""
+
+
+TERMINAL = {"completed", "cancelled", "failed"}
+
+
+def _require(value):
+    if not value:
+        raise Unavailable("mcp_task_invalid")
+
+
+def time(value):
+    _require(
+        isinstance(value, str)
+        and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+            value,
+        )
+    )
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        raise Unavailable("mcp_task_invalid") from None
+    _require(stamp.tzinfo)
+    return stamp
+
+
+def expiry(state):
+    if state["ttlMs"] is not None:
+        try:
+            return time(state["createdAt"]) + timedelta(milliseconds=state["ttlMs"])
+        except OverflowError:
+            raise Unavailable("mcp_task_invalid") from None
+
+
+def check(state, now):
+    _require(time(state["lastUpdatedAt"]) <= now + timedelta(seconds=30))
+    if (end := expiry(state)) and end <= now:
+        raise Unavailable("mcp_task_expired")
+
+
+def _state(result, prior):
+    key = result.get("taskId")
+    _require(isinstance(key, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", key))
+    status = result.get("status")
+    _require(isinstance(status, str) and status in TERMINAL | {"working", "input_required"})
+    ttl = result.get("ttlMs")
+    interval = result.get("pollIntervalMs", 1000)
+    _require("ttlMs" in result and (ttl is None or type(ttl) is int and 0 <= ttl <= 2**53 - 1))
+    _require(type(interval) is int and 0 <= interval <= 2**53 - 1)
+    created = time(result.get("createdAt"))
+    updated = time(result.get("lastUpdatedAt"))
+    _require(created <= updated)
+    if prior:
+        _require(prior["taskId"] == key and time(prior["createdAt"]) == created)
+        _require(time(prior["lastUpdatedAt"]) <= updated)
+        _require(prior["status"] not in TERMINAL or prior["status"] == status)
+    return {
+        "taskId": key,
+        "status": status,
+        "ttlMs": ttl,
+        "pollIntervalMs": interval,
+        "createdAt": result["createdAt"],
+        "lastUpdatedAt": result["lastUpdatedAt"],
+    }
+
+
+def verify(state, prior):
+    _require(isinstance(state, dict) and _state(state, prior) == state)
+
+
+def progress(result, prior=None):
+    _require(result.get("resultType") == ("complete" if prior else "task"))
+    state = _state(result, prior)
+    status = state["status"]
+    if prior:
+        for kind, field in (
+            ("completed", "result"),
+            ("failed", "error"),
+            ("input_required", "inputRequests"),
+        ):
+            _require((status == kind) == (field in result))
+            if field in result:
+                _require(isinstance(result[field], dict))
+    else:
+        _require(not {"result", "error", "inputRequests"}.intersection(result))
+    return state

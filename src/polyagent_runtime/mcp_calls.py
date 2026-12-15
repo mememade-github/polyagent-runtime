@@ -1,4 +1,4 @@
-"""Bounded text and structured data for an approved, synchronous MCP operation."""
+"""Bounded text and structured data for an approved MCP operation."""
 
 import json
 import re
@@ -8,6 +8,7 @@ from jsonschema import Draft202012Validator, SchemaError
 from pydantic import Field
 
 from . import mcp_client as mcp
+from . import mcp_tasks
 from .workspace import SECRET
 
 NAME = "mcp_request"
@@ -43,9 +44,19 @@ def require(condition):
 def _properties(schema):
     # A deliberately small, local schema vocabulary. Never resolve remote references.
     require(isinstance(schema, dict) and schema.get("type") == "object")
+    if "$schema" in schema:
+        require(schema["$schema"] == "https://json-schema.org/draft/2020-12/schema")
     require(
         set(schema)
-        <= {"title", "type", "properties", "required", "additionalProperties", "description"}
+        <= {
+            "$schema",
+            "title",
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "description",
+        }
     )
     props = schema.get("properties", {})
     require(
@@ -148,6 +159,7 @@ def _text(item):
 
 
 def decode(request, entry, result):
+    require(result.get("resultType", "complete") == "complete" and "error" not in result)
     if request.kind == "tools":
         require(result.get("isError", False) is False)
         parts = result.get("content")
@@ -196,6 +208,8 @@ def dispatch(client, request, entry, admit):
     admit()
     try:
         result = client.call(METHODS[request.kind], params, request.name)
+        if result["resultType"] == "task":
+            return {"task": mcp_tasks.progress(result)}
         return decode(request, entry, result)
     except (ValueError, TypeError, KeyError, RecursionError):
         raise mcp.Unavailable("mcp_unresolved") from None

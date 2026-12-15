@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import Field
 
-from . import mcp_calls
+from . import mcp_calls, mcp_tasks
 from . import workspace as ws
 from .api import unique_fields
 from .executor import ExecutionError, payload
@@ -300,8 +300,11 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
     if question:
         _require(decision["by"] == request["recipient"] and decision["text"] == step.output)
 
-    def receipt(kind):
-        data = _take(stream, kind)
+    def receipt(kind, event=None):
+        if event is None:
+            event = next(stream)
+        _require(event["kind"] == kind)
+        data = event["data"]
         _require(
             (data["approval_id"], data["digest"]) == ref
             and data["step"] == index
@@ -314,7 +317,41 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
     elif step.tool == mcp_calls.NAME:
         _require(decision["by"] != request["recipient"])
         receipt("tool.started")
-    result = receipt("tool.completed")["result"]
+    event = next(stream)
+    prior = None
+    if step.tool == mcp_calls.NAME and event["kind"] == "mcp.created":
+        _require(call.get("tasks") is True and remote.kind == "tools")
+        while True:
+            record = receipt("mcp.progress" if prior else "mcp.created", event)
+            state = record.get("task")
+            mcp_tasks.verify(state, prior)
+            _require(state["status"] in ("working", "completed"))
+            stamp = datetime.fromisoformat(event["created_at"])
+            _require(stamp.tzinfo and stamp < datetime.fromisoformat(proposal["expires_at"]))
+            mcp_tasks.check(state, stamp)
+            _require(record.get("server_task") == _digest([call["destination"], state["taskId"]]))
+            if prior:
+                mcp_tasks.check(prior, stamp)
+                _require(
+                    state["status"] == "working"
+                    or record.get("interrupted") is True
+                    and state == prior
+                )
+            prior = state
+            event = next(stream)
+            if event["kind"] != "mcp.progress":
+                break
+    result = receipt("tool.completed", event)["result"]
+    if prior:
+        final = result.get("remote_task")
+        mcp_tasks.verify(final, prior)
+        stamp = datetime.fromisoformat(event["created_at"])
+        _require(stamp.tzinfo and stamp < datetime.fromisoformat(proposal["expires_at"]))
+        mcp_tasks.check(prior, stamp)
+        mcp_tasks.check(final, stamp)
+        _require(final["status"] == "completed" and final["taskId"] not in result["content"])
+    else:
+        _require("remote_task" not in result)
     if background:
         # Cancellation or failure can win after a confirmed effect but before handoff.
         handoff = next(stream, None)
@@ -359,6 +396,39 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
         )
     else:
         _require(result["content"] == step.output)
+
+
+def _effects(events):
+    """Check local checkpoint and resume pairs around an approved MCP task."""
+    approval = pending = paused = None
+    tags = set()
+    for event in events:
+        kind, data = event["kind"], event["data"]
+        if paused:
+            _require(kind == "run.resumed" and data == {"id": pending, "cursor": paused})
+            paused = pending = None
+        elif kind == "pause.requested" and approval:
+            tag = data.get("id")
+            _require(not pending and isinstance(tag, str) and tag and tag not in tags)
+            pending = tag
+            tags.add(tag)
+        elif kind == "run.paused" and pending:
+            _require(
+                data.get("id") == pending
+                and data.get("approval_id") == approval
+                and data.get("return_to") == "queued"
+                and data.get("generation") == event["generation"]
+            )
+            paused = event["seq"]
+        elif kind not in {"run.claimed", "policy.model"}:
+            if kind == "approval.requested":
+                _require(not pending)
+                call = data["call"]
+                approval = (
+                    data["id"] if call["name"] == mcp_calls.NAME and call.get("tasks") else None
+                )
+            yield event
+    _require(not pending)
 
 
 def _compare(client, port, token, row, task):
@@ -419,11 +489,7 @@ def _compare(client, port, token, row, task):
     end_index = len(events) if terminal["kind"] == "approval.rejected" else len(events) - 1
     # Keep decisions in the evidence digest. They cannot substitute for a
     # proposal, approval, dispatch or receipt in the ordered effect chain.
-    stream = (
-        event
-        for event in events[1:end_index]
-        if event["kind"] not in ("run.claimed", "policy.model")
-    )
+    stream = _effects(events[1:end_index])
     seen = set()
     try:
         previous = None
@@ -465,6 +531,7 @@ def evaluate(args, token):
             "api",
             "mcp_calls",
             "mcp_client",
+            "mcp_tasks",
         )
     ]
     fd = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

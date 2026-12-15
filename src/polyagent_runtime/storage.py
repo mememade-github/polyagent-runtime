@@ -25,6 +25,7 @@ from . import (
     guidance,
     mcp_calls,
     mcp_client,
+    mcp_tasks,
     retrieval,
     uploads,
 )
@@ -897,6 +898,24 @@ def _capacity(db, run, *, additional=1):
     used = _meter(db, run)
     _check_capacity(used, _limits(db, run), additional)
     return used["requests"] + additional
+
+
+def _remote_task(db, run, op):
+    row = db.execute(
+        """SELECT data FROM events WHERE run_id=%s AND kind IN ('mcp.created','mcp.progress')
+        AND data->>'call_id'=%s ORDER BY seq DESC LIMIT 1""",
+        (run["id"], op["call_id"]),
+    ).fetchone()
+    if row:
+        _require(
+            all(row["data"][k] == op[k] for k in ("approval_id", "digest", "call_id", "step")),
+            "conflict",
+        )
+        return row["data"]["task"]
+
+
+def _task_clock(db):
+    return db.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
 
 
 def _outstanding(db, run_id):
@@ -2574,6 +2593,17 @@ class Store:
                 "reads": _read_evidence(db, run),
                 "checks": _checks(db, run),
                 "unconfirmed_command": outstanding,
+                **(
+                    {
+                        "mcp_task": {
+                            **task,
+                            "poll_at": run["mcp_poll_at"],
+                            "cancellation": run["mcp_cancel"],
+                        }
+                    }
+                    if outstanding and (task := _remote_task(db, run, outstanding))
+                    else {}
+                ),
                 "guest_allocated": bool(
                     db.execute(
                         "SELECT 1 FROM guests WHERE run_id=%s AND released_at IS NULL", (run_id,)
@@ -2855,7 +2885,8 @@ class Store:
     def _confirm_pause(self, db, run, pause):
         # The worker can finish an in-flight operation, but cannot manufacture
         # an observation if it died between dispatch and receipt.
-        if _outstanding(db, run["id"]):
+        op = _outstanding(db, run["id"])
+        if op and not _remote_task(db, run, op):
             _require(run["status"] == "running", "conflict")
             self._stop(db, run, "command_unresolved", {"usage": None})
             return
@@ -3045,6 +3076,7 @@ class Store:
                            AND (workspace_image IS NULL OR workspace_image=%s)
                            AND (%s OR NOT browser)
                            AND (desktop_binding IS NULL OR desktop_binding=ANY(%s))
+                           AND (mcp_poll_at IS NULL OR mcp_poll_at<=statement_timestamp())
                            AND NOT EXISTS (SELECT FROM guests g WHERE g.run_id=runs.id AND g.released_at IS NULL)
                            AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                              AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
@@ -3067,6 +3099,7 @@ class Store:
                 """UPDATE runs SET status='running', worker=%s, generation=generation+1,
                        lease_until=clock_timestamp()+%s * interval '1 second'
                    WHERE id=%s AND (background_approval IS NOT NULL)=%s
+                   AND (mcp_poll_at IS NULL OR mcp_poll_at<=clock_timestamp())
                    AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                         AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
                    AND NOT EXISTS (SELECT FROM guests g
@@ -3794,6 +3827,7 @@ class Store:
                     "issuer": server.issuer,
                     "external": server.external,
                     "server_version": server.version,
+                    **({"tasks": True} if server.tasks and args.kind == "tools" else {}),
                     "definition_sha256": entry["sha256"],
                     "arguments": parsed,
                 }
@@ -4183,7 +4217,14 @@ class Store:
             _tool_authority(db, run, call, prior=approval)
             if receipt := _receipt(db, run, approval):
                 return receipt["result"]
-            _require(not _outstanding(db, run_id), "mcp_unresolved")
+            outstanding = _outstanding(db, run_id)
+            task = _remote_task(db, run, outstanding) if outstanding else None
+            if outstanding:
+                _require(
+                    task and call.get("tasks") and outstanding["call_id"] == call["id"],
+                    "mcp_unresolved",
+                )
+                mcp_tasks.check(task, _task_clock(db))
             _require(not _expired(db, approval), "expired")
             _capacity(db, run)
         client = self._mcp_client(run_id, generation, call)
@@ -4214,12 +4255,45 @@ class Store:
                 self._append(db, run, "tool.started", op)
 
         with tool_span(approval):
-            result = mcp_calls.dispatch(client, args, entry, admit)
+            if task:
+                with self._leased(run_id, generation, boundary=True) as (db, run):
+                    _require(
+                        _approved(db, run) == approval and _outstanding(db, run_id) == op,
+                        "conflict",
+                    )
+                    _require(not _expired(db, approval), "expired")
+                    mcp_tasks.check(task, _task_clock(db))
+                    _tool_authority(db, run, call, prior=approval)
+                key = task["taskId"]
+                try:
+                    response = client.call("tasks/get", {"taskId": key}, key)
+                except mcp_client.PollInterrupted:
+                    self._record_task(
+                        run_id, generation, approval, op, task, task, interrupted=True
+                    )
+                    raise mcp_tasks.Waiting from None
+                update = mcp_tasks.progress(response, task)
+                if update["status"] == "completed":
+                    result = mcp_calls.decode(args, entry, response["result"])
+                    _require(key not in result["content"], "mcp_task_echo")
+                    result["remote_task"] = update
+                else:
+                    result = {"task": update}
+            else:
+                result = mcp_calls.dispatch(client, args, entry, admit)
+        if "task" in result:
+            self._record_task(run_id, generation, approval, op, result["task"], task)
+            raise mcp_tasks.Waiting
         with self._leased(run_id, generation, settle=True) as (db, run):
             _require(_approved(db, run) == approval and _outstanding(db, run_id) == op, "conflict")
             _require(not _expired(db, approval), "expired")
             _tool_authority(db, run, call, prior=approval)
             _, rules = authorization.current(db)
+            if task:
+                now = _task_clock(db)
+                mcp_tasks.check(task, now)
+                mcp_tasks.check(result["remote_task"], now)
+                db.execute("UPDATE runs SET mcp_poll_at=NULL WHERE id=%s", (run_id,))
             actor, labels, _, _ = authorization.context(
                 db, rules, run, approval["authority"]["subject"], result
             )
@@ -4231,6 +4305,121 @@ class Store:
             result.update(version=call["version"])
             self._append(db, run, "tool.completed", {**op, "result": result})
             return result
+
+    def _record_task(self, run_id, generation, approval, op, update, prior, *, interrupted=False):
+        call = approval["call"]
+        with self._leased(run_id, generation) as (db, run):
+            _require(_approved(db, run) == approval and _outstanding(db, run_id) == op, "conflict")
+            _require(not _expired(db, approval), "expired")
+            _tool_authority(db, run, call, prior=approval)
+            _require(_remote_task(db, run, op) == prior and call.get("tasks"), "conflict")
+            now = _task_clock(db)
+            if prior:
+                mcp_tasks.check(prior, now)
+            mcp_tasks.check(update, now)
+            _, rules = authorization.current(db)
+            _require(
+                not rules.classify(update) and not ws.SECRET.search(update["taskId"]),
+                "policy_access",
+            )
+            # Never attach one server handle to a second operation, even under another alias.
+            data = {
+                **op,
+                "task": update,
+                **({"interrupted": True} if interrupted else {}),
+                "server_task": _digest([call["destination"], update["taskId"]]),
+            }
+            try:
+                self._append(db, run, "mcp.progress" if prior else "mcp.created", data)
+            except psycopg.errors.UniqueViolation:
+                raise StorageError("mcp_duplicate_task") from None
+            if update["status"] in ("failed", "cancelled", "input_required"):
+                self._stop(db, run, "mcp_task_" + update["status"], {"usage": None})
+                return
+            # Queue by database time. No worker sleeps on an open connection.
+            db.execute(
+                """UPDATE runs SET mcp_poll_at=least(deadline, %s::timestamptz,%s::timestamptz,
+                clock_timestamp()+%s*interval '1 millisecond') WHERE id=%s""",
+                (
+                    approval["expires_at"],
+                    mcp_tasks.expiry(update),
+                    max(1000 if interrupted else 250, min(86400000, update["pollIntervalMs"])),
+                    run_id,
+                ),
+            )
+            if pause := _pause(db, run):
+                self._confirm_pause(db, run, pause)
+            else:
+                _release(db, run, "queued")
+
+    def reap_mcp(self):
+        """One best-effort cancellation. Never send credentials from the API process."""
+        with self._transaction("worker") as db:
+            run = db.execute("""SELECT * FROM runs WHERE status='cancelled' AND mcp_poll_at IS NOT NULL
+                AND mcp_cancel IS NULL ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1""").fetchone()
+            if not run:
+                return False
+            run_id = run["id"]
+            owner = (run["tenant_id"], run["user_id"])
+            _scope(db, owner)
+            db.execute("UPDATE runs SET mcp_cancel='unconfirmed' WHERE id=%s", (run_id,))
+
+        def authorize():
+            with self._transaction("worker") as db:
+                _scope(db, owner)
+                row = _run(db, run_id)
+                _require(
+                    row["status"] == "cancelled"
+                    and row["mcp_cancel"] == "unconfirmed"
+                    and _event(db, row, "run.cancelled") is not None,
+                    "conflict",
+                )
+                approved = _approved(db, row)
+                op = _outstanding(db, run_id)
+                _require(
+                    approved
+                    and op
+                    and approved["id"] == op["approval_id"]
+                    and approved["digest"] == op["digest"]
+                    and not _expired(db, approved)
+                    and _time_remaining(db, row),
+                    "conflict",
+                )
+                call = approved["call"]
+                state = _remote_task(db, row, op)
+                _require(
+                    call.get("tasks") and state and state["status"] not in mcp_tasks.TERMINAL,
+                    "conflict",
+                )
+                mcp_tasks.check(state, _task_clock(db))
+                _tool_authority(db, row, call, prior=approved)
+                return call, state, authorization.current(db)[1]
+
+        try:
+            call, state, rules = authorize()
+            alias = call["server"]
+            client = mcp_client.Discovery(
+                alias, rules.mcp[alias], mcp_client.credential(alias), rules.network, authorize
+            )
+            client.review()
+        except (StorageError, mcp_client.Unavailable):
+            status = "blocked"
+        else:
+            try:
+                key = state["taskId"]
+                ack = client.call("tasks/cancel", {"taskId": key}, key)
+                _require(ack.keys() <= {"resultType", "_meta"}, "mcp_task_invalid")
+                authorize()
+            except (StorageError, mcp_client.Unavailable):
+                return True
+            status = "acknowledged"
+        with self._transaction("worker") as db:
+            _scope(db, owner)
+            db.execute(
+                "UPDATE runs SET mcp_cancel=%s WHERE id=%s AND mcp_cancel='unconfirmed'",
+                (status, run_id),
+            )
+        return True
 
     def execute_desktop(self, run_id, generation, call):
         # Commit the one-use dispatch record before any device I/O.
