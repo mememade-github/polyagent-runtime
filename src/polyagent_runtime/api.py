@@ -106,6 +106,12 @@ class Workspace(Input):
     git_source: GitSource | None = None
 
 
+class Submission(Input):
+    mode: str
+    request: Start
+    initial: Workspace | None = None
+
+
 class Document(Input):
     content: str = Field(min_length=1, max_length=8192)
     if_version: int = Field(ge=0)
@@ -328,32 +334,48 @@ def create_app(
         caller: Caller,
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
     ):
+        return {"id": enqueue(str(session_id), body, caller, idempotency_key)}
+
+    @app.post("/runs", status_code=202)
+    def submit(
+        body: Submission,
+        caller: Caller,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ):
+        if body.mode != mode:
+            raise HTTPException(409, "mode_mismatch")
+        if body.initial and body.initial.if_version != 0:
+            raise HTTPException(409, "input_version")
+        run_id = enqueue(None, body.request, caller, idempotency_key, body.initial)
+        return {"id": run_id, "session_id": store.get_run(caller.owner, run_id)["session_id"]}
+
+    def enqueue(session_id, body, caller, idempotency_key, initial=None):
         if body.task and not caller.approve:
             raise HTTPException(403, "approval_forbidden")
-        return {
-            "id": store.enqueue(
-                caller.owner,
-                str(session_id),
-                idempotency_key,
-                body.prompt,
-                mode,
-                recipient=caller.id,
-                planning=body.planning,
-                task=body.task,
-                eligible=reviewers(caller) if body.task else frozenset(),
-                max_tool_calls=body.max_tool_calls,
-                workspace=body.workspace,
-                browser=body.browser,
-                browser_interactions=body.browser_interactions,
-                browser_collection=body.browser_collection,
-                browser_upload=body.browser_upload,
-                desktop_name=body.desktop,
-                allow_questions=body.allow_questions,
-                required_checks=body.required_checks,
-                limits=body.limits,
-                required_reads=[item.model_dump() for item in body.required_reads],
-            )
-        }
+        return store.enqueue(
+            caller.owner,
+            session_id,
+            idempotency_key,
+            body.prompt,
+            mode,
+            recipient=caller.id,
+            initial_files=initial.files if initial else None,
+            git_source=initial.git_source if initial else None,
+            planning=body.planning,
+            task=body.task,
+            eligible=reviewers(caller) if body.task else frozenset(),
+            max_tool_calls=body.max_tool_calls,
+            workspace=body.workspace,
+            browser=body.browser,
+            browser_interactions=body.browser_interactions,
+            browser_collection=body.browser_collection,
+            browser_upload=body.browser_upload,
+            desktop_name=body.desktop,
+            allow_questions=body.allow_questions,
+            required_checks=body.required_checks,
+            limits=body.limits,
+            required_reads=[item.model_dump() for item in body.required_reads],
+        )
 
     @app.get("/runs/{run_id}/tasks")
     def tasks(run_id: UUID, caller: Caller):

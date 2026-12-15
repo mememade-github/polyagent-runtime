@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     UNIQUE (id, tenant_id, user_id)
 );
 
+-- Only a submission that opens a session reserves an owner-wide key.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS opening text;
+CREATE UNIQUE INDEX IF NOT EXISTS session_opening
+    ON sessions(tenant_id,user_id,opening);
+
 -- Queue and lease metadata. Inputs, tool calls and answers live in events.
 CREATE TABLE IF NOT EXISTS runs (
     id text PRIMARY KEY DEFAULT gen_random_uuid()::text,

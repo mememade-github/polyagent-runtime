@@ -6,7 +6,7 @@ The project connects a model to durable agent sessions. Its long-term goal is to
 
 | Component | Current boundary |
 | --- | --- |
-| [API](src/polyagent_runtime/api.py) | HTTP on loopback unless configured otherwise, server-configured identities, session creation, document versions, run submission, status, cancellation, approval, bounded event replay and [result receipts](REFERENCE.md#results-inbox) |
+| [API](src/polyagent_runtime/api.py) | HTTP on loopback unless configured otherwise, server-configured identities, session creation, document versions, [shared CLI and API submission](REFERENCE.md#submit-once-from-the-cli-or-api), status, cancellation, approval, bounded event replay and [result receipts](REFERENCE.md#results-inbox) |
 | [Worker](src/polyagent_runtime/runner.py) | Claims of runs in its own mode, lease checks, dispatch and terminal results |
 | [Harness](src/polyagent_runtime/harness.py) | Deep Agents with a restricted tool surface. A versioned read waits for approval and can resume on another worker. The pinned inference service rejects the tool definition in `agent` mode. |
 | [Gateway](src/polyagent_runtime/gateway.py) | One model alias behind a keyed LiteLLM proxy, streaming Chat Completions with at most one strict tool call, response validation and the token totals each response reports |

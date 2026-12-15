@@ -108,6 +108,7 @@ runtime_request "$base/runs/$rid/events"
 | Endpoint | Contract |
 | --- | --- |
 | `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the [model gateway](#model-gateway). Readiness does not send a prompt or probe external workers. |
+| `POST /runs` | [Open a session with its first run](#submit-once-from-the-cli-or-api). Returns the run and session IDs with 202. |
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
@@ -137,6 +138,25 @@ runtime_request "$base/runs/$rid/events"
 | `POST /questions/{id}/answer` | [Supply one answer](#answer-a-question) with the submitting credential. |
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+### Submit once from the CLI or API
+
+Migrate before upgrading the API and workers. Prepare a private UTF-8 JSON file with the configured mode and the usual first run request. The entire HTTP body must fit in 100,000 bytes. For a workspace, include its selected snapshot as `initial` with `if_version` set to zero. It can include the output of [prepare-git](#import-selected-git-files). A named plan assignment needs an existing session.
+
+```json
+{"mode":"agent","request":{"workspace":true,"prompt":"Check the example."},"initial":{"if_version":0,"files":{"note.txt":"example"}}}
+```
+
+Use the caller's bearer credential as `RUNTIME_CLIENT_TOKEN`. Keep the request and a unique opaque key until you have both IDs. The CLI sends the file to the loopback API. It requires no database connection.
+
+```bash
+polyagent-runtime submit "$REQUEST" --key "$REQUEST_KEY" --port 8787
+polyagent-runtime run-status "$RUN_ID" --port 8787
+```
+
+Set `RUN_ID` to the returned `id`. The second command reads `GET /runs/{id}` with the same client token. Treat the full result as private, untrusted data. Reading does not acknowledge delivery.
+
+The equivalent API call is `POST /runs` with the same body, bearer credential and one `Idempotency-Key` header. The key is scoped to the tenant, user and credential ID. Use one stable credential ID across retries. The server returns `id` and `session_id`. After loss, retry with the original values. A changed prompt, selection, Git origin, limit or mode can conflict. An exact retry returns the original IDs even after later changes in that session. A different credential ID starts a distinct submission. This does not change read access within an owner scope. Use the session endpoint with a fresh key for subsequent requests. `POST /sessions` alone still creates a new empty session each time.
 
 ### Request a read-only plan
 

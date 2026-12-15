@@ -7,13 +7,14 @@ import signal
 import subprocess
 from pathlib import Path
 from threading import Event
+from uuid import UUID
 
 import httpx
 import psycopg
 import uvicorn
 from pydantic import TypeAdapter
 
-from .api import Principal, create_app, unique_fields
+from .api import Principal, Submission, create_app, unique_fields
 from .desktop import Device
 from .evaluation import evaluate
 from .executor import Executor
@@ -56,6 +57,15 @@ def route() -> tuple[str, Gateway | None]:
 def main():
     parser = argparse.ArgumentParser(prog="polyagent-runtime")
     commands = parser.add_subparsers(dest="action", required=True)
+    submit = commands.add_parser(
+        "submit", help="Open a session and submit the first request on loopback"
+    )
+    submit.add_argument("request")
+    submit.add_argument("--key", required=True)
+    submit.add_argument("--port", type=int, default=8787)
+    lookup = commands.add_parser("run-status", help="Read one run from the loopback API")
+    lookup.add_argument("run_id", type=UUID)
+    lookup.add_argument("--port", type=int, default=8787)
     commands.add_parser("migrate")
     commands.add_parser("once")
     commands.add_parser("work")
@@ -133,6 +143,67 @@ def main():
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
+
+    if args.action == "run-status":
+        try:
+            response = httpx.get(
+                f"http://127.0.0.1:{args.port}/runs/{args.run_id}",
+                headers={"Authorization": "Bearer " + required("RUNTIME_CLIENT_TOKEN")},
+                follow_redirects=False,
+                trust_env=False,
+                timeout=20,
+            )
+            if response.status_code != 200:
+                raise SystemExit(f"Run lookup returned HTTP {response.status_code}.")
+            result = response.json()
+            if not isinstance(result, dict) or result.get("id") != str(args.run_id):
+                raise ValueError
+            print(json.dumps(result, sort_keys=True))
+        except (ValueError, OSError, RecursionError, httpx.HTTPError):
+            raise SystemExit("Run lookup unconfirmed. Retry the lookup with the same ID.") from None
+        return
+
+    if args.action == "submit":
+        try:
+            content = Path(args.request).read_bytes()
+            if len(content) > 100_000:
+                raise ValueError
+            Submission.model_validate(json.loads(content.decode(), object_pairs_hook=unique_fields))
+            response = httpx.post(
+                f"http://127.0.0.1:{args.port}/runs",
+                content=content,
+                headers={
+                    "Authorization": "Bearer " + required("RUNTIME_CLIENT_TOKEN"),
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": args.key,
+                },
+                follow_redirects=False,
+                trust_env=False,
+                timeout=20,
+            )
+            if response.status_code != 202:
+                raise SystemExit(
+                    f"Submission returned HTTP {response.status_code}. Check the original request before retrying."
+                )
+            result = response.json()
+            print(
+                json.dumps(
+                    {key: str(UUID(result[key])) for key in ("id", "session_id")}, sort_keys=True
+                )
+            )
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RecursionError,
+            httpx.HTTPError,
+        ):
+            raise SystemExit(
+                "Submission unconfirmed. Check the file and retry with the same key and content."
+            ) from None
+        return
 
     if args.action in (
         "init-release",

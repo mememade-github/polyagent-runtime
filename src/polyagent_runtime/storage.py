@@ -147,6 +147,16 @@ def _snapshot(db, session_id, version=None, *, body=True):
     return row
 
 
+def _validate_upload(tree, source):
+    try:
+        ws.validate(tree)
+        if source is not None:
+            _require(isinstance(source, GitSource))
+            source.check(tree)
+    except (ws.WorkspaceError, SnapshotError) as exc:
+        raise StorageError(str(exc)) from None
+
+
 def _publish(db, owner, session_id, tree, base, source=None):
     digest = _digest(tree)
     row = db.execute(
@@ -712,7 +722,7 @@ class Store:
         for role in roles:
             with self._transaction(role) as db:
                 db.execute(
-                    "SELECT s.seq, r.status, e.schema_version, a.digest, m.version "
+                    "SELECT s.seq, s.opening, r.status, e.schema_version, a.digest, m.version "
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
                 if role == "api":
@@ -723,7 +733,7 @@ class Store:
                 if role != "worker":
                     db.execute("SELECT id,expires_at,revoked_at FROM artifact_grants LIMIT 0")
                 grants = db.execute(
-                    """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
+                    """SELECT to_regclass('polyagent.session_opening') IS NOT NULL AND to_regclass('polyagent.requested_step') IS NOT NULL
                           AND to_regclass('polyagent.input_resolution') IS NOT NULL
                           AND to_regclass('polyagent.review_outcome') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
@@ -814,13 +824,7 @@ class Store:
     def put_workspace(self, owner, session_id, tree, version, source: GitSource | None = None):
         _require(self.workspace_image, "workspace_disabled")
         _require(type(version) is int and 0 <= version < 2**63 - 1)
-        try:
-            ws.validate(tree)
-            if source is not None:
-                _require(isinstance(source, GitSource))
-                source.check(tree)
-        except (ws.WorkspaceError, SnapshotError) as exc:
-            raise StorageError(str(exc)) from None
+        _validate_upload(tree, source)
         with self._transaction("api", owner) as db:
             row = db.execute(
                 "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
@@ -1156,12 +1160,14 @@ class Store:
     def enqueue(
         self,
         owner: Owner,
-        session_id: str,
+        session_id: str | None,
         key: str,
         prompt: str,
         mode: str,
         *,
         recipient: str | None = None,
+        initial_files: dict[str, str] | None = None,
+        git_source: GitSource | None = None,
         planning: bool = False,
         task: Assignment | None = None,
         eligible: frozenset[str] = frozenset(),
@@ -1179,6 +1185,17 @@ class Store:
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
+        opening = session_id is None
+        if opening:
+            _require(recipient and task is None and workspace == (initial_files is not None))
+            _require(git_source is None or workspace)
+            if initial_files is not None:
+                _validate_upload(initial_files, git_source)
+            request["submission"] = _digest(
+                [recipient, key, initial_files, git_source.model_dump() if git_source else None]
+            )
+        else:
+            _require(initial_files is None and git_source is None)
         _require(type(planning) is bool)
         if planning:
             _require(mode == "agent" and not required_checks, "invalid_plan_request")
@@ -1273,6 +1290,24 @@ class Store:
         with self._transaction("api", owner) as db:
             if task:
                 _lock_members(db, task.plan_id)
+            if opening:
+                lookup = (*owner, _digest([recipient, key]))
+                created = db.execute(
+                    """INSERT INTO sessions(tenant_id,user_id,opening)
+                    VALUES (%s,%s,%s) ON CONFLICT (tenant_id,user_id,opening)
+                    DO NOTHING RETURNING id""",
+                    lookup,
+                ).fetchone()
+                session_id = (
+                    created
+                    or db.execute(
+                        """SELECT id FROM sessions
+                     WHERE tenant_id=%s AND user_id=%s AND opening=%s""",
+                        lookup,
+                    ).fetchone()
+                )["id"]
+                if created and initial_files is not None:
+                    _publish(db, owner, session_id, initial_files, 0, git_source)
             session = db.execute(
                 "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
             ).fetchone()
@@ -1297,6 +1332,7 @@ class Store:
                     )
                 _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
+            _require(not opening or created, "conflict")
             if task:
                 board = _tasks(db, session_id, task.plan_id)
                 entry = board["tasks"].get(task.id)
