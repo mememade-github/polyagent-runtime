@@ -43,6 +43,7 @@ class _RunGateway:
         )
         if version:
             kwargs["deployment"] = destination["deployment"]
+            kwargs["upstream"] = destination["upstream"]
         if version and definitions:
             kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
         tokens = None

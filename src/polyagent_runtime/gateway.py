@@ -386,7 +386,14 @@ class Gateway:
         """Non-secret routing configuration. Credentials stay with the gateway."""
         return {"url": str(self._url), "model": self.model}
 
-    def _request(self, path: str, body: bytes | None = None, *, auth: bool = True) -> str:
+    def _request(
+        self,
+        path: str,
+        body: bytes | None = None,
+        *,
+        auth: bool = True,
+        expected: dict | None = None,
+    ) -> str:
         headers = {"Authorization": f"Bearer {self._key}"} if auth else {}
         if body is not None:
             headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
@@ -416,6 +423,12 @@ class Gateway:
                         if len(result) + len(block) > _MAX_BYTES:
                             raise GatewayError("response_too_large")
                         result.extend(block)
+                    if expected and any(
+                        response.headers.get_list(key) != [value] for key, value in expected.items()
+                    ):
+                        # The request may already have been processed. Preserve usage,
+                        # discard the response and never try a different deployment.
+                        raise GatewayError("deployment_mismatch")
                     return result.decode("utf-8")
         except GatewayError as exc:
             code = str(exc)
@@ -483,6 +496,7 @@ class Gateway:
         tools: list[dict] | None = None,
         tool_choice: str | None = None,
         deployment: str | None = None,
+        upstream: str | None = None,
     ) -> Completion:
         """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -523,5 +537,15 @@ class Gateway:
             raise GatewayError("invalid_request") from None
         if len(body) > _MAX_BYTES:
             raise GatewayError("request_too_large")
-        stream = self._request("chat/completions", body)
+        expected = None
+        if deployment is not None or upstream is not None:
+            if not deployment or not upstream:
+                raise GatewayError("invalid_deployment")
+            expected = {
+                "x-litellm-model-id": deployment,
+                "x-litellm-model-api-base": upstream,
+                "x-litellm-attempted-retries": "0",
+                "x-litellm-attempted-fallbacks": "0",
+            }
+        stream = self._request("chat/completions", body, expected=expected)
         return _completion(stream, tools=tools is not None, max_tokens=max_tokens)

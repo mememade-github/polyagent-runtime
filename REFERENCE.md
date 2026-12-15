@@ -410,6 +410,8 @@ Upgrade every service together. Stop earlier workers and run `migrate` as the da
 
 Use the [keyed gateway](#model-gateway) with the supplied static LiteLLM configuration. Run `polyagent-runtime inspect-deployment` with the worker's model settings. Independently verify the proxy address, its single alias, deployment ID, upstream URL and served profile against the approved deployment. Copy those five fields into a target and set `external` from the operator's inventory. An offline policy rejects external targets. Never enroll a changed route solely because the proxy lists it.
 
+Disable retries and fallbacks at the proxy. Preserve exactly one copy of each response header through any intermediary. These headers are `x-litellm-model-id`, `x-litellm-model-api-base`, `x-litellm-attempted-retries` and `x-litellm-attempted-fallbacks`. On `deployment_mismatch` treat the request as possibly delivered. Inspect the proxy and its upstream before submitting any new work.
+
 This example denies model transmission after an internal read. Replace the example deployment and identities before installation.
 
 ```json

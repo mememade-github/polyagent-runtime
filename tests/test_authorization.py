@@ -66,6 +66,12 @@ def instance(tmp_path):
         pgserver.get_server(tmp_path / "pg") as db,
         FakeInference("key", replies=[READ, ANSWER]) as fake,
     ):
+        fake.route_headers = [
+            ("x-litellm-model-id", "e" * 64),
+            ("x-litellm-model-api-base", "http://inference/v1"),
+            ("x-litellm-attempted-retries", "0"),
+            ("x-litellm-attempted-fallbacks", "0"),
+        ]
         fake.deployments = [
             {
                 "model_name": fake.model,
@@ -292,3 +298,23 @@ def test_default_class_and_correction_request(instance):
         "allowed",
         "policy_destination",
     ]
+
+
+def test_response_must_confirm_the_approved_route(instance):
+    store, fake, worker = instance
+    store.install_policy(rules(fake.url), 0)
+    headers = fake.route_headers
+    cases = [[], headers + [headers[0]]]
+    for i, value in enumerate(["a" * 64, "http://other/v1", "1", "1"]):
+        incorrect = headers.copy()
+        incorrect[i] = (headers[i][0], value)
+        cases.append(incorrect)
+    for index, change in enumerate(cases):
+        fake.route_headers = change
+        fake.replies[:] = [READ]
+        rid = submit(store, key=f"case{index}")
+        assert worker.once()
+        state = store.get_run(OWNER, rid)
+        assert state["error"] == "deployment_mismatch"
+        assert not state["approval"] and len(fake.requests) == index + 1
+        assert state["model_usage"]["reported_tokens"] == 17

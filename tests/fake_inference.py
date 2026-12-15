@@ -88,6 +88,9 @@ class FakeInference:
                     self.send_response(status)
                     self.send_header("Content-Type", media)
                     self.send_header("Content-Length", str(len(data)))
+                    if media == "text/event-stream":
+                        for name, value in getattr(fake, "route_headers", ()):
+                            self.send_header(name, value)
                     self.end_headers()
                     self.wfile.write(data)
                 except OSError:
