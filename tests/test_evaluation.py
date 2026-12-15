@@ -66,6 +66,9 @@ def command():
         ("handoff", "passed"),
         ("policy", "passed"),
         ("policy_without_receipt", "unverified_effects"),
+        ("output_page", "passed"),
+        ("output_page_wrong_source", "unverified_effects"),
+        ("output_page_wrong_content", "unverified_effects"),
         ("wrong_handoff", "unverified_effects"),
         ("no_handoff", "unverified_effects"),
         ("cancel_before_handoff", "wrong_status"),
@@ -85,6 +88,45 @@ def command():
 )
 def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     tree, task, events = command()
+    if fault and fault.startswith("output_page"):
+        task["request"]["max_tool_calls"] = 2
+        expected = "a" * 1200 + "PASS" + "b" * 1200
+        task["steps"][0]["output"] = expected
+        result = events[4][1]["result"]
+        result["command"]["stdout"] = expected
+        result["output_files"] = ev.ws.output_files(result["command"], 1)
+        source = {
+            **result["output_files"]["stdout"],
+            "binding": "bound",
+            "call_id": "a",
+            "seq": 5,
+            "version": 1,
+        }
+        page = {"step": 1, "offset": 1200, "length": 4, "stream": "stdout"}
+        task["steps"].append({"tool": "read_output", "args": page, "output": "PASS"})
+        call = {
+            **events[1][1]["call"],
+            "name": "read_output",
+            "id": "c",
+            "source": source,
+            "args": page,
+        }
+        call.pop("input_sha256")
+        if fault == "output_page_wrong_source":
+            source["seq"] = 4
+        read = {"version": 1, "text": "PASS", "offset": 1200, "next": 1204, "source": source}
+        read["content"] = json.dumps(
+            {**read, "text": "FAIL" if fault == "output_page_wrong_content" else "PASS"}
+        )
+        decision = {"id": "d", "digest": "read"}
+        events[-1:-1] = [
+            ("approval.requested", {**decision, "step": 2, "effect": "read", "call": call}),
+            ("approval.granted", decision),
+            (
+                "tool.completed",
+                {"step": 2, "call_id": "c", "approval_id": "d", "digest": "read", "result": read},
+            ),
+        ]
     rid = str(uuid4())
     args = SimpleNamespace(
         suite=tmp_path / "cases",

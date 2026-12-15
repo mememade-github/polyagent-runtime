@@ -119,6 +119,7 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/review` | Record a decision about one completed task run using its result digest. |
 | `GET /inbox` | Lists terminal runs awaiting a [receipt](#results-inbox) from this credential ID. |
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
+| `GET /runs/{id}/outputs/{step}/{stream}` | Reads an owner-visible [captured output page](#read-a-captured-command-stream) from this run. |
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `GET` or `POST /runs/{id}/submissions` | Inspect or propose [delivery of a prepared form](#deliver-a-prepared-form) or [file](#prepare-and-deliver-one-file). Decisions, reconciliation and compensation use the operation ID. |
@@ -891,6 +892,14 @@ The upload records the optional owner-supplied `git_source` on that revision. Th
 
 For a workspace run, `workspace_symbols` takes a Python file path and a zero-based offset. It returns up to five lexical class or function declarations in source order. These names can include nested declarations and are limited to 128 characters. Tokenization can fail on incomplete source. It does no type analysis. Match its one-based line number and SHA-256 to a literal `workspace_list` search. The line digest omits the line ending, while the file digest covers all UTF-8 bytes. Review each request and [recover](ARCHITECTURE.md#workspace-operations) it like any other workspace read.
 
+### Read a captured command stream
+
+A `run_command` receipt with more than 1,024 captured characters on either stream lists the corresponding virtual files in `result.output_files`. Use the original tool step and `stdout` or `stderr`. The model initially sees the first and last 512 characters with an omission marker. The preview's truncation flag describes that shortened view. Check `capture_truncated` separately. When true, the guest also omitted bytes beyond its 8,192-byte stream cap. Even the last available page ends at that capture boundary. The SHA-256 covers the UTF-8 encoding of the captured text.
+
+Owners can read a page directly, for example `GET /runs/{id}/outputs/1/stdout?offset=1024&length=512`. Use a zero-based character offset and a length of 1–2,048 characters. Defaults are 0 and 2,048. Continue at `next` until it is null. Check the source version, binding and hash when joining pages. An unavailable file, including a withheld or short stream, returns 404. An invalid range returns 422. Current session and workspace clearance still apply.
+
+For an agent to examine the middle of a stream, allow another tool step and, where a policy applies, register `read_output` in the result labels and permit it for the relevant classes. The model supplies `step`, `stream`, `offset` and `length`. Review the bound source and exact range before granting this read. It cannot launch a process. Denial keeps the owner's original receipt. A proposed page outside the capture fails with `range_unavailable`. These files belong to one run. Terminal transcripts, browser captures and prior runs have no such tool path.
+
 ### Commit a reviewed workspace locally
 
 Use a trusted, exclusive Linux checkout with its own Git directory and a configured local author. Review the baseline, repository configuration, filters and hooks first. Use hooks that cannot execute generated files on the workstation or send data. Keep the checkout and its parent directory private. Worktree creation materializes the remainder of the baseline as well as the approved changes. Run generated programs only in the isolated executor.
@@ -1081,6 +1090,7 @@ List steps in order. Supply the exact arguments and the observed value you expec
 | --- | --- | --- |
 | `ask_user` | `{}` leaves the wording of a valid question open | Exact reply of the submitting user, also in the receipt |
 | `read_document` | `path`, `version` | Document contents |
+| `read_output` | `step`, `stream`, `offset`, `length` | Exact page from a previously verified command in the same suite case. The command itself must satisfy the usual output and exit checks. |
 | `workspace_read` | `path`, `offset` | Text in this page. The evaluator checks the file digest and next offset against the exported revision. |
 | `run_command` | `argv` | Exact nonempty standard output, including trailing newlines. Requires dispatch of the expected input, normal exit with code zero and untruncated streams. Use [independent workspace checks](#independent-workspace-checks) for hidden fixtures and artifact comparisons. |
 | `workspace_browser` | Exact [navigation and file arguments](#observe-local-pages) | Complete, nonempty accessibility text for the selected frame |

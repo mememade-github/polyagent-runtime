@@ -416,7 +416,17 @@ def invoke(
             offered = [
                 t
                 for t in WORKSPACE_TOOLS
-                if (job.get("browser") or t["function"]["name"] != "workspace_browser")
+                if (
+                    t["function"]["name"] != "read_output"
+                    or (
+                        approved
+                        and (
+                            approved["name"] == "run_command"
+                            or any(c["name"] == "run_command" for c, _ in job.get("previous", ()))
+                        )
+                    )
+                )
+                and (job.get("browser") or t["function"]["name"] != "workspace_browser")
                 and (job.get("browser_upload") or t["function"]["name"] != "workspace_upload")
                 and (job.get("browser_collection") or t["function"]["name"] != "workspace_collect")
                 and (

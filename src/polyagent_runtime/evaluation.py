@@ -26,6 +26,7 @@ class Step(ws.Arguments):
         "ask_user",
         "read_document",
         "workspace_read",
+        "read_output",
         "run_command",
         "workspace_browser",
         "workspace_interact",
@@ -67,6 +68,9 @@ class Task(ws.Arguments):
                     ws.Interact.model_validate({**step.args, "reference": "previous"})
                 else:
                     ws.TOOLS[step.tool].model_validate(step.args)
+                if step.tool == "read_output":
+                    source = step.args["step"]
+                    _require(source <= i and self.steps[source - 1].tool == "run_command")
                 _require("workspace_image" in self.request)
             if step.output is None:
                 _require(i == len(self.steps) - 1)
@@ -171,7 +175,38 @@ def _browser_output(call, result, step, navigation, previous):
         )
 
 
-def _step(stream, index, step, request, files, seen, terminal, previous):
+def _page(events, step):
+    """Rebuild the expected read from a command checked earlier in this sequence."""
+    args = step.args
+    (event,) = (
+        e for e in events if e["kind"] == "tool.completed" and e["data"]["step"] == args["step"]
+    )
+    receipt = event["data"]
+    result = receipt["result"]
+    command = result["command"]
+    key = args["stream"]
+    files = ws.output_files(command, args["step"])
+    _require(key in files and _digest(files) == _digest(result["output_files"]))
+    source = {
+        **files[key],
+        "seq": event["seq"],
+        "call_id": receipt["call_id"],
+        "version": result["version"],
+        "binding": receipt["digest"],
+    }
+    start = args["offset"]
+    text = command[key]
+    _require(start < len(text))
+    stop = start + args["length"]
+    return {
+        "source": source,
+        "offset": start,
+        "next": stop if stop < len(text) else None,
+        "text": text[start:stop],
+    }
+
+
+def _step(stream, index, step, request, files, seen, terminal, previous, events=()):
     question = step.tool == "ask_user"
     proposal = _take(stream, "input.requested" if question else "approval.requested")
     call = proposal["call"]
@@ -200,6 +235,9 @@ def _step(stream, index, step, request, files, seen, terminal, previous):
         if step.tool == "run_command":
             digest = sha256(payload(files, step.args["argv"])).hexdigest()
             _require(call["input_sha256"] == digest)
+        elif step.tool == "read_output":
+            page = _page(events, step)
+            _require(_digest(call.get("source")) == _digest(page["source"]))
         elif step.tool in ("workspace_browser", "workspace_interact"):
             navigation = step.args
             if step.tool == "workspace_interact":
@@ -258,6 +296,14 @@ def _step(stream, index, step, request, files, seen, terminal, previous):
     elif step.tool in ("workspace_browser", "workspace_interact"):
         _browser_output(call, result, step, navigation, previous)
         return call, result["command"]
+    elif step.tool == "read_output":
+        expected = {**page, "version": call["version"]}
+        _require(
+            page["text"] == step.output
+            and _digest({k: v for k, v in result.items() if k != "content"}) == _digest(expected)
+            and _digest(json.loads(result["content"], object_pairs_hook=unique_fields))
+            == _digest(expected)
+        )
     elif step.tool == "workspace_read":
         observed = ws.observe(files, step.tool, step.args)
         _require(
@@ -335,7 +381,7 @@ def _compare(client, port, token, row, task):
         previous = None
         for index, step in enumerate(task.steps, 1):
             previous = _step(
-                stream, index, step, task.request, files, seen, terminal["kind"], previous
+                stream, index, step, task.request, files, seen, terminal["kind"], previous, events
             )
         _require(next(stream, None) is None)
         _require(task.answer is not None or terminal["kind"] == "approval.rejected")

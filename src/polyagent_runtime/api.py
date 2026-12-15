@@ -29,7 +29,7 @@ from .relocation import Offer, Pair, Signed
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, MemoryPage, StorageError, Store, _digest
 from .submissions import Receiver, Submissions
-from .workspace import Check, Control, Preview
+from .workspace import Check, Control, Preview, ReadOutput
 from .workstation import Selection
 
 
@@ -669,6 +669,16 @@ def create_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         return sharing.read(store, viewer, str(run_id), share_id.hex)
+
+    @app.get("/runs/{run_id}/outputs/{step}/{stream}")
+    def command_output(
+        run_id: UUID, step: int, stream: str, caller: Caller, offset: int = 0, length: int = 2048
+    ):
+        try:
+            page = ReadOutput(step=step, stream=stream, offset=offset, length=length)
+        except ValueError:
+            raise HTTPException(422, "invalid_request") from None
+        return store.output_page(caller.owner, str(run_id), page)
 
     @app.get("/runs/{run_id}/workspace")
     def run_workspace(run_id: UUID, caller: Caller):

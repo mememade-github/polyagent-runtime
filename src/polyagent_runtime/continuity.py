@@ -72,10 +72,16 @@ def extract(spec, turns, version, after):
                 state["path"] = call["path"]
             elif call["name"] in {"workspace_read", "workspace_symbols"}:
                 state["path"] = call["args"]["path"]
+            elif call["name"] == "read_output":
+                state.update(
+                    run=rid, source=call["source"], offset=result["offset"], next=result["next"]
+                )
             elif call["name"] == "workspace_patch":
                 state["changed"] = [c["path"] for c in call["args"]["changes"]]
             if "command" in result:
                 command = result["command"]
+                if "output_files" in result:
+                    state["output_files"] = result["output_files"]
                 state["run"] = rid
                 state["result_sha256"] = record["result_sha256"]
                 if call["name"] in {"run_command", "open_terminal"}:

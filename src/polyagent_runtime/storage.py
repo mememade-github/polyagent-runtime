@@ -628,6 +628,37 @@ def _completed(db, run, *, excluding=None):
     return completed
 
 
+def _output_page(db, run, page):
+    chain = _completed(db, run)
+    _require(page.step <= len(chain), "not_found")
+    source, receipt, seq = chain[page.step - 1]
+    result = receipt["result"]
+    ref = result.get("output_files", {}).get(page.stream)
+    _require(source["name"] == "run_command" and ref and receipt["step"] == page.step, "not_found")
+    command = result["command"]
+    _require(
+        command.get("image") == source["image"]
+        and command.get("input_sha256") == source["input_sha256"]
+        and ws.output_files(command, page.step).get(page.stream) == ref,
+        "conflict",
+    )
+    text = command[page.stream]
+    _require(page.offset < len(text), "range_unavailable")
+    end = min(page.offset + page.length, len(text))
+    return {
+        "source": {
+            **ref,
+            "seq": seq,
+            "call_id": source["id"],
+            "version": source["version"],
+            "binding": receipt["digest"],
+        },
+        "text": text[page.offset : end],
+        "offset": page.offset,
+        "next": end if end < len(text) else None,
+    }
+
+
 def _previous(db, run, approval):
     if not approval or approval["step"] == 1:
         return []
@@ -2379,6 +2410,12 @@ class Store:
             _require(access.permitted(db, sessions=[run["session_id"]]), "policy_access")
             yield db, run
 
+    def output_page(self, owner, run_id, page: ws.ReadOutput):
+        with self._observe_run(owner, run_id) as (db, run):
+            result = _output_page(db, run, page)
+            _require(access.permitted(db, content=result, workspace=True), "policy_access")
+            return result
+
     def run_workspace(self, owner: Owner, run_id: str, *, git=False) -> dict:
         """Export the revision produced by this run, even after a later upload."""
         _require(self.workspace_image, "workspace_disabled")
@@ -3514,7 +3551,9 @@ class Store:
                 not ws.SECRET.search(json.dumps(args, ensure_ascii=False)), "sensitive_content"
             )
             ws.validate(tree["files"])
-            if name == "workspace_patch":
+            if name == "read_output":
+                bound["source"] = _output_page(db, run, ws.ReadOutput(**args))["source"]
+            elif name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
             elif name in ("workspace_collect", "workspace_upload"):
@@ -4677,6 +4716,8 @@ class Store:
                             updated,
                             call["version"],
                         )
+                    elif call["name"] == "read_output":
+                        result.update(_output_page(db, run, ws.ReadOutput(**call["args"])))
                     else:
                         result.update(ws.observe(tree, call["name"], call["args"]))
                     try:
@@ -4820,6 +4861,8 @@ class Store:
         if call["name"] == "run_command" and call["args"]["argv"][0] == "python-export":
             body = artifacts.extract(call["args"]["argv"][1], command)
         result["command"] = command
+        if call["name"] == "run_command" and (refs := ws.output_files(command, approved["step"])):
+            result["output_files"] = refs
         try:
             visible = result
             if browsing:

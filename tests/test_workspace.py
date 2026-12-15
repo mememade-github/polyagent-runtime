@@ -15,7 +15,7 @@ from polyagent_runtime.executor import Executor
 from polyagent_runtime.gateway import Gateway
 from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import Limits, StorageError, Store
-from polyagent_runtime.workspace import POLICY, Preview
+from polyagent_runtime.workspace import POLICY, Preview, ReadOutput
 
 KEY = "test-gateway"
 IMAGE = "sha256:" + "a" * 64
@@ -497,6 +497,9 @@ def test_sensitive_output_is_withheld_before_storage_and_replay(db):
     result = store.execute_workspace(run, job["generation"], job["approved"], Output())
     assert result["command"]["output_withheld"] and "stdout" not in result["command"]
     assert "test-marker" not in json.dumps(store.events(owner, run))
+    assert "output_files" not in result
+    with pytest.raises(StorageError, match="not_found"):
+        store.output_page(owner, run, ReadOutput(step=1, stream="stdout", offset=0, length=1))
 
 
 def test_workspace_rejected_before_approval_on_unavailable_tool_and_nul(db):

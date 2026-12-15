@@ -53,6 +53,15 @@ class ReadFile(Arguments):
     offset: int = Field(ge=0, le=262144)
 
 
+class ReadOutput(Arguments):
+    """Read a page of a captured run_command output file by its original step and stream. Offsets count characters."""
+
+    step: int = Field(ge=1, le=8)
+    stream: Literal["stdout", "stderr"]
+    offset: int = Field(ge=0, le=8191)
+    length: int = Field(ge=1, le=2048)
+
+
 class Symbols(Arguments):
     """Locate Python class and function declarations by file, five per page."""
 
@@ -490,6 +499,7 @@ TOOLS = {
     "workspace_symbols": Symbols,
     "workspace_patch": Patch,
     "run_command": Command,
+    "read_output": ReadOutput,
     "open_terminal": Terminal,
     "workspace_browser": Browser,
     "workspace_collect": Collect,
@@ -638,6 +648,24 @@ def _search(tree, query):
                     "line_sha256": _hash(line),
                     "sha256": digest,
                 }
+
+
+def output_files(command, step):
+    """The immutable receipt is the backing store for each virtual file."""
+    if command.get("output_withheld"):
+        return {}
+    files = {}
+    for stream in ("stdout", "stderr"):
+        text = command.get(stream)
+        if isinstance(text, str) and len(text) > 1024:
+            files[stream] = {
+                "step": step,
+                "stream": stream,
+                "characters": len(text),
+                "sha256": _hash(text),
+                "capture_truncated": command.get(stream + "_truncated"),
+            }
+    return files
 
 
 def content(result):
