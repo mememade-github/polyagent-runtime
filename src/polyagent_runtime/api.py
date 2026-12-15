@@ -80,6 +80,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    planning: bool = False
     allow_questions: bool = False
     workspace: bool = False
     prompt: str = Field(min_length=1, max_length=4096)
@@ -284,6 +285,7 @@ def create_app(
                 body.prompt,
                 mode,
                 recipient=caller.id,
+                planning=body.planning,
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
                 allow_questions=body.allow_questions,

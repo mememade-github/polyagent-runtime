@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
+from .planning import OBSERVATIONS, Draft
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -764,6 +765,7 @@ class Store:
         mode: str,
         *,
         recipient: str | None = None,
+        planning: bool = False,
         max_tool_calls: int = 1,
         workspace: bool = False,
         allow_questions: bool = False,
@@ -773,6 +775,10 @@ class Store:
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
+        _require(type(planning) is bool)
+        if planning:
+            _require(mode == "agent" and not required_checks, "invalid_plan_request")
+            request["planning"] = True
         if recipient is not None:
             _require(_text(recipient) and len(recipient) <= 64)
             request["recipient"] = recipient
@@ -924,6 +930,7 @@ class Store:
                 "pause": pause,
                 "delivery": {"recipient": recipient, "receipt": receipt} if recipient else None,
                 "result": success and success["result"],
+                **({"draft": success["draft"]} if success and "draft" in success else {}),
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
                 "checks": _checks(db, run),
@@ -1012,6 +1019,7 @@ class Store:
                    FROM events q JOIN events s USING(run_id)
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
                      AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
+                     AND NOT (q.data ? 'planning')
                      AND s.kind='run.succeeded'
                    ORDER BY s.seq DESC LIMIT 3""",
                 (session_id, mode, workspace_image),
@@ -1307,6 +1315,7 @@ class Store:
                 "approved": approved and approved["call"],
                 "deferred": _event(db, run, "answer.deferred"),
                 "workspace_image": run["workspace_image"],
+                "planning": request.get("planning", False),
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
@@ -1429,6 +1438,8 @@ class Store:
             and run["mode"] == "agent",
             "conflict",
         )
+        if _event(db, run, "run.queued").get("planning"):
+            _require(call["name"] in OBSERVATIONS, "planning_only")
         tree = _snapshot(db, run["session_id"])
         args = call["args"]
         bound = {
@@ -2487,6 +2498,14 @@ class Store:
                     self._stop(db, run, "required_check_failed", tokens)
                     return
             answer = {"result": result, **tokens}
+            if _event(db, run, "run.queued").get("planning"):
+                try:
+                    draft = Draft.parse_answer(result)
+                except (ValueError, RecursionError):
+                    self._stop(db, run, "invalid_plan", tokens)
+                    return
+                digest = _digest([run_id, run["request_digest"], draft])
+                answer["draft"] = {**draft, "digest": digest}
             deferred = _event(db, run, "answer.deferred")
             _require(not deferred or deferred == answer, "conflict")
             if pause := _pause(db, run):

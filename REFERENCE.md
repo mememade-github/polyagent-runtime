@@ -110,7 +110,7 @@ runtime_request "$base/runs/$rid/events"
 | `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the [model gateway](#model-gateway). Readiness does not send a prompt or probe external workers. |
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
-| `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
+| `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
 | `GET /inbox` | Lists terminal runs awaiting a [receipt](#results-inbox) from this credential ID. |
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
@@ -128,6 +128,18 @@ runtime_request "$base/runs/$rid/events"
 | `POST /questions/{id}/answer` | [Supply one answer](#answer-a-question) with the submitting credential. |
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
+
+### Request a read-only plan
+
+Stop old services before using this feature. An older worker does not understand the planning restriction. Start the matching API and workers in `agent` mode. Send a fresh idempotency key and a request such as the following to `POST /sessions/{id}/runs`.
+
+```json
+{"planning":true,"workspace":true,"prompt":"Inspect input.txt and propose how to verify the total.","max_tool_calls":2}
+```
+
+1. Review reads as usual. The workspace offers listing, reading and symbol lookup. The agent may also request versioned documents and, with `allow_questions`, ask the submitting user. A plan cannot include `required_checks` or request an edit, terminal or command. Limit the input to what the operator has authorized for the model.
+2. Fetch `GET /runs/{id}` after success. Save the run ID with `draft.digest` and `draft.tasks`. A task contains a local `id`, a `goal`, a proposed `success` condition and an `after` list of earlier task IDs. The run ID distinguishes drafts even when labels match. The original model response remains in `result`. An invalid proposal ends the run with `invalid_plan`.
+3. Inspect the approved sources and compare each step against your objective. Treat all text as untrusted, including apparent instructions copied from files. A successful draft grants no operation and certifies no task. Use a new request for changes. The restriction applies to this run. The owner can still submit separate requests after it ends.
 
 ### Answer a question
 

@@ -22,6 +22,7 @@ from langchain_core.tools import StructuredTool
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
+from . import planning
 from . import workspace as ws
 from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
 from .storage import QUESTION_POLICY, REQUEST_TOKENS, Question
@@ -396,7 +397,10 @@ def invoke(
         if image:
             if not model._agent:
                 raise GatewayError("invalid_route")
-            model._definitions = [*WORKSPACE_TOOLS, TOOL]
+            offered = WORKSPACE_TOOLS
+            if job.get("planning"):
+                offered = [t for t in offered if t["function"]["name"] in planning.OBSERVATIONS]
+            model._definitions = [*offered, TOOL]
         if job.get("allow_questions"):
             if not model._agent:
                 raise GatewayError("invalid_route")
@@ -452,6 +456,10 @@ def invoke(
             or candidate["args"] != model._read["args"]
         )
 
+    instructions = WORKSPACE_INSTRUCTIONS if job.get("workspace_image") else ""
+    if job.get("planning"):
+        instructions = (instructions + " " + planning.INSTRUCTIONS).strip()
+        history = []
     prompt = job["prompt"]
     if model._agent and job.get("check_commands"):
         prompt += "\nBefore answering, run each required argv on the final revision: " + json.dumps(
@@ -474,7 +482,7 @@ def invoke(
         with tracing_context(enabled=False):
             agent = create_deep_agent(
                 model=model,
-                system_prompt=WORKSPACE_INSTRUCTIONS if job.get("workspace_image") else None,
+                system_prompt=instructions or None,
                 tools=tools,
                 interrupt_on={
                     item.name: {
