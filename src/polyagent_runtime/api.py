@@ -80,6 +80,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    allow_questions: bool = False
     workspace: bool = False
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
@@ -116,6 +117,11 @@ class Pause(Input):
 
 class Receipt(Input):
     event_id: str = Field(min_length=1, max_length=64)
+
+
+class Answer(Input):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    text: str = Field(min_length=1, max_length=2048)
 
 
 class Revision(Input):
@@ -279,6 +285,7 @@ def create_app(
                 recipient=caller.id,
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
+                allow_questions=body.allow_questions,
                 required_checks=body.required_checks,
                 limits=body.limits,
                 required_reads=[item.model_dump() for item in body.required_reads],
@@ -406,6 +413,10 @@ def create_app(
         if store.cancel(caller.owner, str(run_id)):
             return Response(status_code=202, headers={"Location": f"/runs/{run_id}/jobs"})
         return Response(status_code=204)
+
+    @app.post("/questions/{question_id}/answer", status_code=204)
+    def answer(question_id: UUID, body: Answer, caller: Caller):
+        store.answer(caller.owner, str(question_id), body.digest, body.text, caller.id)
 
     @app.post("/approvals/{approval_id}/revise", status_code=201)
     def revise(approval_id: UUID, body: Revision, caller: Caller):

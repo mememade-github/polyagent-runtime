@@ -1,4 +1,4 @@
-"""Deep Agents owns the turn loop. Each proposed call requires a fresh grant."""
+"""Deep Agents owns the turn loop. Every operation waits for a grant or a user reply."""
 
 import json
 import re
@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 from . import workspace as ws
 from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
-from .storage import REQUEST_TOKENS
+from .storage import QUESTION_POLICY, REQUEST_TOKENS, Question
 from .telemetry import span
 
 PATH = r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$"
@@ -73,6 +73,22 @@ TOOL = {
 }
 
 
+ASK = {
+    "type": "function",
+    "function": {
+        "name": "ask_user",
+        "description": "Ask the submitting user one short question needed for this task. Never request credentials. An answer grants no permission.",
+        "parameters": {
+            "type": "object",
+            "properties": {"question": {"type": "string"}},
+            "required": ["question"],
+            "additionalProperties": False,
+        },
+        "strict": True,
+    },
+}
+
+
 def _generation_schema(model):
     """Project the current workspace models into the inference service's strict subset."""
     schema = model.model_json_schema()
@@ -107,6 +123,7 @@ WORKSPACE_TOOLS = [
 # length, before an SDK interrupt can create an approval.
 _SCHEMAS = {
     "read_document": Draft202012Validator(TOOL_SCHEMA),
+    "ask_user": Draft202012Validator(Question.model_json_schema()),
     **{name: Draft202012Validator(model.model_json_schema()) for name, model in ws.TOOLS.items()},
 }
 # Pydantic error types reported as the JSON Schema keyword they enforce.
@@ -120,7 +137,15 @@ def _pointer(path) -> str:
     return "#" + "".join(f"/{part}" for part in path)
 
 
-def _check(call: dict, workspace: bool) -> tuple[dict | None, str, list[str]]:
+def _model(name):
+    if name == "read_document":
+        return Read
+    if name == "ask_user":
+        return Question
+    return ws.TOOLS[name]
+
+
+def _check(call: dict, enabled: set[str]) -> tuple[dict | None, str, list[str]]:
     """Return valid arguments, a JSON object string to echo and runtime-authored codes."""
     try:
         args = json.loads(
@@ -132,13 +157,13 @@ def _check(call: dict, workspace: bool) -> tuple[dict | None, str, list[str]]:
         return None, "{}", ["not_object"]
     echo = json.dumps(args)
     name = call["name"]
-    if workspace and (
+    if (name == "ask_user" or enabled.intersection(ws.TOOLS)) and (
         len(echo) > 4096
         or r"\u0000" in echo
         or ws.SECRET.search(json.dumps(args, ensure_ascii=False))
     ):
         raise GatewayError("invalid_arguments")
-    if name != "read_document" and not (workspace and name in ws.TOOLS):
+    if name not in enabled:
         return None, echo, ["unknown_tool"]
     # JSON Schema accepts 1.0 as an integer and lets `$` match before a final newline.
     codes = sorted(
@@ -146,7 +171,7 @@ def _check(call: dict, workspace: bool) -> tuple[dict | None, str, list[str]]:
     )
     if not codes:
         try:
-            (Read if name == "read_document" else ws.TOOLS[name]).model_validate(args)
+            _model(name).model_validate(args)
         except ValidationError as exc:
             codes = sorted(
                 {
@@ -157,13 +182,13 @@ def _check(call: dict, workspace: bool) -> tuple[dict | None, str, list[str]]:
     return (None if codes else args), echo, codes
 
 
-def _retry(codes: list[str], workspace: bool) -> str:
+def _retry(codes: list[str], multiple_tools: bool) -> str:
     shown = " The arguments were not a JSON object, so they are shown as {}." * (
         "not_object" in codes
     )
     return f"The runtime did not run this call. Failed checks: {', '.join(codes)}.{shown}" + (
         " Send one corrected call for an available tool."
-        if workspace
+        if multiple_tools
         else " Send one corrected read_document call with only path and version."
     )
 
@@ -209,6 +234,8 @@ def _replay(call, image):
     name = call["name"]
     if name == "read_document" and call["policy"] == POLICY:
         args = Read(path=call["path"], version=call["version"]).model_dump()
+    elif name == "ask_user" and call["policy"] == QUESTION_POLICY:
+        args = Question.model_validate(call["args"]).model_dump()
     elif image and name in ws.TOOLS and call["policy"] == ws.POLICY and call["image"] == image:
         args = ws.TOOLS[name].model_validate(call["args"]).model_dump()
     else:
@@ -275,7 +302,9 @@ class SessionModel(BaseChatModel):
             reply = self._request(wire, current, tools=self._definitions, tool_choice="auto")
             if reply.call is None:
                 return AIMessage(content=reply.text)
-            args, echo, problems = _check(reply.call, len(self._definitions) > 1)
+            args, echo, problems = _check(
+                reply.call, {item["function"]["name"] for item in self._definitions}
+            )
             if args is not None:
                 # The runtime names the call. Text beside it is not kept.
                 self._call = {"id": str(uuid4()), "name": reply.call["name"], "args": args}
@@ -351,7 +380,7 @@ def invoke(
     *,
     usage: Usage | None = None,
 ) -> tuple[str | dict, int | None, int]:
-    """Return a final text or the exact call that must be approved first, the usage
+    """Return a final text or the exact call that needs user input, the usage
     reported so far and the number of proposal requests."""
     model = SessionModel()
     model._renew = renew
@@ -368,6 +397,10 @@ def invoke(
             if not model._agent:
                 raise GatewayError("invalid_route")
             model._definitions = [*WORKSPACE_TOOLS, TOOL]
+        if job.get("allow_questions"):
+            if not model._agent:
+                raise GatewayError("invalid_route")
+            model._definitions = [*model._definitions, ASK]
         if approved:
             for prior, content in job.get("previous", ()):
                 model._previous.extend(_exchange(_replay(prior, image), content))
@@ -390,7 +423,7 @@ def invoke(
 
     def sdk_tool(definition):
         name = definition["name"]
-        schema = Read if name == "read_document" else ws.TOOLS[name]
+        schema = _model(name)
 
         def execute(**kwargs):
             arguments = schema.model_validate(kwargs).model_dump()
@@ -466,7 +499,10 @@ def invoke(
         if model._call["name"] == "read_document":
             proposal = {"id": model._call["id"], "name": "read_document", **args, "policy": POLICY}
         else:
-            proposal = {**model._call, "policy": ws.POLICY}
+            proposal = {
+                **model._call,
+                "policy": QUESTION_POLICY if model._call["name"] == "ask_user" else ws.POLICY,
+            }
     if model._call or (proposal and not approved):
         if not result.get("__interrupt__"):
             raise GatewayError("approval_missing")

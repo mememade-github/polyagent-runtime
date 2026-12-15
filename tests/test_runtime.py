@@ -893,3 +893,195 @@ def test_inbox_is_independent_of_replay_and_recipient(store):
         event = store.events(author.owner, second["id"])[-1]
         assert c.post(cancel + "/receipt", json={"event_id": event["id"]}).status_code == 204
         assert not c.get("/inbox").json()["items"]
+
+
+def test_answer_is_bound_to_submitter_and_does_not_authorize_the_following_read(store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    user = person(uuid4().hex)
+    reviewer = person(user.tenant, approve=True)
+    outsider = person(user.tenant, user="other")
+    question = "Which of the two notes?"
+    reply = "Use the note, please."
+    replies = [
+        tool_call(json.dumps({"question": question}), name="ask_user", usage=USAGE),
+        tool_call(NOTE, usage=USAGE),
+        text("OK", usage=USAGE),
+    ]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+
+        def app():
+            return create_app(
+                Store(store.dsn),
+                [user, reviewer, outsider],
+                gateway,
+                mode="agent",
+                embedded_worker=False,
+            )
+
+        def work():
+            return Worker(Store(store.dsn), gateway, "agent").once()
+
+        with TestClient(app(), headers=auth(user)) as c:
+            sid = c.post("/sessions").json()["id"]
+            c.put(
+                "/memories/note.txt", json={"if_version": 0, "content": "kept-private-until-grant"}
+            ).raise_for_status()
+            start = f"/sessions/{sid}/runs"
+            headers = {"Idempotency-Key": "question"}
+            body = {"prompt": "Find my document", "max_tool_calls": 2, "allow_questions": True}
+            rid = c.post(start, json=body, headers=headers).raise_for_status().json()["id"]
+            assert (
+                c.post(start, json={**body, "allow_questions": False}, headers=headers).status_code
+                == 409
+            )
+            assert work() and not work()
+            url = "/runs/" + rid
+            state = c.get(url).json()
+            assert state["status"] == "awaiting_input" and state["approval"] is None
+            q = state["question"]
+            assert q["call"]["args"] == {"question": question} and q["step"] == 1
+            endpoint = f"/questions/{q['id']}/answer"
+            response = {"digest": q["digest"], "text": reply}
+
+            def decision(a):
+                return c.post(
+                    "/approvals/" + a["id"] + "/decision",
+                    headers=auth(reviewer),
+                    json={"digest": a["digest"], "approve": True},
+                )
+
+            assert decision(q).status_code == 409
+            assert c.post(endpoint, json=response, headers=auth(reviewer)).status_code == 403
+            assert c.post(endpoint, json=response, headers=auth(outsider)).status_code == 404
+            assert c.post(endpoint, json={**response, "digest": "f" * 64}).status_code == 409
+            for invalid in (" ", "password=example", "z" * 2049):
+                assert c.post(endpoint, json={**response, "text": invalid}).status_code == 422
+            tag = {"id": uuid4().hex}
+            assert c.post(url + "/pause", json=tag).status_code == 200
+            assert c.post(endpoint, json=response).status_code == 409
+            assert len(fake.requests) == 1
+        with TestClient(app(), headers=auth(user)) as c:
+            assert c.post(url + "/resume", json=tag).status_code == 204
+            assert c.get(url).json()["question"] == q
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                writes = [pool.submit(c.post, endpoint, json=response) for _ in range(2)]
+                assert all(f.result().status_code == 204 for f in writes)
+            assert c.post(endpoint, json={**response, "text": "Changed."}).status_code == 409
+            assert work() and not work()
+            a = c.get(url).json()["approval"]
+            assert a["call"]["name"] == "read_document" and a["step"] == 2
+            es = store.events(user.owner, rid)
+            assert not any(e["kind"] == "approval.granted" for e in es)
+            assert "kept-private-until-grant" not in str(fake.requests)
+            assert c.post(endpoint, json=response).status_code == 204
+            assert c.get(url).json()["approval"] == a
+            assert decision(a).status_code == 204
+            assert work()
+            assert c.get(url).json()["status"] == "succeeded"
+            assert c.post(endpoint, json=response).status_code == 204
+            assert len(fake.requests) == 3
+            names = [tool["function"]["name"] for tool in fake.requests[0]["tools"]]
+            assert names == ["read_document", "ask_user"]
+            assert [r["tool_choice"] for r in fake.requests] == ["auto", "auto", "none"]
+            assert all(r["parallel_tool_calls"] is False for r in fake.requests)
+            for sent in fake.requests[1:]:
+                replies = [m for m in sent["messages"] if m["role"] == "tool"]
+                assert replies[0] == {
+                    "role": "tool",
+                    "tool_call_id": q["call"]["id"],
+                    "content": reply,
+                }
+            assert replies[1]["content"] == "kept-private-until-grant"
+            kinds = [e["kind"] for e in store.events(user.owner, rid)]
+            assert kinds.count("input.answered") == kinds.count("input.requested") == 1
+            assert kinds.count("approval.granted") == kinds.count("approval.requested") == 1
+            assert kinds.index("input.answered") < kinds.index("approval.requested")
+
+
+def test_unanswered_question_expires_and_cannot_be_used_as_a_read(store):
+    from polyagent_runtime.storage import QUESTION_POLICY, StorageError
+
+    p = person(uuid4().hex)
+    sid = store.create_session(p.owner)
+    run = store.enqueue(p.owner, sid, "new", "read", "agent", allow_questions=True, recipient=p.id)
+    claimed = store.claim("first", 60, "agent")
+    question = {
+        "id": "call-question",
+        "name": "ask_user",
+        "policy": QUESTION_POLICY,
+        "args": {"question": "Which note?"},
+    }
+    store.request_approval(run, claimed["generation"], question, 1)
+    q = store.get_run(p.owner, run)["question"]
+    with pytest.raises(StorageError, match="conflict"):
+        store.revise(p.owner, q["id"], q["digest"], {"question": "Other?"}, "editor")
+    time.sleep(1.1)
+    with pytest.raises(StorageError, match="expired"):
+        store.answer(p.owner, q["id"], q["digest"], "ok", p.id)
+    assert store.expire_one("timer", "agent")
+    assert store.get_run(p.owner, run)["status"] == "cancelled"
+    events = store.events(p.owner, run)
+    assert not any(
+        e["kind"] in ("approval.granted", "input.answered", "tool.completed") for e in events
+    )
+    store.acknowledge(p.owner, run, p.id, events[-1]["id"])
+    with pytest.raises(StorageError, match="conflict"):
+        store.answer(p.owner, q["id"], q["digest"], "ok", p.id)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_questions_never_enable_workspace_tools_or_run_without_opt_in(enabled):
+    name = "workspace_list" if enabled else "ask_user"
+    args = {"query": "", "offset": 0} if enabled else {"question": "Choose"}
+    replies = [tool_call(json.dumps(args), name=name), text("skip")]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        reply = invoke(
+            {**agent_job(), "allow_questions": enabled}, [], Gateway(fake.url, MODEL, KEY), None
+        )
+        assert reply[0] == "skip" and reply[2] == 2
+        assert all(name not in [t["function"]["name"] for t in r["tools"]] for r in fake.requests)
+        assert "unknown_tool" in fake.requests[1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("when", ["before", "after", "reclaim"])
+def test_question_cancellation_or_worker_loss(store, when):
+    p = person(uuid4().hex)
+    sid = store.create_session(p.owner)
+    rid = store.enqueue(
+        p.owner, sid, "question", "choose", "agent", allow_questions=True, recipient=p.id
+    )
+    replies = [tool_call(json.dumps({"question": "Which colour?"}), name="ask_user"), text("green")]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        assert Worker(store, gateway, "agent").once()
+        q = store.get_run(p.owner, rid)["question"]
+
+        def send():
+            return store.answer(p.owner, q["id"], q["digest"], "green", p.id)
+
+        if when == "before":
+            from polyagent_runtime.storage import StorageError
+
+            store.cancel(p.owner, rid)
+            with pytest.raises(StorageError, match="conflict"):
+                send()
+        else:
+            send()
+            if when == "after":
+                store.cancel(p.owner, rid)
+                send()
+            else:
+                first = store.claim("stale", 1, "agent")
+                store.consume_answer(rid, first["generation"], first["approved"])
+                time.sleep(1.1)
+                assert Worker(Store(store.dsn), gateway, "agent").once()
+                assert store.get_run(p.owner, rid)["result"] == "green"
+                assert fake.requests[-1]["tool_choice"] == "none"
+        assert not Worker(store, gateway, "agent").once()
+        assert len(fake.requests) == (2 if when == "reclaim" else 1)
+        kinds = [e["kind"] for e in store.events(p.owner, rid)]
+        assert kinds.count("input.answered") == int(when != "before")
+        assert kinds.count("tool.completed") == int(when == "reclaim")
+        assert "approval.granted" not in kinds

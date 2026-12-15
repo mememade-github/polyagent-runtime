@@ -77,6 +77,8 @@ class Worker:
         usage = Usage()
 
         def execute(call):
+            if call["name"] == "ask_user":
+                return self.store.consume_answer(run, generation, call)
             if call["name"] == "read_document":
                 return self.store.execute_read(run, generation, call)
             if not self.executor or not job["workspace_image"]:

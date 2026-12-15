@@ -91,6 +91,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS proposal_id ON events (run_id, (data->>'id'))
 DROP INDEX IF EXISTS polyagent.requested_call;
 DROP INDEX IF EXISTS polyagent.requested_id;
 DROP INDEX IF EXISTS polyagent.decided_id;
+CREATE UNIQUE INDEX IF NOT EXISTS input_step ON events(run_id,(data->>'step'))
+    WHERE kind='input.requested';
+CREATE UNIQUE INDEX IF NOT EXISTS input_resolution ON events(run_id,(data->>'id'))
+    WHERE kind IN ('input.answered','approval.expired');
 CREATE UNIQUE INDEX IF NOT EXISTS completed_id ON events (run_id, (data->>'approval_id'))
     WHERE kind='tool.completed';
 CREATE UNIQUE INDEX IF NOT EXISTS completed_call ON events (run_id, (data->>'call_id'))
@@ -137,7 +141,7 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS approval_until timestamptz;
 ALTER TABLE approvals NO FORCE ROW LEVEL SECURITY;
 UPDATE runs r SET approval_until=(
     SELECT a.expires_at FROM events e JOIN approvals a ON a.id=e.data->>'id' AND a.run_id=e.run_id
-    WHERE e.run_id=r.id AND e.kind IN ('approval.requested','approval.revised') ORDER BY e.seq DESC LIMIT 1
+    WHERE e.run_id=r.id AND e.kind IN ('approval.requested','approval.revised','input.requested') ORDER BY e.seq DESC LIMIT 1
 ) WHERE status='awaiting_approval' AND approval_until IS NULL;
 CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
     WHERE status='awaiting_approval';
@@ -392,7 +396,7 @@ BEGIN
     END;
     BEGIN
         CREATE POLICY approval_view ON events AS RESTRICTIVE FOR SELECT TO polyagent_approver
-            USING (kind IN ('approval.requested','approval.revised','approval.granted','approval.rejected','approval.expired'));
+            USING (kind IN ('approval.requested','input.requested','approval.revised','approval.granted','approval.rejected','approval.expired'));
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
     BEGIN
@@ -412,7 +416,7 @@ END $$;
 
 -- Apply these changes to existing service roles as well as new installations.
 ALTER POLICY approval_view ON events USING (
-    kind IN ('approval.requested','approval.revised','approval.granted','approval.rejected','approval.expired','run.resumed')
+    kind IN ('approval.requested','input.requested','approval.revised','approval.granted','approval.rejected','approval.expired','run.resumed')
     OR (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
     OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb
         AND actor=user_id));
@@ -439,7 +443,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
         WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read',
             'pause.requested', 'run.paused', 'run.resumed')
         WHEN 'polyagent_approver' THEN kind IN (
-            'preview.granted', 'preview.revoked', 'terminal.input', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
+            'preview.granted', 'preview.revoked', 'terminal.input', 'input.answered', 'approval.revised', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
                     (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
                  OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))
@@ -448,7 +452,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
             'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld',
-            'run.claimed', 'approval.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))

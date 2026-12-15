@@ -26,6 +26,14 @@ MAX_REQUESTS = 32
 LIMIT_ERRORS = {"request_limit", "token_limit", "time_limit"}
 
 
+QUESTION_POLICY = "user-input-v1"
+
+
+class Question(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    question: str = Field(min_length=1, max_length=512)
+
+
 class Limits(BaseModel):
     """The caller can lower the service ceilings for one run."""
 
@@ -173,7 +181,7 @@ def _arguments(call):
 
 def _approval(db, run):
     request = db.execute(
-        """SELECT data FROM events WHERE run_id=%s AND kind IN ('approval.requested','approval.revised')
+        """SELECT data FROM events WHERE run_id=%s AND kind IN ('approval.requested','approval.revised','input.requested')
            ORDER BY seq DESC LIMIT 1""",
         (run["id"],),
     ).fetchone()
@@ -217,11 +225,12 @@ def _completed(db, run, *, excluding=None):
         """SELECT q.data AS proposal, g.data AS grant_data, t.data AS receipt, t.seq
            FROM events q JOIN approvals a ON a.id=q.data->>'id' AND a.run_id=q.run_id
              AND a.digest=q.data->>'digest'
-           JOIN events g ON g.run_id=q.run_id AND g.kind='approval.granted'
+           JOIN events g ON g.run_id=q.run_id AND g.kind=
+             CASE WHEN q.kind='input.requested' THEN 'input.answered' ELSE 'approval.granted' END
              AND g.data->>'id'=q.data->>'id' AND g.seq>q.seq
            JOIN events t ON t.run_id=q.run_id AND t.kind='tool.completed'
              AND t.data->>'approval_id'=q.data->>'id' AND t.seq>g.seq
-           WHERE q.run_id=%s AND q.kind IN ('approval.requested','approval.revised')
+           WHERE q.run_id=%s AND q.kind IN ('approval.requested','approval.revised','input.requested')
              AND q.data->>'id' IS DISTINCT FROM %s
            ORDER BY q.seq""",
         (run["id"], excluding),
@@ -282,7 +291,7 @@ def _workspace_chain(db, run, request, *, revisions=None):
         ).fetchall()
         _require([row["seq"] for row in logged] == [seq for _, _, seq in completed], "conflict")
     for call, receipt, seq in completed:
-        if call["name"] == "read_document":
+        if call["name"] in ("read_document", "ask_user"):
             continue
         _require(
             call["image"] == request["workspace_image"]
@@ -354,8 +363,12 @@ def _approved(db, run):
     if approval:
         granted = db.execute(
             """SELECT data->>'id' AS id, data->>'digest' AS digest FROM events
-               WHERE run_id=%s AND kind='approval.granted' AND data->>'id'=%s""",
-            (run["id"], approval["id"]),
+               WHERE run_id=%s AND kind=%s AND data->>'id'=%s""",
+            (
+                run["id"],
+                "input.answered" if approval["effect"] == "input" else "approval.granted",
+                approval["id"],
+            ),
         ).fetchone()
         _require(
             granted and (granted["id"], granted["digest"]) == (approval["id"], approval["digest"]),
@@ -470,6 +483,7 @@ class Store:
                     db.execute("SELECT * FROM guests LIMIT 0")
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
+                          AND to_regclass('polyagent.input_resolution') IS NOT NULL
                           AND to_regclass('polyagent.review_outcome') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
@@ -715,7 +729,7 @@ class Store:
             (run["session_id"],),
         ).fetchone()
         _require(row, "conflict")
-        if kind in ("terminal.input", "preview.granted", "preview.revoked"):
+        if kind in ("input.answered", "terminal.input", "preview.granted", "preview.revoked"):
             # Lock and read as the API, then require the approval role for the write.
             db.execute("SET LOCAL ROLE polyagent_approver")
         db.execute(
@@ -748,6 +762,7 @@ class Store:
         recipient: str | None = None,
         max_tool_calls: int = 1,
         workspace: bool = False,
+        allow_questions: bool = False,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
         limits: Limits = DEFAULT_LIMITS,
@@ -758,6 +773,10 @@ class Store:
             _require(_text(recipient) and len(recipient) <= 64)
             request["recipient"] = recipient
         _require(type(max_tool_calls) is int and 1 <= max_tool_calls <= MAX_TOOL_CALLS)
+        _require(type(allow_questions) is bool)
+        if allow_questions:
+            _require(mode == "agent" and recipient, "questions_disabled")
+            request["allow_questions"] = True
         _require(type(workspace) is bool)
         if workspace:
             _require(mode == "agent" and self.workspace_image, "workspace_disabled")
@@ -885,6 +904,12 @@ class Store:
                     "requested_by": row["requested_by"],
                     "checkpoint": _checkpoint(db, run, row["id"]) if row["confirmed_at"] else None,
                 }
+            approval = _approval(db, run) if run["status"] == "awaiting_approval" else None
+            question = None
+            if approval and approval["effect"] == "input":
+                question, approval = approval, None
+                if status == "awaiting_approval":
+                    status = "awaiting_input"
             return {
                 "id": run_id,
                 "session_id": run["session_id"],
@@ -904,7 +929,8 @@ class Store:
                 "limits": _limits(db, run).model_dump(),
                 "deadline": run["deadline"] and run["deadline"].isoformat(),
                 "model_usage": _meter(db, run),
-                "approval": _approval(db, run) if run["status"] == "awaiting_approval" else None,
+                "approval": approval,
+                "question": question,
             }
 
     def pending_delivery(self, owner, recipient, after=None, limit=50):
@@ -1245,6 +1271,7 @@ class Store:
                 "approved": approved and approved["call"],
                 "deferred": _event(db, run, "answer.deferred"),
                 "workspace_image": run["workspace_image"],
+                "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
                 "check_commands": [c["argv"] for c in request.get("required_checks", [])],
@@ -1415,11 +1442,23 @@ class Store:
         tokens = _usage(usage, usage_partial)
         _require(type(attempts) is int and 0 <= attempts <= 3)
         _require(isinstance(call, dict) and _text(call.get("id")))
+        question = call.get("name") == "ask_user"
         document = call.get("name") == "read_document"
         if document:
             _require(set(call) == {"id", "name", "path", "version", "policy"})
             _require(type(call["version"]) is int and call["version"] > 0)
             _require(call["policy"] == self.policy, "conflict")
+        elif question:
+            _require(
+                set(call) == {"id", "name", "args", "policy"} and call["policy"] == QUESTION_POLICY
+            )
+            try:
+                data = Question.model_validate(call["args"])
+            except ValidationError:
+                raise StorageError("invalid_arguments") from None
+            _require(
+                _text(data.question) and not ws.SECRET.search(data.question), "invalid_arguments"
+            )
         else:
             _require(set(call) == {"id", "name", "args", "policy"} and call["name"] in ws.TOOLS)
         with self._leased(run_id, generation) as (db, run):
@@ -1433,13 +1472,20 @@ class Store:
             if previous:
                 _require(_receipt(db, run, previous), "conflict")
                 replay = db.execute(
-                    """SELECT 1 FROM events WHERE run_id=%s AND kind IN ('approval.requested','approval.revised')
+                    """SELECT 1 FROM events WHERE run_id=%s AND kind IN ('approval.requested','approval.revised','input.requested')
                        AND data->'call'->>'id'=%s""",
                     (run_id, call["id"]),
                 ).fetchone()
                 _require(not replay, "conflict")
             effect = "read"
-            if document:
+            if question:
+                _require(
+                    request.get("allow_questions") and request.get("recipient"),
+                    "questions_disabled",
+                )
+                call = {**call, "version": 1}
+                effect = "input"
+            elif document:
                 _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             else:
                 call, _, _ = self._workspace_target(db, run, call)
@@ -1471,7 +1517,7 @@ class Store:
                 **tokens,
                 "attempts": attempts,
             }
-            self._append(db, run, "approval.requested", data)
+            self._append(db, run, "input.requested" if question else "approval.requested", data)
             db.execute(
                 """UPDATE runs SET status='awaiting_approval', worker=NULL, lease_until=NULL,
                    approval_until=%s WHERE id=%s""",
@@ -1479,6 +1525,75 @@ class Store:
             )
             if request := _pause(db, run):
                 self._confirm_pause(db, {**run, "status": "awaiting_approval"}, request)
+
+    def answer(self, owner, question_id, digest, text, by):
+        """The submitting credential can supply text without granting a tool."""
+        _require(_text(text) and len(text) <= 2048 and not ws.SECRET.search(text))
+        with self._transaction("api", owner) as db:
+            row = db.execute(
+                """SELECT run_id,digest FROM approvals WHERE id=%s""", (question_id,)
+            ).fetchone()
+            _require(row, "not_found")
+            run = _run(db, row["run_id"])
+            request = _event(db, run, "run.queued")
+            _require(request.get("recipient") == by, "recipient_mismatch")
+            _require(request.get("allow_questions") and row["digest"] == digest, "conflict")
+            data = {"id": question_id, "digest": digest, "by": by, "text": text}
+            saved = db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='input.answered'
+                       AND data->>'id'=%s""",
+                (run["id"], question_id),
+            ).fetchone()
+            if saved:
+                _require(saved["data"] == data, "conflict")
+                return
+            _require(run["status"] == "awaiting_approval" and not _pause(db, run), "conflict")
+            current = _approval(db, run)
+            _require(
+                current and current["id"] == question_id and current["effect"] == "input",
+                "conflict",
+            )
+            _capacity(db, run)
+            self._append(db, {**run, "worker": by}, "input.answered", data)
+            db.execute("UPDATE runs SET status='queued' WHERE id=%s", (run["id"],))
+            _require(_time_remaining(db, run), "time_limit")
+            _require(not _expired(db, current), "expired")
+
+    def consume_answer(self, run_id, generation, call):
+        """Supply only the recorded reply to the specific question on replay."""
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            current = _approved(db, run)
+            _require(
+                current and current["call"] == call and current["effect"] == "input", "conflict"
+            )
+            request = _event(db, run, "run.queued")
+            _require(
+                request.get("allow_questions") and call["policy"] == QUESTION_POLICY, "conflict"
+            )
+            reply = db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='input.answered'
+                       AND data->>'id'=%s""",
+                (run_id, current["id"]),
+            ).fetchone()["data"]
+            _require(reply["by"] == request["recipient"], "conflict")
+            _capacity(db, run)
+            receipt = _receipt(db, run, current)
+            if receipt:
+                return receipt["result"]
+            result = {"version": call["version"], "content": reply["text"]}
+            self._append(
+                db,
+                run,
+                "tool.completed",
+                {
+                    "approval_id": current["id"],
+                    "step": current["step"],
+                    "digest": current["digest"],
+                    "call_id": call["id"],
+                    "result": result,
+                },
+            )
+            return result
 
     def revise(self, owner, approval_id, digest, args, by):
         """Supersede one pending proposal. Neither grant it nor renew its deadline."""
@@ -1514,6 +1629,7 @@ class Store:
             _require(_time_remaining(db, run), "time_limit")
             _require(not _expired(db, current), "expired")
             _capacity(db, run)
+            _require(current["effect"] != "input", "conflict")
             old = current["call"]
             _require(_arguments(old) != args, "unchanged")
             call = {"id": str(uuid4()), "name": old["name"], "policy": old["policy"]}
@@ -1569,6 +1685,7 @@ class Store:
             _require(run["status"] == "awaiting_approval" and not _pause(db, run), "conflict")
             approval = _approval(db, run)
             _require(approval_id == approval["id"] and digest == approval["digest"], "conflict")
+            _require(approval["effect"] != "input", "conflict")
             expired = _expired(db, approval)
             timed_out = not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]
             if timed_out:
