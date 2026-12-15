@@ -150,6 +150,12 @@ CREATE INDEX IF NOT EXISTS pending_deadlines ON runs (mode, approval_until)
 
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_image text CHECK (
     mode='agent' AND workspace_image ~ '^sha256:[0-9a-f]{64}$' OR workspace_image IS NULL);
+-- Only a grant can route a call to the command supervisor. Keep routing
+-- visible to the queue before the claimant learns the owner of the run.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS background_approval text
+    CHECK (background_approval IS NULL OR (workspace_image IS NOT NULL AND mode='agent'));
+CREATE UNIQUE INDEX IF NOT EXISTS command_handoff ON events (run_id,(data->>'approval_id'))
+    WHERE kind='command.returned';
 CREATE TABLE IF NOT EXISTS workspace_revisions (
     session_id text NOT NULL,
     tenant_id text NOT NULL,
@@ -417,6 +423,8 @@ BEGIN
 END $$;
 
 -- Apply these changes to existing service roles as well as new installations.
+ALTER POLICY queue_insert ON runs WITH CHECK (
+    status='queued' AND generation=0 AND background_approval IS NULL);
 ALTER POLICY approval_view ON events USING (
     kind IN ('approval.requested','input.requested','approval.revised','approval.granted','approval.rejected','approval.expired','run.resumed')
     OR (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
@@ -436,6 +444,9 @@ WITH CHECK (
         WHEN 'polyagent_worker' THEN status IN ('running','awaiting_approval','succeeded','failed')
             OR (status='queued' AND EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                 AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL))
+            OR (status='queued' AND background_approval IS NULL AND EXISTS (
+                SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='command.returned'
+                    AND e.generation=runs.generation))
             OR (status='cancelled' AND approval_until <= clock_timestamp() AND EXISTS (
                 SELECT FROM events e WHERE e.run_id=runs.id AND e.kind='approval.expired'))
         ELSE false
@@ -454,7 +465,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
             'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld', 'terminal.cell',
-            'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))
@@ -477,6 +488,7 @@ GRANT UPDATE(dispatched,answered,status,body) ON previews TO polyagent_worker;
 GRANT SELECT, INSERT ON delivery_receipts, workspace_branches TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
+GRANT UPDATE(background_approval) ON runs TO polyagent_approver, polyagent_worker;
 GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;

@@ -125,7 +125,7 @@ def _choices(events, steps):
     }
 
 
-def _step(stream, index, step, request, files, seen):
+def _step(stream, index, step, request, files, seen, terminal):
     question = step.tool == "ask_user"
     proposal = _take(stream, "input.requested" if question else "approval.requested")
     call = proposal["call"]
@@ -155,6 +155,11 @@ def _step(stream, index, step, request, files, seen):
         "input.answered" if question else "approval.rejected" if rejected else "approval.granted",
     )
     _require((decision["id"], decision["digest"]) == ref)
+    background = decision.get("background", False)
+    _require(
+        type(background) is bool
+        and (not background or (not rejected and step.tool == "run_command"))
+    )
     if rejected:
         return
     if question:
@@ -172,6 +177,16 @@ def _step(stream, index, step, request, files, seen):
     if step.tool == "run_command":
         _require(receipt("tool.started")["input_sha256"] == digest)
     result = receipt("tool.completed")["result"]
+    if background:
+        # Cancellation or failure can win after a confirmed effect but before handoff.
+        handoff = next(stream, None)
+        if handoff is None:
+            _require(terminal in ("run.failed", "run.cancelled"))
+        else:
+            _require(
+                handoff["kind"] == "command.returned"
+                and handoff["data"] == {"approval_id": ref[0], "call_id": call["id"]}
+            )
     _require(result["version"] == call["version"])
     if step.tool == "run_command":
         command = result["command"]
@@ -249,7 +264,7 @@ def _compare(client, port, token, row, task):
     seen = set()
     try:
         for index, step in enumerate(task.steps, 1):
-            _step(stream, index, step, task.request, files, seen)
+            _step(stream, index, step, task.request, files, seen, terminal["kind"])
         _require(next(stream, None) is None)
         _require(task.answer is not None or terminal["kind"] == "approval.rejected")
     except (StopIteration, ValueError):

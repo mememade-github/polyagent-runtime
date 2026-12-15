@@ -14,7 +14,7 @@ from polyagent_runtime.api import Principal, create_app
 from polyagent_runtime.executor import Executor
 from polyagent_runtime.gateway import Gateway
 from polyagent_runtime.runner import Worker
-from polyagent_runtime.storage import StorageError, Store
+from polyagent_runtime.storage import Limits, StorageError, Store
 from polyagent_runtime.workspace import POLICY, Preview
 
 KEY = "test-gateway"
@@ -2060,3 +2060,109 @@ def test_python_cells_approval_history_interrupt_and_recovery(db, force):
             finally:
                 if not future.done():
                     store.cancel(owner, run)
+
+
+def test_background_command_reclaims_committed_receipt_before_agent_continues(db):
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, sid = db
+    run, generation = setup_run(db, {"test.py": "print(121)"})
+    call = proposal("run_command", {"argv": ["python", "test.py"]})
+    store.request_approval(run, generation, call, 60)
+    approval = store.get_run(owner, run)["approval"]
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    with pytest.raises(ValueError):
+        Worker(store, object(), "agent", executor=executor, background=True)
+    with pytest.raises(StorageError, match="invalid"):
+        store.decide(owner, approval["id"], approval["digest"], False, "op", background=True)
+    store.decide(owner, approval["id"], approval["digest"], True, "op", background=True)
+    with pytest.raises(StorageError, match="conflict"):
+        store.decide(owner, approval["id"], approval["digest"], True, "op")
+    assert store.get_run(owner, run)["background_approval"] == approval["id"]
+    assert store.claim("not-an-executor", 60, "agent") is None
+    supervisor = store.claim("first-supervisor", 60, "agent", background=True)
+    assert set(supervisor) == {"id", "generation", "approved"}
+    with pytest.raises(StorageError, match="conflict"):
+        store.return_command(run, supervisor["generation"])
+    assert store.claim("other", 60, "agent", background=True) is None
+    receipt = store.execute_workspace(
+        run, supervisor["generation"], supervisor["approved"], executor
+    )
+    assert receipt["command"]["stdout"] == "121\n"
+    # Simulate a supervisor lost after guest release but before returning the call.
+    with store._transaction("worker", owner) as conn:
+        conn.execute("UPDATE runs SET lease_until=clock_timestamp() WHERE id=%s", (run,))
+    with FakeInference(KEY, replies=[text("done")]) as fake:
+        model = Worker(store, Gateway(fake.url, "local-agent", KEY), "agent", executor=executor)
+        assert not model.once()
+        background = Worker(store, None, "agent", executor=executor, background=True)
+        assert background.once()
+        state = store.get_run(owner, run)
+        assert state["status"] == "queued" and state["background_approval"] is None
+        assert state["model_usage"]["requests"] == 0 and not fake.requests
+        assert not background.once()
+        with pytest.raises(StorageError, match="conflict"):
+            store.return_command(run, supervisor["generation"])
+        assert model.once()
+        assert len(fake.requests) == 1 and fake.requests[0]["tool_choice"] == "none"
+        assert (
+            json.loads(fake.requests[0]["messages"][-1]["content"])["command"]["stdout"] == "121\n"
+        )
+    assert store.get_run(owner, run)["result"] == "done"
+    events = store.events(owner, run)
+    assert [e["kind"] for e in events if e["kind"].startswith(("tool.", "command."))] == [
+        "tool.started",
+        "tool.completed",
+        "command.returned",
+    ]
+    assert [e["data"] for e in events if e["kind"] == "command.returned"] == [
+        {"approval_id": approval["id"], "call_id": call["id"]}
+    ]
+    assert len(store.jobs(owner, run_id=run)["items"]) == 1
+    assert store.workspace(owner, sid)["version"] == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_background_requires_command_grant_and_keeps_original_fences(db, cancel):
+    store, owner, _ = db
+    run, g = setup_run(db)
+    if cancel:
+        operation = proposal("open_terminal", {"argv": ["python", "-i"], "rows": 24, "columns": 80})
+    else:
+        operation = proposal("workspace_read", {"path": "test_maths.py", "offset": 0})
+    store.request_approval(run, g, operation, 60)
+    a = store.get_run(owner, run)["approval"]
+    if not cancel:
+        with pytest.raises(StorageError, match="invalid"):
+            store.decide(owner, a["id"], a["digest"], True, "op", background=True)
+        store.decide(owner, a["id"], a["digest"], True, "op")
+        assert store.claim("other", 60, "agent", background=True) is None
+        assert store.claim("agent", 60, "agent")["id"] == run
+        return
+    store.decide(owner, a["id"], a["digest"], True, "op", background=True)
+    pause = uuid4().hex
+    assert store.pause(owner, run, pause, "op") == "paused"
+    assert not store.claim("during", 60, "agent", background=True)
+    store.resume(owner, run, pause, "op")
+    assert not store.claim("ordinary", 60, "agent")
+    assert not store.cancel(owner, run)
+    assert not store.claim("cancelled", 60, "agent", background=True)
+    assert not store.jobs(owner, run_id=run)["items"]
+
+
+def test_queued_background_command_cannot_outlive_its_run_deadline(db):
+    store, owner, sid = db
+    store.put_workspace(owner, sid, SEED, 0)
+    run = store.enqueue(
+        owner, sid, "timed", "test", "agent", workspace=True, limits=Limits(seconds=2)
+    )
+    g = store.claim("first", 60, "agent")["generation"]
+    store.request_approval(run, g, proposal("run_command", COMMAND), 60)
+    a = store.get_run(owner, run)["approval"]
+    store.decide(owner, a["id"], a["digest"], True, "op", background=True)
+    with store._transaction("worker", owner) as conn:
+        conn.execute("SELECT pg_sleep(2)")
+    assert store.expire_one("sweeper", "agent")
+    assert store.get_run(owner, run)["error"] == "time_limit"
+    assert store.claim("worker", 60, "agent", background=True) is None
+    assert not store.jobs(owner, run_id=run)["items"]

@@ -132,6 +132,7 @@ class Revision(Input):
 class Decision(Input):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     approve: bool
+    background: bool = False
 
 
 def create_app(
@@ -428,6 +429,13 @@ def create_app(
     def decide(approval_id: UUID, body: Decision, caller: Caller):
         if not caller.approve:
             raise HTTPException(403, "approval_forbidden")
-        store.decide(caller.owner, str(approval_id), body.digest, body.approve, caller.id)
+        store.decide(
+            caller.owner,
+            str(approval_id),
+            body.digest,
+            body.approve,
+            caller.id,
+            background=body.background,
+        )
 
     return app

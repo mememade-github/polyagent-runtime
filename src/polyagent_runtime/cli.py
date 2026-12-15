@@ -50,6 +50,10 @@ def main():
     commands.add_parser("migrate")
     commands.add_parser("once")
     commands.add_parser("work")
+    supervisor = commands.add_parser(
+        "supervise", help="Run only commands approved for background execution"
+    )
+    supervisor.add_argument("--once", action="store_true")
     snapshot = commands.add_parser(
         "prepare-git", help="Print a reviewed selection for workspace PUT"
     )
@@ -106,13 +110,18 @@ def main():
         if args.action == "migrate":
             store.migrate()
             return
-        mode, gateway = route()
+        background = args.action == "supervise"
+        mode, gateway = ("agent", None) if background else route()
         executor = None
-        if image and args.action in ("work", "once"):
+        if background and not image:
+            raise SystemExit("Set RUNTIME_KVM_IMAGE")
+        if image and args.action in ("work", "once", "supervise"):
             executor = Executor(image, int(required("RUNTIME_KVM_GID")))
         embedded = args.action == "serve" and not args.external_worker
-        if args.action in ("serve", "work"):
-            store.check(worker=args.action == "work" or embedded, api=args.action == "serve")
+        if args.action in ("serve", "work", "supervise"):
+            store.check(
+                worker=args.action in ("work", "supervise") or embedded, api=args.action == "serve"
+            )
         if gateway and (args.action in ("once", "work") or embedded):
             try:
                 gateway.check()
@@ -125,18 +134,15 @@ def main():
         except ValueError as exc:
             raise SystemExit(f"Tracing setup failed ({exc})") from None
         try:
-            if args.action == "once":
-                print(
-                    "processed"
-                    if Worker(store, gateway, mode, executor=executor).once()
-                    else "idle"
-                )
-                return
-            if args.action == "work":
+            if args.action in ("once", "work", "supervise"):
+                worker = Worker(store, gateway, mode, executor=executor, background=background)
+                if args.action == "once" or (background and args.once):
+                    print("processed" if worker.once() else "idle")
+                    return
                 stop = Event()
                 for number in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(number, lambda *_: stop.set())
-                Worker(store, gateway, mode, executor=executor).serve(stop)
+                worker.serve(stop)
                 return
             principals = TypeAdapter(list[Principal]).validate_python(
                 json.loads(required("RUNTIME_IDENTITIES"), object_pairs_hook=unique_fields)

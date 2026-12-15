@@ -7,7 +7,7 @@
 
 Use uv, Python 3.11 and a dedicated PostgreSQL 16 database on a trusted development host. Use synthetic data. The example in the [README](README.md) includes a temporary database and needs no other configuration.
 
-[`prepare-git`](#import-selected-git-files) prepares a local upload. [`grade`](#independent-workspace-checks) checks the output of a terminal workspace run. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. `once` expires at most one overdue approval, then processes at most one claim. It prints `processed` if either happened, otherwise `idle`. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
+[`prepare-git`](#import-selected-git-files) prepares a local upload. [`grade`](#independent-workspace-checks) checks the output of a terminal workspace run. `migrate` creates the schema. `serve` runs the API with an embedded worker on `127.0.0.1:8787`; `--host` and `--port` change the address, and `--external-worker` leaves the claims to separate workers. `work` runs a worker until it receives SIGINT or SIGTERM. [`supervise`](#background-commands) handles background commands. Each pass of `once` or `supervise --once` can expire one wait, reconcile one guest with a configured executor and process one claim. It prints `processed` for any progress and `idle` otherwise. Keep a worker running in each active mode to release unattended approvals and apply run deadlines during a wait. A timer can run late while the worker is busy.
 
 ### Persistent database
 
@@ -37,7 +37,7 @@ The command creates missing objects and can run again against the same schema. I
 | --- | --- |
 | `serve` | `polyagent_api`, `polyagent_approver`, `polyagent_worker` |
 | `serve --external-worker` | `polyagent_api`, `polyagent_approver` |
-| `work`, `once` | `polyagent_worker` |
+| `work`, `once`, `supervise` | `polyagent_worker` |
 
 ### Restoring a database dump
 
@@ -230,7 +230,7 @@ uv run --locked polyagent-runtime serve
 
 In `local` mode, submit a plain question in `prompt`. This path never requests or executes tools. In `agent` mode the model may propose a read that waits for approval as in the [HTTP example](#http-example). With the pinned inference commit such a run fails with `strict_unsupported` ([tool generation](ARCHITECTURE.md#tool-generation-decision)).
 
-`RUNTIME_GATEWAY_KEY` is always required. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. At worker startup and on each readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
+The API and model workers require `RUNTIME_GATEWAY_KEY` in `local` and `agent` modes. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
 
 ## Local traces
 
@@ -322,6 +322,15 @@ To recover a lost run ID, call `GET /jobs`. Follow a non-null `next` session ID 
 | `released` | The worker recorded guest release. Read `released_at` and the separate `outcome` in the run's jobs view. A null outcome means there is no committed result yet. |
 
 After a 202 cancellation, poll the URL in `Location` until the slot is released. Retrying an explicit cancellation does not create another event. A 204 response says only that the run is cancelled and no guest remains registered as allocated. Monitor unresolved commands and outstanding model requests independently. Disconnecting a client leaves the worker in charge of the original call until completion, cancellation or expiry. Listing a command cannot revive a lost worker.
+
+### Background commands
+
+Stop all old services and [migrate](#persistent-database) before enabling background execution. An old worker could claim a command reserved for a supervisor. Keep an ordinary workspace worker available for proposals and follow-up.
+
+1. On the same trusted control host and Docker daemon, start `uv run --locked polyagent-runtime supervise` with the worker's `DATABASE_URL`, `RUNTIME_KVM_IMAGE` and `RUNTIME_KVM_GID`. Omit model and API credentials. Use `supervise --once` to process at most one command. Allow the active command to finish on graceful shutdown.
+2. Review a proposed `run_command` or `open_terminal` and send `{"digest":"<proposal digest>","approve":true,"background":true}` to `POST /approvals/{id}/decision`. Only the approver can select this route. Omit `background` for ordinary execution. A rejection or any other tool cannot select the supervisor.
+3. Check `background_approval` in the run, then use [jobs and events](#command-discovery-and-cancellation) for the dispatch, output, cancellation and release. A missing supervisor leaves the command queued. The run deadline and the grant's dispatch window keep counting. The ordinary worker can enforce the run deadline. Cancel if the supervisor is unavailable.
+4. Check `tool.completed` for the result and `command.returned` for handoff. The latter lets an ordinary worker continue the same run. Other sessions can advance meanwhile. The original session stays occupied. A client can reconnect to a running terminal while its supervisor is alive. After a supervisor crash, inspect [recovery](ARCHITECTURE.md#what-survives-a-worker-restart) and the dispatch outcome before considering a new command.
 
 ### Interactive terminals
 

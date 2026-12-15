@@ -46,8 +46,12 @@ class Worker:
         mode: str = "demo",
         *,
         executor: Executor | None = None,
+        background: bool = False,
     ):
-        if mode not in MODES or (gateway is None) != (mode == "demo"):
+        if background:
+            if mode != "agent" or not executor or gateway is not None:
+                raise ValueError("The supervisor needs an executor and no gateway")
+        elif mode not in MODES or (gateway is None) != (mode == "demo"):
             raise ValueError("Mode and model gateway disagree")
         if store and (
             store.workspace_image != (executor.image if executor else None)
@@ -55,6 +59,7 @@ class Worker:
             and mode != "agent"
         ):
             raise ValueError("Workspace image and executor disagree")
+        self.background = background
         self.executor = executor
         self.store = store
         self.gateway = gateway
@@ -70,7 +75,7 @@ class Worker:
             except StorageError as exc:
                 # Leave the affected run fenced. Other sessions can still advance.
                 logger.error("Guest cleanup pending (%s)", exc)
-        job = self.store.claim(self.identity, 120, self.mode)
+        job = self.store.claim(self.identity, 120, self.mode, background=self.background)
         if not job:
             return expired or cleaned
         run, generation = job["id"], job["generation"]
@@ -89,6 +94,10 @@ class Worker:
             self.store.renew(run, generation, 120)
 
         try:
+            if self.background:
+                self.store.execute_workspace(run, generation, job["approved"], self.executor)
+                self.store.return_command(run, generation)
+                return True
             with span(
                 "invoke_agent",
                 **{

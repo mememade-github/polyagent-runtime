@@ -488,6 +488,9 @@ class Store:
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
                           AND to_regclass('polyagent.cell_result') IS NOT NULL
+                          AND to_regclass('polyagent.command_handoff') IS NOT NULL
+                          AND (current_user='polyagent_api' OR
+                               has_column_privilege('runs','background_approval','UPDATE'))
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
                           AND (current_user='polyagent_approver' OR
                             has_column_privilege(to_regclass('pauses'),'confirmed_at','UPDATE'))
@@ -915,6 +918,9 @@ class Store:
                 "id": run_id,
                 "session_id": run["session_id"],
                 "status": status,
+                "background_approval": run["background_approval"]
+                if run["status"] in ("queued", "running")
+                else None,
                 "pause": pause,
                 "delivery": {"recipient": recipient, "receipt": receipt} if recipient else None,
                 "result": success and success["result"],
@@ -1185,7 +1191,7 @@ class Store:
             )
 
     def expire_one(self, worker: str, mode: str) -> bool:
-        """Sweep one waiting run. Never compete for ownership of a granted job."""
+        """Sweep one expired review, paused run or queued background command."""
         _require(_text(worker) and mode in MODES)
         with self._transaction("worker") as db:
             run = db.execute(
@@ -1193,8 +1199,9 @@ class Store:
                    (status='awaiting_approval' AND (approval_until <= statement_timestamp()
                       OR deadline <= statement_timestamp()))
                    OR (status='queued' AND deadline <= statement_timestamp()
-                       AND EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id AND
-                           p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)))
+                       AND (background_approval IS NOT NULL OR EXISTS (
+                           SELECT FROM pauses p WHERE p.run_id=runs.id AND
+                           p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL))))
                    ORDER BY least(approval_until, deadline) FOR UPDATE SKIP LOCKED LIMIT 1""",
                 (mode,),
             ).fetchone()
@@ -1217,13 +1224,19 @@ class Store:
             _release(db, run, "cancelled")
             return True
 
-    def claim(self, worker: str, lease_seconds: int, mode: str) -> dict | None:
-        """Claim only runs submitted in this worker's mode. Others stay queued."""
+    def claim(
+        self, worker: str, lease_seconds: int, mode: str, *, background: bool = False
+    ) -> dict | None:
+        """Separate model work from the approved command queue, even after lease loss."""
+        _require(
+            type(background) is bool
+            and (not background or (mode == "agent" and self.workspace_image))
+        )
         _duration(lease_seconds)
         _require(_text(worker) and mode in MODES)
         with self._transaction("worker") as db:
             picked = db.execute(
-                """SELECT id FROM runs WHERE mode=%s
+                """SELECT id FROM runs WHERE mode=%s AND (background_approval IS NOT NULL)=%s
                            AND (workspace_image IS NULL OR workspace_image=%s)
                            AND NOT EXISTS (SELECT FROM guests g WHERE g.run_id=runs.id AND g.released_at IS NULL)
                            AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
@@ -1231,7 +1244,7 @@ class Store:
                            AND (status='queued'
                            OR (status='running' AND lease_until <= clock_timestamp()))
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1""",
-                (mode, self.workspace_image),
+                (mode, background, self.workspace_image),
             ).fetchone()
             if not picked:
                 return None
@@ -1240,11 +1253,12 @@ class Store:
             run = db.execute(
                 """UPDATE runs SET status='running', worker=%s, generation=generation+1,
                        lease_until=clock_timestamp()+%s * interval '1 second'
-                   WHERE id=%s AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
+                   WHERE id=%s AND (background_approval IS NOT NULL)=%s
+                   AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                         AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
                    AND NOT EXISTS (SELECT FROM guests g
                        WHERE g.run_id=runs.id AND g.released_at IS NULL) RETURNING runs.*""",
-                (worker, lease_seconds, picked["id"]),
+                (worker, lease_seconds, picked["id"], background),
             ).fetchone()
             if not run:
                 return None
@@ -1261,6 +1275,27 @@ class Store:
                     (_limits(db, run).seconds, run["id"]),
                 )
             approved = _approved(db, run)
+            if background:
+                _require(
+                    approved
+                    and approved["id"] == run["background_approval"]
+                    and approved["call"]["name"] in ("run_command", "open_terminal"),
+                    "conflict",
+                )
+                _require(
+                    db.execute(
+                        """SELECT 1 FROM events WHERE run_id=%s AND kind='approval.granted'
+                    AND data->>'id'=%s AND data->'background'='true'::jsonb""",
+                        (run["id"], approved["id"]),
+                    ).fetchone(),
+                    "conflict",
+                )
+                self._append(db, run, "run.claimed", {"background": True})
+                return {
+                    "id": run["id"],
+                    "generation": run["generation"],
+                    "approved": approved["call"],
+                }
             self._append(db, run, "run.claimed", {})
             return {
                 "id": run["id"],
@@ -1674,7 +1709,16 @@ class Store:
             _require(not _expired(db, current), "expired")
             return revision
 
-    def decide(self, owner: Owner, approval_id: str, digest: str, approve: bool, by: str) -> None:
+    def decide(
+        self,
+        owner: Owner,
+        approval_id: str,
+        digest: str,
+        approve: bool,
+        by: str,
+        *,
+        background: bool = False,
+    ) -> None:
         """Record the decision, the deciding credential and the permission it relied on."""
         _require(type(approve) is bool and _text(by) and re.fullmatch(r"[\w.-]{1,64}", by))
         with self._transaction("approver", owner) as db:
@@ -1687,6 +1731,13 @@ class Store:
             approval = _approval(db, run)
             _require(approval_id == approval["id"] and digest == approval["digest"], "conflict")
             _require(approval["effect"] != "input", "conflict")
+            _require(
+                type(background) is bool
+                and (
+                    not background
+                    or (approve and approval["call"]["name"] in ("run_command", "open_terminal"))
+                )
+            )
             expired = _expired(db, approval)
             timed_out = not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]
             if timed_out:
@@ -1715,11 +1766,18 @@ class Store:
             else:
                 decision = "approval.rejected"
             data = {"id": approval_id, "digest": digest, "by": by, "basis": "approve_flag"}
+            route = None
+            if decision == "approval.granted" and background:
+                data["background"] = True
+                route = approval_id
             status = "failed"
             if decision:
                 self._append(db, run, decision, data)
                 status = "queued" if decision == "approval.granted" else "cancelled"
-            db.execute("UPDATE runs SET status=%s WHERE id=%s", (status, run["id"]))
+            db.execute(
+                "UPDATE runs SET status=%s, background_approval=%s WHERE id=%s",
+                (status, route, run["id"]),
+            )
         _require(not timed_out, "time_limit")
         # Commit the terminal expiry event before reporting the stale decision.
         _require(not expired, "expired")
@@ -2375,6 +2433,28 @@ class Store:
                 finish_terminal(db, run, command)
             self._append(db, run, "tool.completed", {**operation, "result": result})
         return result
+
+    def return_command(self, run_id: str, generation: int) -> None:
+        """Hand a committed receipt back to the agent without another model request."""
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            approval = _approved(db, run)
+            _require(
+                approval
+                and approval["id"] == run["background_approval"]
+                and _receipt(db, run, approval),
+                "conflict",
+            )
+            self._append(
+                db,
+                run,
+                "command.returned",
+                {"approval_id": approval["id"], "call_id": approval["call"]["id"]},
+            )
+            db.execute(
+                """UPDATE runs SET status='queued', worker=NULL, lease_until=NULL,
+                       background_approval=NULL WHERE id=%s""",
+                (run_id,),
+            )
 
     def finish(
         self,

@@ -63,6 +63,10 @@ def command():
     "fault,verdict",
     [
         (None, "passed"),
+        ("handoff", "passed"),
+        ("wrong_handoff", "unverified_effects"),
+        ("no_handoff", "unverified_effects"),
+        ("cancel_before_handoff", "wrong_status"),
         ("duplicate", "unverified_effects"),
         ("reordered", "unverified_effects"),
         ("dispatch", "unverified_effects"),
@@ -96,6 +100,21 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
             }
         )
     )
+    if fault in ("handoff", "wrong_handoff"):
+        events[2][1]["background"] = True
+        events.insert(
+            -1,
+            (
+                "command.returned",
+                {"approval_id": "b", "call_id": "a" if fault == "handoff" else "another"},
+            ),
+        )
+    status = "succeeded"
+    if fault in ("no_handoff", "cancel_before_handoff"):
+        events[2][1]["background"] = True
+        if fault == "cancel_before_handoff":
+            events[-1] = ("run.cancelled", {})
+            status = "cancelled"
     if fault == "duplicate":
         events.insert(-1, events[-2])
     elif fault == "dispatch":
@@ -122,8 +141,8 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 json={
                     "id": rid,
                     "session_id": "s",
-                    "result": "ok",
-                    "status": "succeeded",
+                    "result": "ok" if status == "succeeded" else None,
+                    "status": status,
                     "model_usage": {},
                     "guest_allocated": fault == "unreleased",
                     "unconfirmed_command": None,
@@ -135,7 +154,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 json={
                     "run_id": rid,
                     "session_id": "s",
-                    "run_status": "succeeded",
+                    "run_status": status,
                     "model_usage": {},
                     "image": task["request"]["workspace_image"],
                     "version": 1,
@@ -172,9 +191,11 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
         ) as control:
             return control.get(url, **kw)
 
-    assert ev.evaluate(args, "private") == int(fault is not None)
+    assert ev.evaluate(args, "private") == int(verdict != "passed")
     row = json.loads(args.report.read_text().splitlines()[1])
     assert row["verdict"] == verdict
+    if fault == "cancel_before_handoff":
+        assert row["effects_match"] and row["answer_match"] is None
     if fault == "args":
         assert row["choices"] == {
             "proposed": 1,
