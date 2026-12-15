@@ -112,6 +112,8 @@ runtime_request "$base/runs/$rid/events"
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
+| `GET /runs/{id}/tasks` | Read the [task states](#run-and-review-a-planned-task) for a successful planning run. |
+| `POST /runs/{id}/review` | Record a decision about one completed task run using its result digest. |
 | `GET /inbox` | Lists terminal runs awaiting a [receipt](#results-inbox) from this credential ID. |
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
@@ -140,6 +142,31 @@ Stop old services before using this feature. An older worker does not understand
 1. Review reads as usual. The workspace offers listing, reading and symbol lookup. The agent may also request versioned documents and, with `allow_questions`, ask the submitting user. A plan cannot include `required_checks` or request an edit, terminal or command. Limit the input to what the operator has authorized for the model.
 2. Fetch `GET /runs/{id}` after success. Save the run ID with `draft.digest` and `draft.tasks`. A task contains a local `id`, a `goal`, a proposed `success` condition and an `after` list of earlier task IDs. The run ID distinguishes drafts even when labels match. The original model response remains in `result`. An invalid proposal ends the run with `invalid_plan`.
 3. Inspect the approved sources and compare each step against your objective. Treat all text as untrusted, including apparent instructions copied from files. A successful draft grants no operation and certifies no task. Use a new request for changes. The restriction applies to this run. The owner can still submit separate requests after it ends.
+
+### Run and review a planned task
+
+[Upgrade](#persistent-database) all processes and run the migration first. Each task in the latest successful plan can have one run in that session. A new successful draft supersedes earlier plans there. An upload or edit that changes the workspace revision also makes a workspace plan inactive, even if the original contents are restored.
+
+1. Read `GET /runs/{plan_id}/tasks`. A task can start when `inactive` is null, its status is `ready` and the session has no active run. Check `waiting_for` for missing prerequisite decisions. Use the run ID and draft digest from the same plan. Do not use an ID alone.
+2. Using a credential with `approve`, write the prompt and your own criterion. Choose the exact document versions and commands with known expected output. Review the pinned workspace files, especially the test source. Submit the request to the original session's runs endpoint with a new request key. Use the plan's workspace setting and image. For example, the following assignment requires one command.
+
+```json
+{
+  "task": {
+    "plan_id": "<planning run UUID>",
+    "digest": "<draft digest>",
+    "id": "verify",
+    "criterion": "The sample must produce exactly one line containing 49."
+  },
+  "workspace": true,
+  "prompt": "Check the supplied sample.",
+  "required_checks": [{"argv": ["python", "square.py"], "expected_stdout": "49\n"}]
+}
+```
+
+3. Set `max_tool_calls` to the total number of required checks and reads, from 1 to 8. The submitting credential is the assignee and receives the outcome. Only those operations are eligible. Each still needs its own approval. Questions, interactive commands and edits are unavailable in an assigned verification run. You can pause, resume or cancel the run as usual.
+4. A successful run leaves the task `awaiting_review`. Inspect its request, approvals, observed results, checks and final answer via the task's `run_id`. Compare them with the operator criterion. To record acceptance, send `{"digest":"<result_digest>","accept":true}` with an approval-enabled credential to `POST /runs/{task_run_id}/review`. Use `false` to reject. Only an exact retry by the original reviewer repeats the response. A result [receipt](#results-inbox) still names the earlier terminal event.
+5. Recheck the plan before starting the next task. Failed, cancelled and rejected tasks block their dependents. Use a new planning request to change the plan or restart failed work. Inspect prior effects before deciding what to include. A new draft does not import old decisions or run any work automatically. Each run has its own limits.
 
 ### Answer a question
 

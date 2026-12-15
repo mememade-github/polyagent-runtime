@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
-from .planning import OBSERVATIONS, Draft
+from .planning import OBSERVATIONS, Assignment, Draft
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -447,6 +447,104 @@ def _release(db, run, status):
     )
 
 
+def _task_scope(db, run, request, call):
+    """Validate against the operator's pinned operations, including on revision and replay."""
+    if "task" not in request:
+        return
+    if call["name"] == "read_document":
+        allowed = _arguments(call) in request.get("required_reads", [])
+    elif call["name"] == "run_command" and isinstance(call.get("args"), dict):
+        allowed = any(
+            c["argv"] == call["args"].get("argv") for c in request.get("required_checks", [])
+        )
+    else:
+        allowed = False
+    _require(allowed, "outside_task")
+    for prior, _, _ in _completed(db, run):
+        if prior["name"] == call["name"] and _arguments(prior) == _arguments(call):
+            _require(prior["id"] == call["id"], "outside_task")
+
+
+def _result_digest(db, run_id):
+    # These entries are immutable. Exclude review itself so retries bind the same result.
+    rows = db.execute(
+        """SELECT id, seq, kind, data FROM events WHERE run_id=%s
+           AND kind IN ('run.queued','tool.completed','run.succeeded') ORDER BY seq""",
+        (run_id,),
+    ).fetchall()
+    _require(rows and rows[-1]["kind"] == "run.succeeded", "conflict")
+    return _digest(rows)
+
+
+def _tasks(db, session_id, plan_id):
+    """Project one plan from an owner snapshot or under the session lock."""
+    original = db.execute(
+        """SELECT q.data AS request, s.data->'draft' AS draft, s.seq FROM events s
+           JOIN events q USING (run_id) WHERE q.kind='run.queued' AND s.kind='run.succeeded'
+           AND s.session_id=%s AND s.run_id=%s AND s.data ? 'draft'""",
+        (session_id, plan_id),
+    ).fetchone()
+    _require(original, "not_found")
+    draft, source = original["draft"], original["request"]
+    newer = db.execute(
+        """SELECT 1 FROM events WHERE session_id=%s AND kind='run.succeeded'
+           AND data ? 'draft' AND seq>%s LIMIT 1""",
+        (session_id, original["seq"]),
+    ).fetchone()
+    stale = "superseded" if newer else None
+    if not stale and source.get("workspace_image"):
+        tree = _snapshot(db, session_id, body=False)
+        if (tree["version"], tree["digest"]) != (source["input_revision"], source["input_digest"]):
+            stale = "workspace_changed"
+    rows = db.execute(
+        """SELECT r.id, r.status, q.data->'task' AS assignment, q.data->>'recipient' AS assignee,
+                  f.data->>'error' AS error, v.data AS review,
+                  p.confirmed_at IS NOT NULL AS paused, p.run_id IS NOT NULL AS pausing
+           FROM events q JOIN runs r ON q.run_id=r.id
+           LEFT JOIN events v ON v.run_id=r.id AND v.kind='task.reviewed'
+           LEFT JOIN events f ON f.run_id=r.id AND f.kind='run.failed'
+           LEFT JOIN pauses p ON p.run_id=r.id AND p.resumed_at IS NULL
+           WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->'task'->>'plan_id'=%s""",
+        (session_id, plan_id),
+    ).fetchall()
+    assigned = {r["assignment"]["id"]: r for r in rows}
+    items = {}
+    for task in draft["tasks"]:
+        label = task["id"]
+        missing = [i for i in task["after"] if items[i]["status"] != "accepted"]
+        item = items[label] = {**task, "waiting_for": missing}
+        if row := assigned.get(label):
+            _require(row["assignment"]["digest"] == draft["digest"], "conflict")
+            state = row["status"]
+            if state == "succeeded":
+                digest = _result_digest(db, row["id"])
+                item["result_digest"] = digest
+                if review := row["review"]:
+                    _require(review["digest"] == digest, "conflict")
+                    state = "accepted" if review["accept"] else "rejected"
+                else:
+                    state = "awaiting_review"
+            elif state in ("running", "queued", "awaiting_approval") and row["pausing"]:
+                state = "paused" if row["paused"] else "pausing"
+            item.update(
+                status=state,
+                run_id=row["id"],
+                assignee=row["assignee"],
+                criterion=row["assignment"]["criterion"],
+                error=row["error"],
+                review=row["review"],
+            )
+        else:
+            item["status"] = "blocked" if stale or missing else "ready"
+    return {
+        "plan_id": plan_id,
+        "digest": draft["digest"],
+        "inactive": stale,
+        "workspace_image": source.get("workspace_image"),
+        "tasks": items,
+    }
+
+
 class Store:
     def __init__(self, dsn: str, *, policy: str = "read-v1", workspace_image: str | None = None):
         _require(_text(policy))
@@ -490,6 +588,8 @@ class Store:
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
                           AND to_regclass('polyagent.cell_result') IS NOT NULL
                           AND to_regclass('polyagent.command_handoff') IS NOT NULL
+                          AND to_regclass('polyagent.plan_task') IS NOT NULL
+                          AND to_regclass('polyagent.task_review') IS NOT NULL
                           AND (current_user='polyagent_api' OR
                                has_column_privilege('runs','background_approval','UPDATE'))
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
@@ -734,7 +834,13 @@ class Store:
             (run["session_id"],),
         ).fetchone()
         _require(row, "conflict")
-        if kind in ("input.answered", "terminal.input", "preview.granted", "preview.revoked"):
+        if kind in (
+            "task.reviewed",
+            "input.answered",
+            "terminal.input",
+            "preview.granted",
+            "preview.revoked",
+        ):
             # Lock and read as the API, then require the approval role for the write.
             db.execute("SET LOCAL ROLE polyagent_approver")
         db.execute(
@@ -756,6 +862,33 @@ class Store:
             ),
         )
 
+    def tasks(self, owner, plan_id):
+        with self._observe_run(owner, plan_id) as (db, run):
+            return _tasks(db, run["session_id"], plan_id)
+
+    def review_task(self, owner, run_id, digest, accept, by):
+        """Record the exact output seen by an authorized reviewer, once."""
+        _require(type(accept) is bool and _text(by))
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            task = _event(db, run, "run.queued").get("task")
+            _require(task and run["status"] == "succeeded", "conflict")
+            data = {"digest": digest, "accept": accept, "by": by, "basis": "approve_flag"}
+            if previous := _event(db, run, "task.reviewed"):
+                _require(previous == data, "conflict")
+                return
+            db.execute("SELECT id FROM sessions WHERE id=%s FOR UPDATE", (run["session_id"],))
+            board = _tasks(db, run["session_id"], task["plan_id"])
+            entry = board["tasks"][task["id"]]
+            _require(
+                not board["inactive"]
+                and entry["status"] == "awaiting_review"
+                and entry["result_digest"] == digest
+                and entry["run_id"] == run_id,
+                "conflict",
+            )
+            self._append(db, {**run, "worker": by}, "task.reviewed", data)
+
     def enqueue(
         self,
         owner: Owner,
@@ -766,6 +899,7 @@ class Store:
         *,
         recipient: str | None = None,
         planning: bool = False,
+        task: Assignment | None = None,
         max_tool_calls: int = 1,
         workspace: bool = False,
         allow_questions: bool = False,
@@ -814,6 +948,17 @@ class Store:
                 request["required_checks"] = [c.requirement() for c in required_checks]
             except (ws.WorkspaceError, ExecutionError):
                 raise StorageError("invalid_check") from None
+        if task is not None:
+            _require(
+                isinstance(task, Assignment)
+                and mode == "agent"
+                and recipient
+                and not planning
+                and not allow_questions
+                and len(required_checks or []) + len(required_reads or []) == max_tool_calls,
+                "invalid_task",
+            )
+            request["task"] = task.model_dump()
         _require(isinstance(limits, Limits))
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
@@ -839,6 +984,15 @@ class Store:
                     )
                 _require(existing["request_digest"] == _digest(request), "conflict")
                 return existing["id"]
+            if task:
+                board = _tasks(db, session_id, task.plan_id)
+                _require(
+                    not board["inactive"]
+                    and board["digest"] == task.digest
+                    and board["workspace_image"] == request.get("workspace_image")
+                    and board["tasks"].get(task.id, {}).get("status") == "ready",
+                    "conflict",
+                )
             if workspace:
                 initial = _snapshot(db, session_id, body=False)
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
@@ -1019,7 +1173,7 @@ class Store:
                    FROM events q JOIN events s USING(run_id)
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
                      AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
-                     AND NOT (q.data ? 'planning')
+                     AND NOT (q.data ? 'planning' OR q.data ? 'task')
                      AND s.kind='run.succeeded'
                    ORDER BY s.seq DESC LIMIT 3""",
                 (session_id, mode, workspace_image),
@@ -1316,6 +1470,7 @@ class Store:
                 "deferred": _event(db, run, "answer.deferred"),
                 "workspace_image": run["workspace_image"],
                 "planning": request.get("planning", False),
+                "task": request.get("task"),
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
@@ -1511,6 +1666,7 @@ class Store:
         with self._leased(run_id, generation) as (db, run):
             request = _event(db, run, "run.queued")
             _require(request["mode"] in ("demo", "agent"), "conflict")
+            _task_scope(db, run, request, call)
             if request["mode"] == "agent":
                 _capacity(db, run)
             previous = _approved(db, run)
@@ -1697,6 +1853,7 @@ class Store:
                     and call["version"] == old["version"],
                     "conflict",
                 )
+            _task_scope(db, run, _event(db, run, "run.queued"), call)
             db.execute("SET LOCAL ROLE polyagent_approver")
             new = db.execute(
                 """INSERT INTO approvals(run_id,session_id,tenant_id,user_id,digest,expires_at)
@@ -1805,6 +1962,7 @@ class Store:
             )
             if run["mode"] == "agent":
                 _capacity(db, run)
+            _task_scope(db, run, _event(db, run, "run.queued"), call)
             receipt = _receipt(db, run, approved)
             if receipt:
                 return receipt["result"]
@@ -2270,6 +2428,7 @@ class Store:
                 and call["image"] == run["workspace_image"],
                 "conflict",
             )
+            _task_scope(db, run, _event(db, run, "run.queued"), call)
             receipt = _receipt(db, run, approved)
             if receipt:
                 return receipt["result"]

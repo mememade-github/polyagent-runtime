@@ -62,3 +62,18 @@ class Draft(BaseModel):
             result, object_pairs_hook=_unique_object, parse_constant=_reject_constant
         )
         return cls.model_validate(value).model_dump()
+
+
+class Assignment(BaseModel):
+    """The reviewer selects an immutable proposal and supplies their own criterion."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    plan_id: str = Field(pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    id: Label
+    criterion: str = Field(min_length=1, max_length=256)
+
+    @field_validator("criterion")
+    @classmethod
+    def plain_text(cls, value):
+        return Task.plain_text(value)

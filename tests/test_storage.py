@@ -1,5 +1,6 @@
 """Use a dedicated PostgreSQL test database with no live workers."""
 
+import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
+from polyagent_runtime.planning import Assignment
 from polyagent_runtime.storage import Limits, StorageError, Store, _binding
 
 PATH = "/memories/note.txt"
@@ -1030,3 +1032,185 @@ def test_decision_races_revision_under_the_run_lock(store, owner, winner, monkey
     actual = store.execute_read(run, job["generation"], job["approved"])
     assert actual["content"] == ("second" if winner == "editor" else "first")
     assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
+
+
+def _draft(store, owner, sid, key="draft", workspace=False):
+    plan = store.enqueue(owner, sid, key, "propose", "agent", planning=True, workspace=workspace)
+    g = store.claim("planner", 60, "agent")["generation"]
+    tasks = [
+        {"id": "first", "goal": "Read", "success": "Source found", "after": []},
+        {"id": "last", "goal": "Verify", "success": "Check the result", "after": ["first"]},
+    ]
+    store.finish(plan, g, json.dumps({"tasks": tasks}), 8)
+    return {"plan_id": plan, "digest": store.get_run(owner, plan)["draft"]["digest"]}
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "cancelled", "failed"])
+def test_task_requires_proof_and_operator_decision(store, owner, outcome):
+    sid = store.create_session(owner)
+    store.put_memory(owner, PATH, "value", 0)
+    store.put_memory(owner, "/memories/unlisted.txt", "other", 0)
+    link = _draft(store, owner, sid)
+    plan = link["plan_id"]
+
+    def submit(label="first", key="start", binding=link):
+        return store.enqueue(
+            owner,
+            sid,
+            key,
+            "inspect",
+            "agent",
+            recipient="author",
+            task=Assignment(**binding, id=label, criterion="Check note"),
+            required_reads=[{"path": PATH, "version": 1}],
+        )
+
+    def status():
+        return store.tasks(owner, plan)["tasks"]
+
+    assert status()["first"]["status"] == "ready"
+    with pytest.raises(StorageError, match="not_found"):
+        store.tasks((owner[0], "another"), plan)
+    with pytest.raises(StorageError, match="conflict"):
+        submit(binding={**link, "digest": "0" * 64})
+    with pytest.raises(StorageError, match="conflict"):
+        submit("last")
+    run = submit()
+    assert run == submit()
+    assert status()["first"]["assignee"] == "author"
+    g = store.claim("a", 60, "agent")["generation"]
+    with pytest.raises(StorageError, match="outside_task"):
+        store.request_approval(run, g, {**CALL, "path": "/memories/unlisted.txt"}, 60)
+    if outcome == "failed":
+        store.finish(run, g, "done", 3)
+        assert status()["first"]["error"] == "required_read_missing"
+    elif outcome == "cancelled":
+        store.cancel(owner, run)
+    else:
+        store.request_approval(run, g, CALL, 60)
+        a = store.get_run(owner, run)["approval"]
+        with pytest.raises(StorageError, match="outside_task"):
+            store.revise(
+                owner,
+                a["id"],
+                a["digest"],
+                {"path": "/memories/unlisted.txt", "version": 1},
+                "editor",
+            )
+        store.decide(owner, a["id"], a["digest"], True, "reviewer")
+        job = store.claim("b", 60, "agent")
+        store.execute_read(run, job["generation"], CALL)
+        store.finish(run, job["generation"], "value", 5)
+        first = status()["first"]
+        assert first["status"] == "awaiting_review"
+        with pytest.raises(StorageError, match="conflict"):
+            submit("last", "next")
+        with pytest.raises(StorageError, match="conflict"):
+            store.review_task(owner, run, "0" * 64, True, "reviewer")
+        approve = outcome == "accepted"
+        for _ in range(2):
+            store.review_task(owner, run, first["result_digest"], approve, "reviewer")
+        with pytest.raises(StorageError, match="conflict"):
+            store.review_task(owner, run, first["result_digest"], not approve, "reviewer")
+        assert sum(e["kind"] == "task.reviewed" for e in store.events(owner, run)) == 1
+    assert status()["first"]["status"] == outcome
+    with pytest.raises(StorageError, match="conflict"):
+        submit(key="duplicate")
+    if outcome == "accepted":
+        assert status()["last"]["status"] == "ready"
+        next_run = submit("last", "next")
+        assert next_run != run
+        store.cancel(owner, next_run)
+    else:
+        assert status()["last"]["waiting_for"] == ["first"]
+        with pytest.raises(StorageError, match="conflict"):
+            submit("last", "next")
+    new = _draft(store, owner, sid, "new")
+    assert store.tasks(owner, plan)["inactive"] == "superseded"
+    assert store.tasks(owner, new["plan_id"])["tasks"]["last"]["status"] == "blocked"
+    assert submit() == run
+
+
+def test_task_rejects_changed_workspace_and_an_earlier_review(store, owner):
+    fixed = Store(store.dsn, workspace_image="sha256:" + "a" * 64)
+    sid = fixed.create_session(owner)
+    fixed.put_workspace(owner, sid, {"tests.py": "print(1)"}, 0)
+    fixed.put_memory(owner, PATH, "value", 0)
+    link = _draft(fixed, owner, sid, workspace=True)
+
+    def submit(label, key):
+        return fixed.enqueue(
+            owner,
+            sid,
+            key,
+            "inspect",
+            "agent",
+            workspace=True,
+            recipient="op",
+            task=Assignment(**link, id=label, criterion="Review result"),
+            required_reads=[{"path": PATH, "version": 1}],
+        )
+
+    rid = submit("first", "k")
+    g = fixed.claim("a", 60, "agent")["generation"]
+    fixed.request_approval(rid, g, CALL, 60)
+    a = fixed.get_run(owner, rid)["approval"]
+    fixed.decide(owner, a["id"], a["digest"], True, "op")
+    g = fixed.claim("b", 60, "agent")["generation"]
+    fixed.execute_read(rid, g, CALL)
+    fixed.finish(rid, g, "value", 3)
+    board = fixed.tasks(owner, link["plan_id"])
+    digest = board["tasks"]["first"]["result_digest"]
+    fixed.put_workspace(owner, sid, {"tests.py": "print(2)"}, 1)
+    fixed.put_workspace(owner, sid, {"tests.py": "print(1)"}, 2)
+    assert fixed.tasks(owner, link["plan_id"])["inactive"] == "workspace_changed"
+    with pytest.raises(StorageError, match="conflict"):
+        fixed.review_task(owner, rid, digest, True, "op")
+    with pytest.raises(StorageError, match="conflict"):
+        submit("last", "other")
+
+
+def test_concurrent_assignment_and_repeat_tool_cannot_duplicate_effect(store, owner):
+    sid = store.create_session(owner)
+    store.put_memory(owner, PATH, "a", 0)
+    store.put_memory(owner, "/memories/two.txt", "b", 0)
+    binding = _draft(store, owner, sid)
+
+    def assign(key):
+        try:
+            return store.enqueue(
+                owner,
+                sid,
+                key,
+                "inspect",
+                "agent",
+                recipient="op",
+                max_tool_calls=2,
+                task=Assignment(**binding, id="first", criterion="Read both"),
+                required_reads=[
+                    {"path": PATH, "version": 1},
+                    {"path": "/memories/two.txt", "version": 1},
+                ],
+            )
+        except StorageError as e:
+            assert str(e) == "conflict"
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(assign, ["one", "two"]))
+    assert results.count(None) == 1
+    rid = next(x for x in results if x)
+    g = store.claim("a", 60, "agent")["generation"]
+    store.request_approval(rid, g, CALL, 60)
+    a = store.get_run(owner, rid)["approval"]
+    store.decide(owner, a["id"], a["digest"], True, "op")
+    g = store.claim("b", 60, "agent")["generation"]
+    store.execute_read(rid, g, CALL)
+    with pytest.raises(StorageError, match="outside_task"):
+        store.request_approval(rid, g, {**CALL, "id": "again"}, 60)
+    store.request_approval(rid, g, {**CALL, "id": "second", "path": "/memories/two.txt"}, 60)
+    a = store.get_run(owner, rid)["approval"]
+    with pytest.raises(StorageError, match="outside_task"):
+        store.revise(owner, a["id"], a["digest"], {"path": PATH, "version": 1}, "editor")
+    store.cancel(owner, rid)
+    assert len([e for e in store.events(owner, rid) if e["kind"] == "tool.completed"]) == 1

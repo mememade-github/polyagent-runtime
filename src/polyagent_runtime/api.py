@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
+from .planning import Assignment
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
 from .workspace import Check, Control, Preview
@@ -80,6 +81,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    task: Assignment | None = None
     planning: bool = False
     allow_questions: bool = False
     workspace: bool = False
@@ -128,6 +130,11 @@ class Answer(Input):
 class Revision(Input):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     args: dict
+
+
+class TaskReview(Input):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    accept: bool
 
 
 class Decision(Input):
@@ -277,6 +284,8 @@ def create_app(
         caller: Caller,
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
     ):
+        if body.task and not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
         return {
             "id": store.enqueue(
                 caller.owner,
@@ -286,6 +295,7 @@ def create_app(
                 mode,
                 recipient=caller.id,
                 planning=body.planning,
+                task=body.task,
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
                 allow_questions=body.allow_questions,
@@ -294,6 +304,16 @@ def create_app(
                 required_reads=[item.model_dump() for item in body.required_reads],
             )
         }
+
+    @app.get("/runs/{run_id}/tasks")
+    def tasks(run_id: UUID, caller: Caller):
+        return store.tasks(caller.owner, str(run_id))
+
+    @app.post("/runs/{run_id}/review", status_code=204)
+    def review_task(run_id: UUID, body: TaskReview, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.review_task(caller.owner, str(run_id), body.digest, body.accept, caller.id)
 
     @app.get("/inbox")
     def inbox(caller: Caller, after: UUID | None = None, limit: int = 50):
