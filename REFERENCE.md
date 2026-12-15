@@ -186,6 +186,22 @@ printf '%s' 'Test the selected module.' |
 
 The source API authenticates the target from `GET /arrival`, reviews or seals via `POST /runs/{id}/transfer` and records the signed receipt at `POST /runs/{id}/transfer/receipt`. The trusted CLI carries the approved bytes to `POST /arrival`. Treat the envelope as sensitive. HMAC authenticates the message. Transport confidentiality and the identity of each loopback listener are operator responsibilities.
 
+### Review an arrival on another client
+
+After a [transfer](#transfer-a-workstation-run), the owner can request only the server status, transfer ID, source cursor and run link. Use the destination owner's credential as `RUNTIME_CLIENT_TOKEN` with `polyagent-runtime run-status "$SERVER_RUN_ID" --port 8788 --summary`. The equivalent endpoint is `GET /runs/{id}/summary`. Check the operation ID against the admission receipt. A summary contains no answer or file bytes. The owner's link still requires owner access.
+
+A separate reviewer may inspect an approved selection from the successful arrival run. Configure a dedicated viewer credential in the server's `RUNTIME_IDENTITIES` with its own user and ID, the same tenant, and `review_owner` set to the owner's user name. Give this credential no other role. Keep the viewer ID and user bound to this person. Revoke all outstanding links before removing or reassigning a credential. Configuration changes require an API restart.
+
+1. With an approval-enabled owner credential, send an offer to `POST /runs/{id}/shares`. Use a new random ID of 32 lowercase hexadecimal digits. The following example requests the answer alone.
+
+```json
+{"id":"c6e1b40c1914480ab2ec92482891719b","viewer_user":"alice","viewer":"review","classification":"synthetic","result":true,"history":false,"files":[],"seconds":300}
+```
+
+2. Select at least one of the final answer, history or named text files. History includes the new server prompt, selected source event labels and the server run's opening, completed tools by name and final status. It omits raw tool inputs, outputs, decisions and the previous PC prompt. Files come from the terminal revision. Inspect the entire returned `view` and the human recipient. Check for sensitive content even when sharing only one field. An answer can quote a file. Only share approved synthetic material.
+3. Send the same offer with `approve` set to the returned digest. Give the returned relative path to the intended reviewer through an authorized channel. The viewer reads that exact path with its own bearer credential. Keep it free of query parameters. This view never expands to subsequent session activity. The owner can continue the session independently.
+4. The link expires within 1–3,600 seconds. Revoke a single link with `DELETE` on the same path as an approval-enabled owner. A repeated grant cannot renew the expiry or reopen a revoked link. Recheck before sending another selection. A revocation after the final access check may race an in-flight response. It cannot recall data already delivered.
+
 ### Submit once from the CLI or API
 
 Migrate before upgrading the API and workers. Prepare a private UTF-8 JSON file with the configured mode and the usual first run request. The entire HTTP body must fit in 100,000 bytes. For a workspace, include its selected snapshot as `initial` with `if_version` set to zero. It can include the output of [prepare-git](#import-selected-git-files). A named plan assignment needs an existing session.

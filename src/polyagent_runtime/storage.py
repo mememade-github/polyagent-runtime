@@ -733,6 +733,9 @@ class Store:
                 )
                 if role == "api":
                     db.execute("SELECT session_id, cursor, receipt FROM station_transfers LIMIT 0")
+                    db.execute(
+                        "SELECT scope,digest,expires_at,revoked_at FROM result_shares LIMIT 0"
+                    )
                     db.execute("SELECT run_id, session_id, released_at FROM guests LIMIT 0")
                 elif role == "worker":
                     db.execute("SELECT * FROM guests LIMIT 0")

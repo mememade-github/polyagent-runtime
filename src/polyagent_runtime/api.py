@@ -15,6 +15,7 @@ from fastapi.routing import APIRoute
 from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from . import sharing
 from .artifacts import Grant
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
@@ -91,8 +92,13 @@ class Principal(Input):
     revise: bool = False
     preview_only: bool = False
     artifact_only: bool = False
+    review_owner: str | None = Field(default=None, pattern=r"^[\w.-]{1,64}$")
     # A configured name for the credential, recorded with decisions. Never the token.
     id: str = Field(pattern=r"^[\w.-]{1,64}$")
+
+    @property
+    def restricted(self):
+        return self.preview_only or self.artifact_only or self.review_owner is not None
 
     @property
     def owner(self):
@@ -194,8 +200,8 @@ def create_app(
         not credentials
         or any(
             (p.approve or p.revise)
-            and (p.preview_only or p.artifact_only)
-            or (p.preview_only and p.artifact_only)
+            and p.restricted
+            or sum([p.preview_only, p.artifact_only, p.review_owner is not None]) > 1
             for p in principals
         )
         or len(credentials) != len(principals)
@@ -209,7 +215,7 @@ def create_app(
         or not store.workspace_image
         or len({p.owner for p in principals}) != 1
         or {p.approve for p in principals} != {False, True}
-        or any(p.preview_only or p.artifact_only for p in principals)
+        or any(p.restricted for p in principals)
         or store.devices
         or receivers
     ):
@@ -226,8 +232,7 @@ def create_app(
             members = {
                 p.id: p
                 for p in principals
-                if p.owner == (device.tenant, device.user)
-                and not (p.preview_only or p.artifact_only)
+                if p.owner == (device.tenant, device.user) and not p.restricted
             }
             if (
                 device.requester not in members
@@ -278,6 +283,8 @@ def create_app(
 
     def authenticate(request: Request) -> Principal:
         principal = identify(request)
+        if principal.review_owner:
+            raise HTTPException(403, "review_only")
         if principal.artifact_only:
             raise HTTPException(403, "artifact_only")
         if principal.preview_only:
@@ -522,6 +529,43 @@ def create_app(
     @app.get("/runs/{run_id}")
     def run(run_id: UUID, caller: Caller):
         return store.get_run(caller.owner, str(run_id))
+
+    @app.get("/runs/{run_id}/summary")
+    def arrival_summary(run_id: UUID, caller: Caller):
+        return sharing.summary(store, caller.owner, str(run_id))
+
+    @app.post("/runs/{run_id}/shares")
+    def offer_share(run_id: UUID, body: sharing.Share, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        if not any(
+            p.owner == (caller.tenant, body.viewer_user)
+            and p.id == body.viewer
+            and p.review_owner == caller.user
+            for p in principals
+        ):
+            raise HTTPException(422, "invalid_viewer")
+        return sharing.share(store, caller.owner, str(run_id), caller.id, body)
+
+    @app.delete("/runs/{run_id}/shares/{share_id}", status_code=204)
+    def revoke_share(run_id: UUID, share_id: UUID, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        sharing.revoke(store, caller.owner, str(run_id), share_id.hex, caller.id)
+
+    @app.get("/runs/{run_id}/shares/{share_id}")
+    def read_share(run_id: UUID, share_id: UUID, request: Request, response: Response):
+        viewer = identify(request)
+        if not viewer.review_owner:
+            raise HTTPException(403, "viewer_required")
+        if (
+            request.scope["query_string"]
+            or request.scope["raw_path"] != f"/runs/{run_id}/shares/{share_id.hex}".encode()
+        ):
+            raise HTTPException(400, "invalid_request")
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return sharing.read(store, viewer, str(run_id), share_id.hex)
 
     @app.get("/runs/{run_id}/workspace")
     def run_workspace(run_id: UUID, caller: Caller):

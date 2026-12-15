@@ -506,6 +506,23 @@ CREATE TABLE IF NOT EXISTS memories (
     PRIMARY KEY (tenant_id, user_id, path, version)
 );
 
+CREATE TABLE IF NOT EXISTS result_shares (
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    id text NOT NULL,
+    scope jsonb NOT NULL,
+    digest text NOT NULL,
+    approved_by text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz,
+    revoked_by text,
+    PRIMARY KEY (run_id,id),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
 CREATE TABLE IF NOT EXISTS station_transfers (
     session_id text PRIMARY KEY,
     run_id text NOT NULL UNIQUE,
@@ -524,7 +541,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -623,6 +640,8 @@ ALTER POLICY event_writer ON events WITH CHECK (
     END);
 
 GRANT USAGE ON SCHEMA polyagent TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT SELECT ON result_shares TO polyagent_api, polyagent_approver;
+GRANT INSERT, UPDATE(revoked_at,revoked_by) ON result_shares TO polyagent_approver;
 GRANT SELECT ON station_transfers TO polyagent_api, polyagent_approver;
 GRANT INSERT, UPDATE(receipt) ON station_transfers TO polyagent_approver;
 GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_worker, polyagent_approver;

@@ -58,8 +58,7 @@ class Pair(Model):
                 p.owner == (self.tenant, self.user)
                 and p.id == expected
                 and p.approve == bool(station)
-                and not p.artifact_only
-                and not p.preview_only
+                and not p.restricted
                 for p in people
             )
             or any(self.secret.get_secret_value() == p.token.get_secret_value() for p in people)
