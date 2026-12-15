@@ -13,6 +13,7 @@ import uvicorn
 from pydantic import TypeAdapter
 
 from .api import Principal, create_app, unique_fields
+from .desktop import Device
 from .evaluation import evaluate
 from .executor import Executor
 from .gateway import Gateway, GatewayError
@@ -110,7 +111,12 @@ def main():
         browser = os.getenv("RUNTIME_KVM_BROWSER", "0")
         if browser not in ("0", "1") or (browser == "1" and not image):
             raise SystemExit("Invalid RUNTIME_KVM_BROWSER or missing RUNTIME_KVM_IMAGE")
-        store = Store(required("DATABASE_URL"), workspace_image=image, browser=browser == "1")
+        devices = TypeAdapter(list[Device]).validate_python(
+            json.loads(os.getenv("RUNTIME_DESKTOPS", "[]"), object_pairs_hook=unique_fields)
+        )
+        store = Store(
+            required("DATABASE_URL"), workspace_image=image, browser=browser == "1", devices=devices
+        )
         if args.action == "migrate":
             store.migrate()
             return

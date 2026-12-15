@@ -671,6 +671,31 @@ Use synthetic data only. Migrate the database, rebuild the [wheel-enabled image]
 
 Allowed formats are printable UTF-8 text with tabs and line endings (`.txt` and `.log`), non-interlaced 8-bit RGB or RGBA PNG up to 256 × 256 with a single data chunk and no metadata (`.png`), and mono 16-bit PCM with a standard 44-byte WAV header at 8, 16, 24, 44.1 or 48 kHz (`.wav`). A format match does not certify the file as safe to execute or render.
 
+## Dedicated display
+
+Use this opt-in path for a deterministic synthetic app on an isolated device. The supplied [adapter](deploy/desktop/broker.py) handles one window on an exclusive Xvfb server. A virtual display does not isolate the app. Give its supervisor a disposable environment, no network or host files, no personal desktop, credentials, clipboard bridges or peripherals, and no untrusted clients. Permit only reviewed apps with no shortcuts, automatic submissions, text command interpreters or effects on hover. A click also moves the pointer. Use static screens with no blinking cursor. The device, app, supervisor, local socket permissions and clock are trusted.
+
+1. Start an exclusive 24-bit Xvfb display at up to 1920 × 1080, with TCP disabled and one full-screen, borderless app. In the trusted supervisor use Python 3.11+, Python Xlib and Pillow. Pass an explicit X connection owned by the controller. Pin the application's focus window ID yourself. The controller never sets focus. Capture each allowed screen as a PNG with the same Pillow build and settings as `Controller.frame`. Record the exact SHA-256 of each PNG. Do this before connecting a worker. Only name states that may go to the model.
+2. Create a profile as below. Replace the example window, hashes, controls, names and socket with the registered values. The event is one lowercase ASCII letter or digit, or one left click at a fixed pixel. Inspect cumulative effects of every reachable sequence. Give the requesting identity no approval right. The named approver must have that right under the same tenant and user.
+
+```json
+{
+  "tenant":"lab", "user":"author", "requester":"editor", "approver":"reviewer",
+  "device":"panel", "application":"counter", "window":2097169, "revision":"v1",
+  "socket":"/run/panel/control.sock",
+  "screens":{"ready":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "edited":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+             "saved":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+  "controls":{"edit":{"source":"ready","target":"edited","event":{"key":"a"}},
+              "save":{"source":"edited","target":"saved","event":{"x":130,"y":130}}}
+}
+```
+
+3. In a private directory with a restrictive umask construct `broker.Controller(display, profile, enabled)`. Supply a fast local `enabled()` that checks the live registration and revocation status without using X. Publish the returned object's `profile` including its new instance nonce through operator configuration. Run `broker.server(controller).serve_forever()` with exclusive access to the display connection. Grant socket access only to the dedicated worker. For a remote device supply a protected transport with authenticated endpoints outside the runtime. The adapter speaks only to the local socket. Revoke at the device first and retire its server before changing a registration. Never reuse its instance, app or display for another run.
+4. Migrate the database. Set `RUNTIME_DESKTOPS` to a JSON array of the complete profiles on the API and matching external agent workers. The default is empty. Keep the socket off the API host. Start with `serve --external-worker` and `work` or `once` as in [Run the API](#run-the-api). A worker with a different profile cannot take the job. If the device is withdrawn, cancel outstanding jobs.
+5. As the named requester, submit a run with `{"desktop":"panel","max_tool_calls":3,"prompt":"Observe the screen, edit and save."}`. Leave workspace, browser, planning, required reads and questions disabled. Use the normal [approval route](#http-example) separately for observation and every input. Compare `call.display` with the registered device, instance, app, window and revision. Check `history` for cumulative actions, `before` for the screen and serial, `control` for the exact event and transition and `expected` for the destination hash. Reject unexpected state, sequence or effects. To change a control reject and start a new registration.
+6. Compare `tool.completed` before and after hashes, serial and operation digest with the device. Only a registered state label, eligible control names and the latest reference enter the tool message. `reconciled` means a lookup supplied the receipt. On `desktop_unresolved` or an outstanding `unconfirmed_command`, stop and inspect the device independently. A device failure can leave an input applied or held. Discard the whole instance. Never resubmit automatically.
+
 ## Disposable KVM executor
 
 The [launcher](src/polyagent_runtime/executor.py) runs on a trusted Linux control host with a local Docker daemon, its CLI at `/usr/bin/docker`, x86-64 KVM, and access to the approved launcher image. Docker daemon access carries host privileges. Keep it away from the API and from every guest. Use a dedicated host with no unrelated tenants. The image gives QEMU just the KVM device, a read-only root, no network, a private temporary directory and bounded CPU, memory and process count. The standard guest has its own Linux kernel, one virtual CPU and 384 MiB of RAM. The launcher requires [KVM acceleration](https://www.qemu.org/docs/master/system/security.html) on the pc machine type. No emulation fallback is enabled.

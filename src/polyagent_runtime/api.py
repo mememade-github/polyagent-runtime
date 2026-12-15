@@ -92,6 +92,7 @@ class Start(Input):
     browser_interactions: bool = False
     browser_collection: bool = False
     browser_upload: bool = False
+    desktop: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
@@ -180,6 +181,23 @@ def create_app(
     ):
         raise ValueError("Invalid or duplicate runtime credential")
     submissions = Submissions(store, receivers, principals)
+    if store and store.devices:
+        if embedded_worker or mode != "agent":
+            raise ValueError("Desktops require a separate agent worker")
+        for device in store.devices.values():
+            members = {
+                p.id: p
+                for p in principals
+                if p.owner == (device.tenant, device.user)
+                and not (p.preview_only or p.artifact_only)
+            }
+            if (
+                device.requester not in members
+                or members[device.requester].approve
+                or device.approver not in members
+                or not members[device.approver].approve
+            ):
+                raise ValueError("Desktop requires separate request and approval credentials")
     stop = Event()
     if mode not in MODES or (gateway is None) != (mode == "demo"):
         raise ValueError("Mode and model gateway disagree")
@@ -329,6 +347,7 @@ def create_app(
                 browser_interactions=body.browser_interactions,
                 browser_collection=body.browser_collection,
                 browser_upload=body.browser_upload,
+                desktop_name=body.desktop,
                 allow_questions=body.allow_questions,
                 required_checks=body.required_checks,
                 limits=body.limits,

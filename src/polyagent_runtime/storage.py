@@ -4,6 +4,7 @@ import json
 import re
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from hashlib import sha256
 from importlib.resources import files
 from uuid import uuid4
@@ -14,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import artifacts, collection, uploads
+from . import artifacts, collection, desktop, uploads
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -501,6 +502,7 @@ def _release(db, run, status):
 
 def _task_scope(db, run, request, call):
     """Validate against the operator's pinned operations, including on revision and replay."""
+    _require(("desktop" in request) == (call["name"] in desktop.TOOLS), "outside_task")
     if "task" not in request:
         return
     if call["name"] == "read_document":
@@ -663,6 +665,7 @@ class Store:
         policy: str = "read-v1",
         workspace_image: str | None = None,
         browser: bool = False,
+        devices: tuple[desktop.Device, ...] = (),
     ):
         _require(_text(policy))
         self.dsn = dsn
@@ -671,6 +674,13 @@ class Store:
         self.workspace_image = workspace_image
         _require(type(browser) is bool and (not browser or workspace_image))
         self.browser = browser
+        self.devices = {(d.tenant, d.user, d.device): d for d in devices}
+        _require(
+            len(self.devices)
+            == len({d.instance for d in devices})
+            == len({d.socket for d in devices})
+            == len(devices)
+        )
 
     def migrate(self) -> None:
         with psycopg.connect(self.dsn, row_factory=dict_row) as db:
@@ -739,6 +749,7 @@ class Store:
                               AND has_column_privilege(to_regclass('pauses'),'resumed_at','UPDATE')))
                           AND has_column_privilege('runs','workspace_image','SELECT')
                           AND has_column_privilege('runs','browser','SELECT')
+                          AND has_column_privilege('runs','desktop_binding','SELECT')
                           AND has_column_privilege('workspace_revisions','digest','SELECT')
                           AND EXISTS (SELECT 1 FROM pg_attribute
                                       WHERE attrelid='workspace_revisions'::regclass
@@ -1160,6 +1171,7 @@ class Store:
         browser_interactions: bool = False,
         browser_collection: bool = False,
         browser_upload: bool = False,
+        desktop_name: str | None = None,
         allow_questions: bool = False,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
@@ -1201,6 +1213,22 @@ class Store:
         if browser_interactions:
             _require(browser and max_tool_calls >= 2, "browser_disabled")
             request["browser_interactions"] = True
+        if desktop_name is not None:
+            _require(
+                mode == "agent"
+                and not (
+                    workspace
+                    or planning
+                    or task
+                    or allow_questions
+                    or required_reads
+                    or required_checks
+                ),
+                "desktop_disabled",
+            )
+            device = self.devices.get((*owner, desktop_name))
+            _require(device and device.requester == recipient, "desktop_disabled")
+            request["desktop"] = device.scope()
         if max_tool_calls != 1:
             _require(mode == "agent")
             request["max_tool_calls"] = max_tool_calls
@@ -1331,8 +1359,8 @@ class Store:
                 _require(not previous, "guest_cleanup_pending")
             run = db.execute(
                 """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
-                   workspace_image,plan_id,deadline,parent_session,browser)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                   workspace_image,plan_id,deadline,parent_session,browser,desktop_binding)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (
                     session_id,
                     *owner,
@@ -1344,6 +1372,7 @@ class Store:
                     board["budget"]["deadline"] if task else None,
                     parent,
                     browser,
+                    request.get("desktop", {}).get("binding"),
                 ),
             ).fetchone()
             self._append(db, run, "run.queued", request)
@@ -1506,7 +1535,7 @@ class Store:
                    FROM events q JOIN events s USING(run_id)
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
                      AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
-                     AND NOT (q.data ? 'planning' OR q.data ? 'task')
+                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop')
                      AND s.kind='run.succeeded'
                    ORDER BY s.seq DESC LIMIT 3""",
                 (session_id, mode, workspace_image),
@@ -1758,13 +1787,20 @@ class Store:
                 """SELECT id FROM runs WHERE mode=%s AND (background_approval IS NOT NULL)=%s
                            AND (workspace_image IS NULL OR workspace_image=%s)
                            AND (%s OR NOT browser)
+                           AND (desktop_binding IS NULL OR desktop_binding=ANY(%s))
                            AND NOT EXISTS (SELECT FROM guests g WHERE g.run_id=runs.id AND g.released_at IS NULL)
                            AND NOT EXISTS (SELECT FROM pauses p WHERE p.run_id=runs.id
                              AND p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL)
                            AND (status='queued'
                            OR (status='running' AND lease_until <= clock_timestamp()))
                         ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1""",
-                (mode, background, self.workspace_image, self.browser),
+                (
+                    mode,
+                    background,
+                    self.workspace_image,
+                    self.browser,
+                    [device.binding for device in self.devices.values()],
+                ),
             ).fetchone()
             if not picked:
                 return None
@@ -1789,6 +1825,11 @@ class Store:
             _require(request["mode"] == run["mode"], "conflict")
             _require(request.get("workspace_image") == run["workspace_image"], "conflict")
             _require(request.get("browser", False) == run["browser"], "conflict")
+            _require(
+                request.get("desktop", {}).get("binding") == run["desktop_binding"], "conflict"
+            )
+            if "desktop" in request:
+                self._device(run, request)
             _require(request.get("task", {}).get("plan_id") == run["plan_id"], "conflict")
             if run["deadline"] is None or run["generation"] == 1:
                 db.execute(
@@ -1836,6 +1877,7 @@ class Store:
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
                 "browser": request.get("browser", False) and self.browser,
+                "desktop": request.get("desktop"),
                 "browser_interactions": request.get("browser_interactions", False),
                 "browser_upload": request.get("browser_upload", False) and self.browser,
                 "browser_collection": request.get("browser_collection", False) and self.browser,
@@ -2110,7 +2152,10 @@ class Store:
                 _text(data.question) and not ws.SECRET.search(data.question), "invalid_arguments"
             )
         else:
-            _require(set(call) == {"id", "name", "args", "policy"} and call["name"] in ws.TOOLS)
+            _require(
+                set(call) == {"id", "name", "args", "policy"}
+                and call["name"] in (ws.TOOLS | desktop.TOOLS)
+            )
         with self._leased(run_id, generation) as (db, run):
             request = _event(db, run, "run.queued")
             _require(request["mode"] in ("demo", "agent"), "conflict")
@@ -2136,6 +2181,9 @@ class Store:
                 )
                 call = {**call, "version": 1}
                 effect = "input"
+            elif call["name"] in desktop.TOOLS:
+                call = self._desktop_call(db, run, request, call)
+                effect = "observe_screen" if call["name"] == "desktop_observe" else "control_screen"
             elif document:
                 _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             else:
@@ -2368,7 +2416,11 @@ class Store:
                 decision = "approval.expired"
             elif approve:
                 call = approval["call"]
-                if call["name"] == "read_document":
+                if call["name"] in desktop.TOOLS:
+                    # The approver can read the bound proposal but not the run's prompt or tool results.
+                    device = self._registered(run, call["display"])
+                    _require(by == device.approver, "role_mismatch")
+                elif call["name"] == "read_document":
                     _require(call["policy"] == self.policy, "conflict")
                     _require(_document(db, call["path"])["version"] == call["version"], "conflict")
                 else:
@@ -2415,6 +2467,99 @@ class Store:
         _require(not timed_out, "time_limit")
         # Commit the terminal expiry event before reporting the stale decision.
         _require(not expired, "expired")
+
+    def _device(self, run, request):
+        device = self._registered(run, request.get("desktop", {}))
+        _require(request["recipient"] == device.requester, "desktop_disabled")
+        return device
+
+    def _registered(self, run, scope):
+        device = self.devices.get((run["tenant_id"], run["user_id"], scope.get("device")))
+        _require(
+            device and scope == device.scope() and device.binding == run["desktop_binding"],
+            "desktop_disabled",
+        )
+        return device
+
+    def _desktop_call(self, db, run, request, call):
+        device = self._device(run, request)
+        prior = _completed(db, run)
+        try:
+            bound = device.bind(
+                {k: call[k] for k in ("name", "id", "policy", "args")},
+                prior[-1][1]["result"] if prior else None,
+            )
+        except ValueError:
+            raise StorageError("invalid_desktop_action") from None
+        bound["history"] = [
+            p["args"]["action"] for p, _, _ in prior if p["name"] == "desktop_input"
+        ]
+        return bound
+
+    def execute_desktop(self, run_id, generation, call):
+        # Commit the one-use dispatch record before any device I/O.
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            approval = _approved(db, run)
+            _require(
+                approval and call == approval["call"] and call["name"] in desktop.TOOLS, "conflict"
+            )
+            spec = _event(db, run, "run.queued")
+            device = self._device(run, spec)
+            if receipt := _receipt(db, run, approval):
+                return receipt["result"]
+            _require(self._desktop_call(db, run, spec, call) == call, "conflict")
+            _capacity(db, run)
+            op = {
+                "approval_id": approval["id"],
+                "digest": approval["digest"],
+                "step": approval["step"],
+                "call_id": call["id"],
+            }
+            deadline = min(
+                run["deadline"], datetime.fromisoformat(approval["expires_at"]), run["lease_until"]
+            ).isoformat()
+            started = _outstanding(db, run_id)
+            if started:
+                _require(all(started[k] == v for k, v in op.items()), "conflict")
+                deadline = started["deadline"]
+            else:
+                _require(not _expired(db, approval), "expired")
+                self._append(db, run, "tool.started", {**op, "deadline": deadline})
+
+        # Cancellation and pause serialize with dispatch. A reclaimed lease can
+        # only query the device journal using the original operation identity.
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            _require(
+                _approved(db, run) == approval and self._device(run, spec) == device, "conflict"
+            )
+            if receipt := _receipt(db, run, approval):
+                return receipt["result"]
+            if not started:
+                _require(not _expired(db, approval), "expired")
+            request = {
+                "scope": device.scope(),
+                "run": run_id,
+                "action": call["args"].get("action"),
+                "session": run["session_id"],
+                "approval": approval["id"],
+                "digest": approval["digest"],
+                "deadline": deadline,
+                "control": call.get("control"),
+                "before": call.get("before"),
+                "expected": call.get("expected"),
+            }
+            for lookup in [True] if started else [False, True]:
+                try:
+                    reply = desktop.exchange(device, request, lookup=lookup)
+                    result = desktop.verify(device, request, reply)
+                    break
+                except (ValueError, OSError, RecursionError):
+                    continue
+            else:
+                raise StorageError("desktop_unresolved")
+            result.update(version=call["version"], reconciled=lookup)
+            self._append(db, run, "tool.completed", {**op, "result": result})
+            return result
 
     def execute_read(self, run_id: str, generation: int, call: dict) -> dict:
         with self._leased(run_id, generation, boundary=True) as (db, run):

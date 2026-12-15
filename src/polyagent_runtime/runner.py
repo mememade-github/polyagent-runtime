@@ -7,6 +7,7 @@ from uuid import uuid4
 from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
+from . import desktop
 from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .harness import Usage, invoke
@@ -84,6 +85,8 @@ class Worker:
         def execute(call):
             if call["name"] == "ask_user":
                 return self.store.consume_answer(run, generation, call)
+            if call["name"] in desktop.TOOLS:
+                return self.store.execute_desktop(run, generation, call)
             if call["name"] == "read_document":
                 return self.store.execute_read(run, generation, call)
             if not self.executor or not job["workspace_image"]:

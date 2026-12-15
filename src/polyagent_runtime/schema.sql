@@ -153,6 +153,8 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_image text CHECK (
 -- A claimant cannot see the submitted event before binding its owner.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS browser boolean NOT NULL DEFAULT false
     CHECK (NOT browser OR workspace_image IS NOT NULL);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS desktop_binding text
+    CHECK (desktop_binding IS NULL OR (mode='agent' AND workspace_image IS NULL));
 -- Only a grant can route a call to the command supervisor. Keep routing
 -- visible to the queue before the claimant learns the owner of the run.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS background_approval text
