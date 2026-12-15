@@ -406,20 +406,36 @@ def _time_remaining(db, run):
     )
 
 
+def _followups(db, plan_id, exclude=None):
+    # One outstanding proposal can still need one model turn after its
+    # effect. Keep its place across approval, pause, handoff and recovery.
+    return db.execute(
+        """SELECT count(*) AS n FROM runs WHERE plan_id=%s AND followup
+           AND id IS DISTINCT FROM %s AND status IN ('queued','running','awaiting_approval')""",
+        (plan_id, exclude),
+    ).fetchone()["n"]
+
+
 def _budget(db, plan_id):
     plan = db.execute("SELECT id,deadline FROM runs WHERE id=%s", (plan_id,)).fetchone()
     _require(plan and plan["deadline"], "conflict")
     limits = _limits(db, plan)
     usage = _meter(db, plan, shared=True)
+    held = _followups(db, plan_id)
     return {
         "plan_id": plan_id,
         "limits": limits.model_dump(),
         "deadline": plan["deadline"].isoformat(),
         "model_usage": usage,
+        "held_followups": held,
         "remaining": {
-            "requests": max(0, limits.requests - usage["requests"]),
+            "requests": max(0, limits.requests - usage["requests"] - held),
             "tokens": max(
-                0, limits.tokens - (usage["reported_tokens"] or 0) - usage["reserved_tokens"]
+                0,
+                limits.tokens
+                - (usage["reported_tokens"] or 0)
+                - usage["reserved_tokens"]
+                - held * REQUEST_TOKENS,
             ),
         },
     }
@@ -437,10 +453,13 @@ def _capacity(db, run, *, additional=1):
     if run["plan_id"]:
         plan = _run(db, run["plan_id"])
         _require(
-            plan["status"] == "succeeded" and plan["session_id"] == run["session_id"], "conflict"
+            plan["status"] == "succeeded"
+            and plan["session_id"] == (run["parent_session"] or run["session_id"]),
+            "conflict",
         )
         _require(_time_remaining(db, plan), "time_limit")
-        _check_capacity(_meter(db, plan, shared=True), _limits(db, plan), additional)
+        others = _followups(db, plan["id"], run["id"])
+        _check_capacity(_meter(db, plan, shared=True), _limits(db, plan), additional + others)
     used = _meter(db, run)
     _check_capacity(used, _limits(db, run), additional)
     return used["requests"] + additional
@@ -497,6 +516,25 @@ def _task_scope(db, run, request, call):
             _require(prior["id"] == call["id"], "outside_task")
 
 
+def _lock_members(db, plan_id):
+    # Enqueue takes this before the session. A late overage must not miss a
+    # new sibling between enumerating active runs and locking their plan.
+    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (plan_id,))
+
+
+def _check_session(db, session_id, parallel_plan=None):
+    # An isolated child session is single-use. Only independent assignments
+    # of the same confirmed plan may overlap in their parent.
+    conflict = db.execute(
+        """SELECT id FROM runs WHERE
+           (session_id=%s AND (parent_session IS NOT NULL OR status IN ('queued','running','awaiting_approval')))
+           OR (parent_session=%s AND plan_id IS DISTINCT FROM %s AND status IN ('queued','running','awaiting_approval'))
+           LIMIT 1""",
+        (session_id, session_id, parallel_plan),
+    ).fetchone()
+    _require(not conflict, "conflict")
+
+
 def _result_digest(db, run_id):
     # These entries are immutable. Exclude review itself so retries bind the same result.
     rows = db.execute(
@@ -535,14 +573,14 @@ def _tasks(db, session_id, plan_id):
         if (tree["version"], tree["digest"]) != (source["input_revision"], source["input_digest"]):
             stale = "workspace_changed"
     rows = db.execute(
-        """SELECT r.id, r.status, q.data->'task' AS assignment, q.data->>'recipient' AS assignee,
+        """SELECT r.id,r.session_id, r.status, q.data->'task' AS assignment, q.data->>'recipient' AS assignee,
                   f.data->>'error' AS error, v.data AS review,
                   p.confirmed_at IS NOT NULL AS paused, p.run_id IS NOT NULL AS pausing
            FROM events q JOIN runs r ON q.run_id=r.id
            LEFT JOIN events v ON v.run_id=r.id AND v.kind='task.reviewed'
            LEFT JOIN events f ON f.run_id=r.id AND f.kind='run.failed'
            LEFT JOIN pauses p ON p.run_id=r.id AND p.resumed_at IS NULL
-           WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->'task'->>'plan_id'=%s""",
+           WHERE coalesce(r.parent_session,r.session_id)=%s AND q.kind='run.queued' AND r.plan_id=%s""",
         (session_id, plan_id),
     ).fetchall()
     assigned = {r["assignment"]["id"]: r for r in rows}
@@ -571,6 +609,7 @@ def _tasks(db, session_id, plan_id):
             item.update(
                 status=state,
                 run_id=row["id"],
+                session_id=row["session_id"],
                 assignee=row["assignee"],
                 criterion=row["assignment"]["criterion"],
                 error=row["error"],
@@ -649,6 +688,10 @@ class Store:
                           AND to_regclass('polyagent.plan_revision') IS NOT NULL
                           AND to_regclass('polyagent.task_review') IS NOT NULL
                           AND to_regclass('polyagent.plan_members') IS NOT NULL
+                          AND to_regclass('polyagent.submitted_request') IS NOT NULL
+                          AND to_regclass('polyagent.assigned_label') IS NOT NULL
+                          AND (current_user<>'polyagent_worker' OR
+                               has_column_privilege('runs','followup','UPDATE'))
                           AND (current_user='polyagent_api' OR
                                has_column_privilege('runs','background_approval','UPDATE'))
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
@@ -732,14 +775,8 @@ class Store:
                 "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
             ).fetchone()
             _require(row, "not_found")
-            busy = db.execute(
-                """SELECT id FROM runs WHERE session_id=%s
-                    AND status IN ('queued','running','awaiting_approval')""",
-                (session_id,),
-            ).fetchone()
-            _require(
-                not busy and _snapshot(db, session_id, body=False)["version"] == version, "conflict"
-            )
+            _check_session(db, session_id)
+            _require(_snapshot(db, session_id, body=False)["version"] == version, "conflict")
             return _publish(db, owner, session_id, tree, version, source)
 
     def _branch_points(self, db, run, after, limit):
@@ -977,8 +1014,9 @@ class Store:
                 # Reviews recorded before plan confirmation lacked a version field.
                 _require(previous in (data, {**data, "plan_digest": task["digest"]}), "conflict")
                 return
-            db.execute("SELECT id FROM sessions WHERE id=%s FOR UPDATE", (run["session_id"],))
-            board = _tasks(db, run["session_id"], task["plan_id"])
+            parent = run["parent_session"] or run["session_id"]
+            db.execute("SELECT id FROM sessions WHERE id=%s FOR UPDATE", (parent,))
+            board = _tasks(db, parent, task["plan_id"])
             entry = board["tasks"][task["id"]]
             _require(
                 not board["inactive"]
@@ -1060,17 +1098,23 @@ class Store:
                 and len(required_checks or []) + len(required_reads or []) == max_tool_calls,
                 "invalid_task",
             )
-            request["task"] = task.model_dump()
+            request["task"] = task.model_dump(exclude_none=True)
+        branch = task is not None and task.branch_files is not None
+        if branch:
+            names = task.branch_files
+            _require(bool(names) == workspace and len(set(names)) == len(names), "invalid_task")
         _require(isinstance(limits, Limits))
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
         with self._transaction("api", owner) as db:
+            if task:
+                _lock_members(db, task.plan_id)
             session = db.execute(
                 "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
             ).fetchone()
             _require(session, "not_found")
             existing = db.execute(
-                "SELECT id, request_digest FROM runs WHERE session_id=%s AND request_key=%s",
+                "SELECT id, request_digest FROM runs WHERE coalesce(parent_session,session_id)=%s AND request_key=%s",
                 (session_id, key),
             ).fetchone()
             if existing:
@@ -1078,6 +1122,9 @@ class Store:
                 # A retry cannot assign an old run to a new recipient.
                 if "recipient" not in before:
                     request.pop("recipient", None)
+                for field in ("prerequisites", "branch_source"):
+                    if field in before:
+                        request[field] = before[field]
                 # Replays use the original pin. Older uploads had no input pin.
                 if workspace and "input_revision" in before:
                     request.update(
@@ -1100,16 +1147,35 @@ class Store:
                     and entry["success"] == task.criterion,
                     "conflict",
                 )
+                if entry["after"]:
+                    request["prerequisites"] = {
+                        i: {
+                            "run_id": board["tasks"][i]["run_id"],
+                            "digest": board["tasks"][i]["result_digest"],
+                        }
+                        for i in entry["after"]
+                    }
+            _check_session(db, session_id, task.plan_id if branch else None)
+            parent = None
+            if branch:
+                parent = session_id
+                session_id = db.execute(
+                    "INSERT INTO sessions(tenant_id,user_id) VALUES (%s,%s) RETURNING id", owner
+                ).fetchone()["id"]
+                if workspace:
+                    original = _snapshot(db, parent)
+                    _require(set(names) <= original["files"].keys(), "invalid_task")
+                    subset = {name: original["files"][name] for name in names}
+                    _publish(db, owner, session_id, subset, 0)
+                    request["branch_source"] = {
+                        "session_id": parent,
+                        "version": original["version"],
+                        "digest": original["digest"],
+                    }
             if workspace:
                 initial = _snapshot(db, session_id, body=False)
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
             digest = _digest(request)
-            busy = db.execute(
-                """SELECT id FROM runs WHERE session_id=%s
-                   AND status IN ('queued','running','awaiting_approval')""",
-                (session_id,),
-            ).fetchone()
-            _require(not busy, "conflict")
             if workspace:
                 previous = db.execute(
                     "SELECT 1 FROM guests WHERE session_id=%s AND released_at IS NULL",
@@ -1118,8 +1184,8 @@ class Store:
                 _require(not previous, "guest_cleanup_pending")
             run = db.execute(
                 """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
-                   workspace_image,plan_id,deadline)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                   workspace_image,plan_id,deadline,parent_session)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                 (
                     session_id,
                     *owner,
@@ -1129,6 +1195,7 @@ class Store:
                     request.get("workspace_image"),
                     task.plan_id if task else None,
                     board["budget"]["deadline"] if task else None,
+                    parent,
                 ),
             ).fetchone()
             self._append(db, run, "run.queued", request)
@@ -1655,6 +1722,8 @@ class Store:
     def reserve(self, run_id: str, generation: int) -> int:
         with self._leased(run_id, generation, boundary=True) as (db, run):
             ordinal = _capacity(db, run)
+            if run["followup"]:
+                db.execute("UPDATE runs SET followup=false WHERE id=%s", (run_id,))
             db.execute(
                 """INSERT INTO model_attempts
                    (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved)
@@ -1686,20 +1755,21 @@ class Store:
         """A delayed report may settle its own reservation, never advance the run."""
         _usage(tokens, False)
         with self._transaction("worker") as db:
-            # Only a report above the reserved amount can reduce a different
-            # task's headroom. Lock the session's active child before its plan,
-            # in the same order as a proposal or dispatch.
-            affected = None
+            affected = []
             if tokens is not None and tokens > REQUEST_TOKENS:
-                affected = db.execute(
-                    """SELECT child.* FROM runs child JOIN runs source
-                        ON child.plan_id=coalesce(source.plan_id,source.id)
-                       AND child.session_id=source.session_id
-                       WHERE source.id=%s AND child.id<>source.id
-                       AND child.status IN ('queued','running','awaiting_approval')
-                       FOR UPDATE OF child""",
-                    (run_id,),
+                # Freeze membership through the wait recheck. Lock every
+                # active sibling in a stable order before locking the plan.
+                source = db.execute(
+                    "SELECT coalesce(plan_id,id) AS plan FROM runs WHERE id=%s", (run_id,)
                 ).fetchone()
+                _require(source, "not_found")
+                _lock_members(db, source["plan"])
+                affected = db.execute(
+                    """SELECT * FROM runs WHERE plan_id=%s
+                       AND status IN ('queued','running','awaiting_approval')
+                       ORDER BY id FOR UPDATE""",
+                    (source["plan"],),
+                ).fetchall()
             run = _run(db, run_id)
             _scope(db, (run["tenant_id"], run["user_id"]))
             if run["plan_id"]:
@@ -1713,7 +1783,7 @@ class Store:
             # No new reservation can be made while awaiting approval. A late
             # report is the only change to the headroom checked at proposal.
             # Serialize it with the decision without giving approvers ledger access.
-            for pending in (run, affected):
+            for pending in [run] + [r for r in affected if r["id"] != run_id]:
                 if (
                     not pending
                     or pending["status"] != "awaiting_approval"
@@ -1872,7 +1942,7 @@ class Store:
             self._append(db, run, "input.requested" if question else "approval.requested", data)
             db.execute(
                 """UPDATE runs SET status='awaiting_approval', worker=NULL, lease_until=NULL,
-                   approval_until=%s WHERE id=%s""",
+                   approval_until=%s, followup=(parent_session IS NOT NULL) WHERE id=%s""",
                 (row["expires_at"], run_id),
             )
             if request := _pause(db, run):

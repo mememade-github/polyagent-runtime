@@ -1235,7 +1235,7 @@ def test_concurrent_assignment_and_repeat_tool_cannot_duplicate_effect(store, ow
     assert len([e for e in store.events(owner, rid) if e["kind"] == "tool.completed"]) == 1
 
 
-def _metered_plan(store, owner, limits, tokens):
+def _metered_plan(store, owner, limits, tokens, *, fork=False):
     store.put_memory(owner, PATH, "value", 0)
     sid = store.create_session(owner)
     plan = store.enqueue(owner, sid, "plan", "plan", "agent", planning=True, limits=limits)
@@ -1259,7 +1259,13 @@ def _metered_plan(store, owner, limits, tokens):
             "agent",
             recipient="op",
             limits=per_run or Limits(),
-            task=Assignment(plan_id=plan, id=label, digest=digest, criterion="Verify"),
+            task=Assignment(
+                plan_id=plan,
+                id=label,
+                digest=digest,
+                criterion="Verify",
+                branch_files=[] if fork else None,
+            ),
             required_reads=[{"path": PATH, "version": 1}],
         )
 
@@ -1478,3 +1484,82 @@ def test_revision_explicit_coverage_and_approval(store, owner):
     with pytest.raises(StorageError, match="conflict"):
         edit(two["digest"], adopted)
     assert launch(two["digest"]) == run
+
+
+def test_parallel_waits_hold_capacity_across_recovery(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(requests=4), 10, fork=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        children = list(pool.map(start, ["a", "b"]))
+    assert start("b") == children[1]
+    sessions = {store.get_run(owner, r)["session_id"] for r in [plan, *children]}
+    assert len(sessions) == 3
+    for sid in sessions:
+        with pytest.raises(StorageError, match="conflict"):
+            store.enqueue(owner, sid, "other", "x", "agent")
+    jobs = [store.claim(name, 60, "agent") for name in ("one", "two")]
+    assert {j["id"] for j in jobs} == set(children)
+    for r in children:
+        store.reserve(r, 1)
+        store.dispatch(r, 1, 1)
+        store.settle(r, 1, 1, 7)
+
+    def propose(r):
+        try:
+            store.request_approval(r, 1, CALL, 60)
+            return r
+        except StorageError as e:
+            assert str(e) == "request_limit"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        [winner] = filter(None, pool.map(propose, children))
+    loser = next(r for r in children if r != winner)
+    assert store.get_run(owner, loser)["error"] == "request_limit"
+    s = Store(store.dsn)
+    before = s.tasks(owner, plan)["budget"]
+    assert before["held_followups"] == 1 and before["remaining"]["requests"] == 0
+    a = s.get_run(owner, winner)["approval"]
+    s.decide(owner, a["id"], a["digest"], True, "op")
+    assert s.tasks(owner, plan)["budget"] == before
+    g = s.claim("replacement", 60, "agent")["generation"]
+    assert s.execute_read(winner, g, CALL)["content"] == "value"
+    assert s.reserve(winner, g) == 2
+    s.dispatch(winner, g, 2)
+    s.settle(winner, g, 2, 7)
+    s.finish(winner, g, "value", 7)
+    result = s.tasks(owner, plan)
+    assert result["budget"]["held_followups"] == 0
+    assert result["budget"]["model_usage"]["requests"] == 4
+    assert {t["status"] for t in result["tasks"].values()} == {"failed", "awaiting_review"}
+    s.review_task(
+        owner,
+        winner,
+        next(t["result_digest"] for t in result["tasks"].values() if t["run_id"] == winner),
+        True,
+        "operator",
+    )
+    assert sum(e["kind"] == "tool.completed" for e in s.events(owner, winner)) == 1
+    with pytest.raises(StorageError, match="conflict"):
+        s.enqueue(owner, s.get_run(owner, winner)["session_id"], "other", "x", "agent")
+
+
+@pytest.mark.parametrize("overage", [False, True])
+def test_parallel_hold_release_on_cancel_or_late_report(store, owner, overage):
+    plan, start = _metered_plan(store, owner, Limits(tokens=3 * 8192 + 20), "pending", fork=True)
+    children = [start(k) for k in ["a", "b"]]
+    for r in children:
+        g = store.claim("worker", 60, "agent")["generation"]
+        store.reserve(r, g)
+        store.dispatch(r, g, 1)
+        store.settle(r, g, 1, 10)
+        store.request_approval(r, g, CALL, 60)
+    assert store.tasks(owner, plan)["budget"]["held_followups"] == 2
+    if overage:
+        store.settle(plan, 1, 1, 3 * 8192 + 1)
+        for r in children:
+            assert store.get_run(owner, r)["error"] == "token_limit"
+            assert not any(e["kind"] == "tool.completed" for e in store.events(owner, r))
+    else:
+        for n, r in enumerate(children):
+            store.cancel(owner, r)
+            assert store.tasks(owner, plan)["budget"]["remaining"]["tokens"] == (n + 1) * 8192
+    assert store.tasks(owner, plan)["budget"]["held_followups"] == 0

@@ -306,6 +306,16 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
 -- A verification task shares the original planning allowance. Retain even
 -- failed attempts and cap the deadline of existing active assignments.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS plan_id text REFERENCES runs(id);
+-- Verification branches keep their own queue and workspace. Their request
+-- keys and task labels are unique at the point of submission in the parent.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_session text
+    REFERENCES sessions(id) CHECK (parent_session IS NULL OR (parent_session <> session_id AND plan_id IS NOT NULL));
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS followup boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS submitted_request ON runs
+    (coalesce(parent_session,session_id),request_key);
+CREATE UNIQUE INDEX IF NOT EXISTS assigned_label ON events
+    ((data->'task'->>'plan_id'), (data->'task'->>'id'))
+    WHERE kind='run.queued' AND data ? 'task';
 UPDATE runs child SET plan_id=parent.id,
     deadline=CASE WHEN child.status IN ('queued','running','awaiting_approval')
         THEN least(child.deadline,parent.deadline) ELSE child.deadline END
@@ -505,7 +515,7 @@ GRANT SELECT, INSERT ON delivery_receipts, workspace_branches TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(background_approval) ON runs TO polyagent_approver, polyagent_worker;
-GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;
+GRANT UPDATE(generation, approval_until, deadline, followup) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;

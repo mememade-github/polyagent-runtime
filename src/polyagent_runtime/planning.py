@@ -72,6 +72,7 @@ class Assignment(BaseModel):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     id: Label
     criterion: str = Field(min_length=1, max_length=256)
+    branch_files: list[str] | None = Field(default=None, max_length=128)
 
     @field_validator("criterion")
     @classmethod

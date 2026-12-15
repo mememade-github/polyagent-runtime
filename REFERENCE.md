@@ -172,7 +172,7 @@ Check `revision` on the tasks response for the latest decision. Compare its `cha
 
 ### Run and review a planned task
 
-[Upgrade](#persistent-database) all processes and run the migration first. Each task in the latest successful plan can have one run in that session. A new successful draft supersedes earlier plans there. An upload or edit that changes the workspace revision also makes a workspace plan inactive, even if the original contents are restored.
+[Upgrade](#persistent-database) all processes and run the migration first. Each task in the latest successful plan can have one run in the parent session or a [verification branch](#run-independent-verifications). A new successful draft supersedes earlier plans there. An upload or edit that changes the workspace revision also makes a workspace plan inactive, even if the original contents are restored.
 
 1. Read `GET /runs/{plan_id}/tasks`. A task can start when `revision` exists, `inactive` is null, its status is `ready` and the session has no active run. Check `waiting_for` for missing prerequisite decisions. Use the planning run ID and latest confirmed digest from the same plan. Do not use an ID alone.
 2. Using a credential with `approve`, copy the confirmed `goal` into `prompt` and `success` into `task.criterion` exactly. Choose the exact document versions and commands with known expected output. Review the pinned workspace files, especially the test source. Submit the request to the original session's runs endpoint with a new request key. Use the plan's workspace setting and image. For example, the following assignment requires one command.
@@ -194,6 +194,16 @@ Check `revision` on the tasks response for the latest decision. Compare its `cha
 3. Set `max_tool_calls` to the total number of required checks and reads, from 1 to 8. The submitting credential is the assignee and receives the outcome. Only those operations are eligible. Each still needs its own approval. Questions, interactive commands and edits are unavailable in an assigned verification run. You can pause, resume or cancel the run as usual.
 4. A successful run leaves the task `awaiting_review`. Inspect its request, approvals, observed results, checks and final answer via the task's `run_id`. Compare them with the operator criterion. To record acceptance, send `{"digest":"<result_digest>","accept":true}` with an approval-enabled credential to `POST /runs/{task_run_id}/review`. Use `false` to reject. Only an exact retry by the original reviewer repeats the response. A result [receipt](#results-inbox) still names the earlier terminal event.
 5. Recheck the plan before starting the next task. Failed, cancelled and rejected tasks block their dependents. Use a new planning request to change the plan or restart failed work. Inspect prior effects before deciding what to include. A new draft does not import old decisions or run any work automatically. Check both the remaining [plan allowance](#request-limits) and the task's own limits.
+
+### Run independent verifications
+
+For each ready task, send a separate assignment to the original session. To use a new child session, add `"branch_files":["square.py"]` inside `task` in the [assignment example](#run-and-review-a-planned-task). List every required workspace file exactly once. Omit anything that the guest should not read. The server copies just these files from the pinned parent. For a plan without a workspace use `"branch_files":[]`. Omit the field to keep serial execution in the parent.
+
+Each branch needs its own request key, approval and result review. Use multiple workers for concurrent execution. While children are active, the parent accepts other ready branches of the same plan and blocks ordinary submissions, serial assignments and uploads. No further run or upload can target a child session. Inspect each child's `session_id` and `run_id` in the task view. Pause, resume or cancel each child by its run ID. The planning run already ended. Its ID cannot stop active children.
+
+On a failed or interrupted branch inspect its effects and guest cleanup. Independent children can continue. A join waits for every task in its `after` list to be accepted. After a restart, read those decisions before submitting the join. Retry with its original key to recover the assigned run. Inspect `prerequisites` on the queued event for the results it references. Set up and review the combined test separately. A join runs against its own selection of the original files. It never merges edits or copies a child's output into another model request.
+
+The budget's `held_followups` counts places held for branch proposals. Each reduces `remaining` by one request and 8,192 tokens until it becomes a metered attempt or the branch ends. It does not count in `model_usage` before reservation.
 
 ### Answer a question
 
