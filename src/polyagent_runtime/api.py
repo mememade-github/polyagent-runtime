@@ -26,7 +26,7 @@ from .harness import Read
 from .planning import Assignment, PlanControl, PlanRevision
 from .relocation import Offer, Pair, Signed
 from .runner import Worker
-from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store, _digest
+from .storage import MAX_TOOL_CALLS, MODES, Limits, MemoryPage, StorageError, Store, _digest
 from .submissions import Receiver, Submissions
 from .workspace import Check, Control, Preview
 from .workstation import Selection
@@ -137,6 +137,7 @@ class Principal(Input):
 
 class Start(Input):
     partial_output: bool = False
+    memory: MemoryPage | None = None
     task: Assignment | None = None
     planning: bool = False
     allow_questions: bool = False
@@ -400,6 +401,16 @@ def create_app(
             caller.owner, str(session_id), body.files, body.if_version, body.git_source
         )
 
+    @app.get("/memories")
+    def index(
+        caller: Caller, project: str | None = None, after: str | None = None, limit: int = 16
+    ):
+        try:
+            page = MemoryPage(project=project, after=after, limit=limit)
+        except ValueError:
+            raise HTTPException(422, "invalid_request") from None
+        return store.memory_index(caller.owner, caller.id, page)
+
     @app.put("/memories/{filename}")
     def put(filename: str, doc: Document, caller: Caller):
         version = store.put_memory(
@@ -526,6 +537,7 @@ def create_app(
             initial_files=initial.files if initial else None,
             git_source=initial.git_source if initial else None,
             partial_output=body.partial_output,
+            memory=body.memory,
             planning=body.planning,
             task=body.task,
             eligible=reviewers(caller) if body.task else frozenset(),

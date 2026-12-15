@@ -121,7 +121,7 @@ def permitted(db, *, sessions=(), extra=(), content=None, workspace=False):
         labels.update(rules.classify(content))
     if "filename" in access.params:
         path = "/memories/" + access.params["filename"]
-        labels.add(rules.documents.get(path, "!unknown"))
+        labels.update(rules.document_labels(path))
     for session in {*sessions, *resources(db, access)}:
         if not db.execute("SELECT 1 FROM sessions WHERE id=%s", (session,)).fetchone():
             return False

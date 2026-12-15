@@ -34,6 +34,12 @@ LIMIT_ERRORS = {"request_limit", "token_limit", "time_limit"}
 QUESTION_POLICY = "user-input-v1"
 
 
+class MemoryPage(authorization.Record):
+    project: authorization.Name | None = None
+    after: str | None = Field(default=None, pattern=r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$")
+    limit: int = Field(default=16, ge=1, le=32)
+
+
 class Question(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     question: str = Field(min_length=1, max_length=512)
@@ -76,7 +82,7 @@ def _text(value):
 
 
 def _path(path):
-    _require(isinstance(path, str) and DOCUMENT.fullmatch(path))
+    _require(isinstance(path, str) and DOCUMENT.fullmatch(path) and not ws.SECRET.search(path))
 
 
 def _duration(value):
@@ -140,22 +146,27 @@ def _memory_lock(db, owner, *, write=False):
 
 
 def _stale_history(db, session):
-    # Later answers can repeat an earlier read after the original turn has
-    # fallen out of the context window. Include only completed, granted reads.
+    # Later answers can repeat an indexed version or an approved read even
+    # after the original successful turn falls out of the context window.
     return db.execute(
-        """SELECT 1 FROM sessions s
-             JOIN events p ON p.session_id=s.id AND p.seq>s.history_after
-             JOIN events t ON t.run_id=p.run_id AND t.kind='tool.completed'
-                          AND t.data->>'approval_id'=p.data->>'id'
-             JOIN events a ON a.run_id=p.run_id AND a.kind='run.succeeded'
-            WHERE s.id=%s AND p.kind IN ('approval.requested','approval.revised')
-              AND p.data#>>'{call,name}'='read_document'
-              AND NOT EXISTS (
-                  SELECT FROM memories m WHERE m.path=p.data#>>'{call,path}'
-                   AND m.version=(p.data#>>'{call,version}')::bigint
-                   AND NOT EXISTS (SELECT FROM memories n WHERE n.path=m.path AND n.version>m.version))
+        """WITH refs AS (
+               SELECT p.run_id,p.data->'call' AS doc
+                 FROM sessions s JOIN events p ON p.session_id=s.id AND p.seq>s.history_after
+                 JOIN events t ON t.run_id=p.run_id AND t.kind='tool.completed'
+                              AND t.data->>'approval_id'=p.data->>'id'
+                WHERE s.id=%s AND p.kind IN ('approval.requested','approval.revised')
+                  AND p.data#>>'{call,name}'='read_document'
+               UNION ALL
+               SELECT q.run_id,i.doc
+                 FROM sessions s JOIN events q ON q.session_id=s.id AND q.seq>s.history_after
+                 CROSS JOIN LATERAL jsonb_array_elements(q.data#>'{memory_index,items}') AS i(doc)
+                WHERE s.id=%s AND q.kind='run.queued' AND q.data ? 'memory_index'
+           )
+           SELECT 1 FROM refs r JOIN events a ON a.run_id=r.run_id AND a.kind='run.succeeded'
+            WHERE (r.doc->>'version')::bigint IS DISTINCT FROM
+                  (SELECT max(m.version) FROM memories m WHERE m.path=r.doc->>'path')
             LIMIT 1""",
-        (session,),
+        (session, session),
     ).fetchone()
 
 
@@ -182,6 +193,51 @@ def _check_summaries(db, request):
                         _document(db, call["path"])["version"] == call["version"], "memory_changed"
                     )
             pending.append(row["data"])
+
+
+def _memory_page(db, rules, owner, recipient, page):
+    """Return metadata only. Apply the current labels even to old revisions."""
+    subject = rules and rules.subject(owner, recipient)
+    _require(subject and not subject.channel, "policy_access")
+    needed = {subject.initial}
+    if page.project:
+        needed.add(page.project)
+    _require(rules.eligible(subject, needed), "policy_access")
+    allowed = [
+        path
+        for path in rules.documents
+        if rules.document_projects.get(path) == page.project
+        and DOCUMENT.fullmatch(path)
+        and not ws.SECRET.search(path)
+        and path > (page.after or "")
+        and rules.eligible(subject, needed | rules.document_labels(path) | rules.classify(path))
+    ]
+    items = []
+    labels = set(needed)
+    if allowed:
+        # Only the trusted store inspects bodies for current content markers.
+        with db.cursor(name="memory_index") as cursor:
+            cursor.itersize = page.limit + 1
+            cursor.execute(
+                """SELECT DISTINCT ON (path COLLATE "C") path,version,content,handling
+                       FROM memories WHERE path=ANY(%s)
+                       ORDER BY path COLLATE "C",version DESC""",
+                (allowed,),
+            )
+            for row in cursor:
+                path = row["path"]
+                effective = (
+                    rules.document_labels(path)
+                    | set(row["handling"])
+                    | rules.classify([path, row["content"]])
+                )
+                if not rules.eligible(subject, needed | effective):
+                    continue
+                if len(items) == page.limit:
+                    return {"items": items, "next": items[-1]["path"]}, labels
+                items.append({"path": path, "version": row["version"]})
+                labels.update(effective)
+    return {"items": items, "next": None}, labels
 
 
 def _memory_labels(db, path, version):
@@ -310,18 +366,29 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
     name = call["name"]
     _require(permissions and name in permissions[1], "policy_tool")
     results = {rules.results[name]}
+
+    def check_access():
+        _require(rules.eligible(subject, labels | results), "policy_access")
+        if reviewer:
+            person = rules.subject((run["tenant_id"], run["user_id"]), reviewer)
+            _require(
+                person and person.approve and rules.eligible(person, labels | results),
+                "policy_reviewer",
+            )
+
     if name == "read_document":
         label = rules.documents.get(call["path"])
         _require(label, "policy_source")
-        results.add(label)
+        # A pending or rejected proposal can itself confirm that a
+        # project path and version exist. Protect its metadata immediately.
+        if project := rules.document_projects.get(call["path"]):
+            labels.add(project)
+        results.update(rules.document_labels(call["path"]))
+        # Resolve both principals against the registered path before
+        # inspecting a particular revision or its retained classifications.
+        check_access()
         results.update(_memory_labels(db, call["path"], call["version"]))
-    _require(rules.eligible(subject, labels | results), "policy_access")
-    if reviewer:
-        person = rules.subject((run["tenant_id"], run["user_id"]), reviewer)
-        _require(
-            person and person.approve and rules.eligible(person, labels | results),
-            "policy_reviewer",
-        )
+    check_access()
     return {
         "authority": {
             "version": version,
@@ -1232,7 +1299,7 @@ class Store:
             labels = set()
             if rules:
                 _require(path in rules.documents, "policy_source")
-                labels = {rules.documents[path]} | rules.classify(content)
+                labels = rules.document_labels(path) | rules.classify([path, content])
                 actor = access.active.get()
                 if actor:
                     labels.add(rules.subject(actor.owner, actor.actor).initial)
@@ -1272,6 +1339,13 @@ class Store:
             ).fetchone()
             _require(row, "conflict")
             return row["version"]
+
+    def memory_index(self, owner, actor, page: MemoryPage):
+        with self._transaction("api", owner, snapshot=True) as db:
+            _, rules = authorization.current(db)
+            result, _ = _memory_page(db, rules, owner, actor, page)
+            _require(access.permitted(db, content=result), "policy_access")
+            return result
 
     def read_memory(self, owner: Owner, path: str) -> dict:
         with self._transaction("api", owner) as db:
@@ -1521,6 +1595,7 @@ class Store:
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
         partial_output: bool = False,
+        memory: MemoryPage | None = None,
         planning: bool = False,
         task: Assignment | None = None,
         eligible: frozenset[str] = frozenset(),
@@ -1566,6 +1641,14 @@ class Store:
             )
         else:
             _require(initial_files is None and git_source is None)
+        if memory is not None:
+            _require(
+                mode == "agent"
+                and recipient
+                and isinstance(memory, MemoryPage)
+                and not (task or channel or desktop_name or arrival or workstation)
+            )
+            request["memory"] = memory.model_dump()
         if partial_output:
             _require(
                 partial_output is True
@@ -1738,7 +1821,7 @@ class Store:
                 # A retry cannot assign an old run to a new recipient.
                 if "recipient" not in before:
                     request.pop("recipient", None)
-                for field in ("prerequisites", "branch_source", "summaries"):
+                for field in ("prerequisites", "branch_source", "summaries", "memory_index"):
                     if field in before:
                         request[field] = before[field]
                 # Replays use the original pin. Older uploads had no input pin.
@@ -1851,6 +1934,14 @@ class Store:
             if workspace:
                 initial = _snapshot(db, session_id, body=False)
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
+            if memory is not None:
+                version, rules = authorization.current(db)
+                _memory_lock(db, owner)
+                page, labels = _memory_page(db, rules, owner, recipient, memory)
+                request["memory_index"] = {"policy": version, **page}
+                authorization.remember(
+                    db, session_id, labels, {item["path"] for item in page["items"]}
+                )
             digest = _digest(request)
             if workspace:
                 previous = db.execute(
@@ -2636,6 +2727,7 @@ class Store:
                 "frame": bool(request.get("channel", {}).get("frame")),
                 "speech": bool(request.get("channel", {}).get("speech")),
                 "partial_output": request.get("partial_output", False),
+                "memory_index": request.get("memory_index"),
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -2770,6 +2862,17 @@ class Store:
                 frame = request.get("channel", {}).get("frame")
                 speech = request.get("channel", {}).get("speech")
                 actor = request.get("recipient")
+                if "memory_index" in request:
+                    stored = request["memory_index"]
+                    _require(stored["policy"] == version, "policy_changed")
+                    current, _ = _memory_page(
+                        db,
+                        rules,
+                        (run["tenant_id"], run["user_id"]),
+                        actor,
+                        MemoryPage.model_validate(request["memory"]),
+                    )
+                    _require(stored == {"policy": version, **current}, "memory_changed")
                 subject, labels, origins, permissions = authorization.context(
                     db, rules, run, actor, [request, messages]
                 )
@@ -3109,9 +3212,7 @@ class Store:
             elif call["name"] in desktop.TOOLS:
                 call = self._desktop_call(db, run, request, call)
                 effect = "observe_screen" if call["name"] == "desktop_observe" else "control_screen"
-            elif document:
-                _require(_document(db, call["path"])["version"] == call["version"], "conflict")
-            else:
+            elif not document:
                 call, _, _ = self._workspace_target(db, run, call)
                 effect = {
                     "workspace_patch": "edit",
@@ -3122,6 +3223,9 @@ class Store:
                     "workspace_upload": "prepare_upload",
                     "workspace_interact": "interact",
                 }.get(call["name"], "read")
+            authority = _tool_authority(db, run, call)
+            if document:
+                _require(_document(db, call["path"])["version"] == call["version"], "conflict")
             row = db.execute(
                 """INSERT INTO approvals(run_id, session_id, tenant_id, user_id, digest, expires_at)
                    VALUES (%s,%s,%s,%s,%s,clock_timestamp()+%s * interval '1 second')
@@ -3139,7 +3243,7 @@ class Store:
             # Usage and attempts sit outside the call, so the digest does not cover them.
             data = {
                 **row,
-                **_tool_authority(db, run, call),
+                **authority,
                 "call": call,
                 "step": step,
                 "effect": effect,
@@ -3271,7 +3375,7 @@ class Store:
                 _require(set(args) == {"path", "version"}, "invalid_arguments")
                 _duration(args["version"])
                 _require(_document(db, old["path"])["version"] == old["version"], "conflict")
-                _require(_document(db, args["path"])["version"] == args["version"], "conflict")
+                _path(args["path"])
                 call.update(args)
             else:
                 _require(
@@ -3292,6 +3396,8 @@ class Store:
                 _require(editor and editor.approve, "policy_reviewer")
                 authorization.remember(db, run["session_id"], {editor.initial})
             authority = _tool_authority(db, run, call, prior=current, reviewer=by)
+            if old["name"] == "read_document":
+                _require(_document(db, args["path"])["version"] == args["version"], "conflict")
             if authority:
                 authorization.remember(db, run["session_id"], set(authority["authority"]["labels"]))
             db.execute("SET LOCAL ROLE polyagent_approver")

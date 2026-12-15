@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS events (
 -- A legacy request has no ordinal and represents step one.
 CREATE UNIQUE INDEX IF NOT EXISTS run_event ON events (run_id, kind)
     WHERE kind IN ('run.queued','run.succeeded','run.failed','run.cancelled');
+CREATE INDEX IF NOT EXISTS memory_index_pages ON events (session_id,seq)
+    WHERE kind='run.queued' AND data ? 'memory_index';
 CREATE INDEX IF NOT EXISTS memory_read_proposals ON events (session_id, seq)
     WHERE kind IN ('approval.requested','approval.revised')
       AND data#>>'{call,name}'='read_document';

@@ -88,6 +88,9 @@ class Rules(Record):
     legacy: Name
     workspace: Name
     documents: dict[str, Name]
+    document_projects: dict[str, Name] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     results: dict[Name, Name]
     markers: dict[Annotated[str, Field(min_length=1, max_length=256)], Name] = Field(
         default_factory=dict
@@ -104,6 +107,7 @@ class Rules(Record):
             self.workspace,
             *self.frames.values(),
             *self.documents.values(),
+            *self.document_projects.values(),
             *self.results.values(),
             *self.markers.values(),
         }
@@ -114,7 +118,12 @@ class Rules(Record):
             {(c.provider, c.account, c.room, c.device) for c in channels}
         ) != len(channels):
             raise ValueError("duplicate_channel")
+        if not self.document_projects.keys() <= self.documents.keys():
+            raise ValueError("unregistered_document")
+        projects = set(self.document_projects.values())
         for s in self.subjects:
+            if len(projects.intersection(s.access)) > 1:
+                raise ValueError("multiple_memory_projects")
             if s.capture and (
                 not s.channel
                 or s.channel.service
@@ -145,6 +154,12 @@ class Rules(Record):
             ):
                 raise ValueError("unknown_permission")
         return self
+
+    def document_labels(self, path):
+        labels = {self.documents.get(path, "!unknown")}
+        if path in self.document_projects:
+            labels.add(self.document_projects[path])
+        return labels
 
     def subject(self, owner, actor):
         return next(
@@ -211,6 +226,17 @@ def provenance(db, rules, session):
     row = db.execute("SELECT seq,handling,origins FROM sessions WHERE id=%s", (session,)).fetchone()
     labels = set(row["handling"] or [])
     sources = set(row["origins"])
+    if rules.document_projects:
+        # This includes proposals recorded before a path was assigned to a
+        # project. A historical rejection still contains the path and version.
+        for item in db.execute(
+            """SELECT DISTINCT data#>>'{call,path}' AS path FROM events
+                 WHERE session_id=%s AND kind IN ('approval.requested','approval.revised')
+                   AND data#>>'{call,name}'='read_document'""",
+            (session,),
+        ):
+            if item["path"] in rules.document_projects:
+                labels.add(rules.document_projects[item["path"]])
     if row["handling"] is None and row["seq"]:
         sources.add("@legacy")
     for source in sources:
@@ -221,9 +247,11 @@ def provenance(db, rules, session):
         elif source in ("@image", "@screen", "@audio", "@caption"):
             labels.add(rules.frames.get(source[1:], "!unknown"))
         else:
-            mapping = rules.documents if source.startswith("/") else rules.results
             # Outside the Name alphabet. Deny until an operator restores the source.
-            labels.add(mapping.get(source, "!unknown"))
+            if source.startswith("/"):
+                labels.update(rules.document_labels(source))
+            else:
+                labels.add(rules.results.get(source, "!unknown"))
     return labels, sources
 
 

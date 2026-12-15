@@ -139,6 +139,14 @@ runtime_request "$base/runs/$rid/events"
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
+### Choose a memory index
+
+Upgrade the API and workers together after migration. An index needs an installed policy. List each memory path under `documents` with its content class. For a project path add an entry such as `"document_projects":{"/memories/red-note.txt":"red"}`. Define `red` as a separate class with the permitted purposes, targets and tools. Add it to the project credential's access and to the corresponding reviewer. A subject can hold at most one project class. Assign separate credential IDs to different projects. Keep project classes and their paths stable. Each logical path belongs to one owner-wide namespace. Use distinct names for different projects. Paths outside this map remain personal to the owner and are subject to their own classification.
+
+1. Use `GET /memories` for personal documents or `GET /memories?project=red&limit=8` for a project page. The authenticated client receives paths and versions in ASCII order. Continue with the last returned `next` as the exclusive `after` parameter until null. The default is 16 items. The maximum is 32. Rescan after concurrent edits.
+2. For a regular agent request include `"memory":{"project":"red","limit":8}` next to `prompt`. Use `"memory":{}` for a personal page. Omit the field to send no index. The same options are available for a read-only plan. Assigned tasks use the prescribed reads. Channel, desktop and transfer requests do not accept the index.
+3. Check the recorded page under `memory_index` in the queued event. The index supplies hints. A body still requires its own approved read. A caller can request a separately referenced document outside the page under the same access checks. An idempotent replay returns the pinned submission. After `policy_changed` or `memory_changed`, refresh the page before requesting new work.
+
 ### Correct a document used in a conversation
 
 Migrate the database before upgrading the API and workers together. Use the current version for a replacement. Start a new request with a fresh idempotency key and name the corrected version. The affected session no longer supplies earlier turns automatically. Other sessions that read the same version also start fresh. The private event log remains available under its existing access checks.
