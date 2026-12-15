@@ -401,6 +401,53 @@ Each distinct argument vector needs its own grant and one place in the tool limi
 
 Check `checks` on the run. For each vector, compare the latest tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
 
+### Evaluate recorded tasks
+
+Use a trusted control host with a local API and a session owner's credential in `RUNTIME_REVIEW_TOKEN`. Keep the reference files and reports outside agent access. This command only reads the API. It works without a model, database login or KVM device on the control host.
+
+Before collecting runs, freeze a UTF-8 JSON array of 1 to 256 cases, including one entry per repetition. Reserve fresh tasks for qualification after changing the instructions, tools or sampling settings. Retain the exact file and its SHA-256 separately from the person collecting responses. For example, the following task requires both a document read and an exact answer.
+
+```json
+[
+  {
+    "request": {"mode":"agent", "recipient":"submit", "prompt":"Return the code in /memories/test.txt at version 1."},
+    "steps": [
+      {"tool":"read_document", "args":{"path":"/memories/test.txt","version":1}, "output":"C29"}
+    ],
+    "answer":"C29"
+  }
+]
+```
+
+Set `request` to the complete expected [submission record](#http-example) in `run.queued.data`. Use the submitting credential ID for `recipient`. Omit defaults such as a one-call limit and disabled questions. Include the image ID, input revision and digest returned or established at workspace setup as `workspace_image`, `input_revision` and `input_digest`. Use the same initial files for every candidate. Use one new session per attempt. The evaluator rejects prior turns, pauses, revisions, unplanned operations, edits and terminals. It accepts an empty step list for a task that requires no tool.
+
+List steps in order. Supply the exact arguments and the observed value you expect.
+
+| Tool | Arguments | Expected output |
+| --- | --- | --- |
+| `ask_user` | `{}` leaves the wording of a valid question open | Exact reply of the submitting user, also in the receipt |
+| `read_document` | `path`, `version` | Document contents |
+| `workspace_read` | `path`, `offset` | Text in this page. The evaluator checks the file digest and next offset against the exported revision. |
+| `run_command` | `argv` | Exact nonempty standard output, including trailing newlines. Requires dispatch of the expected input, normal exit with code zero and untruncated streams. Use [independent workspace checks](#independent-workspace-checks) for hidden fixtures and artifact comparisons. |
+
+For a rejection control, use `null` as both the last operation's output and the expected answer. Only an explicit rejection of that proposal can satisfy the control. An answer to a question cannot be rejected this way.
+
+Record the runtime and inference revisions, model, template, instructions, tools in order, sampling and isolation settings in a private environment file. Keep observed request hashes per attempt. Mark anything unobserved. Hash the exact bytes of that file and the frozen suite with `sha256sum`. Provide a second JSON file with these fields.
+
+- `suite_sha256` must match the suite bytes.
+- `environment_sha256` identifies the operator's declaration for this set of runs. Verify this separately against the actual deployment and request records.
+- `runs` is an array of canonical run UUID strings in case order. Put `null` in each missing slot. Keep every retry. Extra slots fail evaluation.
+
+Each input file has a 1 MiB limit. Provide at most 256 run slots. Use a fresh report path in a private directory.
+
+```sh
+polyagent-runtime evaluate "$SUITE_FILE" "$ATTEMPTS_FILE" "$NEW_REPORT" --port 8787
+```
+
+Check for a final summary and a zero exit before accepting all cases. Each JSON line goes to the terminal and an exclusively created owner-only file. The start record pins the suite, run assignments, declared environment and verifier. A malformed envelope, a changed suite digest or a write error invalidates the evaluation. Treat a partial file as incomplete. Preserve it and use another path to retry. Individual failures, duplicates, missing or inaccessible runs and unfinished tasks stay in the population. Compare results by case index across candidates using the same suite digest. A passing rejection control counts as a passed case. Count completed tasks separately.
+
+`choices` compares recorded proposals by position. For a question it checks argument structure and leaves wording to the reviewer. It excludes malformed model output rejected before a proposal. Inspect gateway evidence separately. `effects_match` requires a verified sequence of decisions and receipts. `answer_match` compares the recorded string exactly, including spaces, line breaks and Markdown. A missing answer has a null comparison. A run can fail after a verified operation. Inspect `status_match` separately. A null effect comparison means that evidence remains unresolved. Elapsed time covers the queue through the last event, including human waits. Preserve pending, unreported and reserved usage separately from reported tokens. Attach actual charges, infrastructure time, human judgments and any authorization to deploy separately. Neither file digest proves when the criteria were set or that the operator supplied every attempt.
+
 ### Independent workspace checks
 
 On the dedicated trusted control host, use `grade` to evaluate a terminal run separately from the agent. Set `RUNTIME_REVIEW_TOKEN` to a credential for the session owner. Set `RUNTIME_KVM_IMAGE` to the original reviewed image ID and `RUNTIME_KVM_GID` for the control host. Use only the trusted local API on IPv4 loopback, port 8787 by default. Do not give the token, suite, reports or control socket to the agent.

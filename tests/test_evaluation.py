@@ -1,0 +1,184 @@
+"""Known positives and negatives for the read-only evaluator."""
+
+import json
+from hashlib import sha256
+from types import SimpleNamespace
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from polyagent_runtime import evaluation as ev
+
+
+def command():
+    tree = {"a": "example"}
+    args = {"argv": ["program", "a"]}
+    image = "sha256:" + "e" * 64
+    key = ev._digest(tree)
+    digest = sha256(ev.payload(tree, args["argv"])).hexdigest()
+    request = {
+        "mode": "agent",
+        "prompt": "Run the program.",
+        "input_revision": 1,
+        "workspace_image": image,
+        "input_digest": key,
+    }
+    step = {"tool": "run_command", "args": args, "output": "ok\n"}
+    call = {
+        "name": "run_command",
+        "args": args,
+        "policy": ev.ws.POLICY,
+        "id": "a",
+        "version": 1,
+        "workspace_sha256": key,
+        "image": image,
+        "input_sha256": digest,
+    }
+    operation = {"step": 1, "digest": "bound", "call_id": "a", "approval_id": "b"}
+    result = {
+        "status": "exited",
+        "code": 0,
+        "image": image,
+        "input_sha256": digest,
+        "stdout": "ok\n",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+    }
+    events = [
+        ("run.queued", request),
+        (
+            "approval.requested",
+            {"step": 1, "call": call, "id": "b", "digest": "bound", "effect": "execute"},
+        ),
+        ("approval.granted", {"id": "b", "digest": "bound"}),
+        ("tool.started", {**operation, "input_sha256": digest}),
+        ("tool.completed", {**operation, "result": {"version": 1, "command": result}}),
+        ("run.succeeded", {"result": "ok"}),
+    ]
+    return tree, {"request": request, "steps": [step], "answer": "ok"}, events
+
+
+@pytest.mark.parametrize(
+    "fault,verdict",
+    [
+        (None, "passed"),
+        ("duplicate", "unverified_effects"),
+        ("reordered", "unverified_effects"),
+        ("dispatch", "unverified_effects"),
+        ("truncated", "unverified_effects"),
+        ("changed", "wrong_proposals"),
+        ("args", "wrong_proposals"),
+        ("decision", "unverified_effects"),
+        ("cursor", "verifier_error"),
+        ("another_run", "verifier_error"),
+        ("previous_turn", "reused_session"),
+        ("wrong_request", "wrong_request"),
+        ("unreleased", "unresolved"),
+    ],
+)
+def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
+    tree, task, events = command()
+    rid = str(uuid4())
+    args = SimpleNamespace(
+        suite=tmp_path / "cases",
+        attempts=tmp_path / "attempts",
+        report=tmp_path / "results",
+        port=8787,
+    )
+    args.suite.write_text(json.dumps([task]))
+    args.attempts.write_text(
+        json.dumps(
+            {
+                "suite_sha256": sha256(args.suite.read_bytes()).hexdigest(),
+                "environment_sha256": "b" * 64,
+                "runs": [rid],
+            }
+        )
+    )
+    if fault == "duplicate":
+        events.insert(-1, events[-2])
+    elif fault == "dispatch":
+        events[3][1]["input_sha256"] = "wrong"
+    elif fault == "reordered":
+        events[2], events[3] = events[3], events[2]
+    elif fault == "truncated":
+        events[4][1]["result"]["command"]["stdout_truncated"] = True
+    elif fault == "changed":
+        events[1][1]["call"]["name"] = "open_terminal"
+    elif fault == "args":
+        events[1][1]["call"]["args"]["argv"] = ["other"]
+    elif fault == "decision":
+        events[2][1]["digest"] = "displaced"
+    elif fault == "wrong_request":
+        events[0][1]["prompt"] += " "
+    base = f"http://127.0.0.1:8787/runs/{rid}"
+
+    def respond(request):
+        assert request.method == "GET" and request.headers["authorization"] == "Bearer private"
+        if str(request.url) == base:
+            return httpx.Response(
+                200,
+                json={
+                    "id": rid,
+                    "session_id": "s",
+                    "result": "ok",
+                    "status": "succeeded",
+                    "model_usage": {},
+                    "guest_allocated": fault == "unreleased",
+                    "unconfirmed_command": None,
+                },
+            )
+        if str(request.url) == base + "/workspace":
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": rid,
+                    "session_id": "s",
+                    "run_status": "succeeded",
+                    "model_usage": {},
+                    "image": task["request"]["workspace_image"],
+                    "version": 1,
+                    "digest": ev._digest(tree),
+                    "files": tree,
+                },
+            )
+        assert str(request.url) == base + "/events"
+        content = ""
+        for i, (kind, data) in enumerate(events, 1):
+            seq = i + int(fault == "previous_turn" or (fault == "cursor" and i > 2))
+            event = {
+                "seq": seq,
+                "id": str(uuid4()),
+                "kind": kind,
+                "schema_version": 1,
+                "session_id": "s",
+                "run_id": "other" if fault == "another_run" else rid,
+                "created_at": "2026-01-01 00:00:00+00",
+                "data": data,
+            }
+            content += f"id: {seq}\nevent: {kind}\ndata: {json.dumps(event)}\n\n"
+        return httpx.Response(200, text=content)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(**kw, transport=httpx.MockTransport(respond))
+    )
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: get_export(url, kw))
+
+    def get_export(url, kw):
+        with client(
+            transport=httpx.MockTransport(respond), trust_env=kw.pop("trust_env")
+        ) as control:
+            return control.get(url, **kw)
+
+    assert ev.evaluate(args, "private") == int(fault is not None)
+    row = json.loads(args.report.read_text().splitlines()[1])
+    assert row["verdict"] == verdict
+    if fault == "args":
+        assert row["choices"] == {
+            "proposed": 1,
+            "expected": 1,
+            "tools_matched": 1,
+            "arguments_matched": 0,
+        }

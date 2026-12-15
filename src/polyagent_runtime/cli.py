@@ -13,6 +13,7 @@ import uvicorn
 from pydantic import TypeAdapter
 
 from .api import Principal, create_app, unique_fields
+from .evaluation import evaluate
 from .executor import Executor
 from .gateway import Gateway, GatewayError
 from .git_snapshot import SnapshotError, prepare
@@ -64,11 +65,22 @@ def main():
     verify.add_argument("report")
     verify.add_argument("--port", type=int, default=8787)
     verify.add_argument("--approve", action="append")
+    compare = commands.add_parser("evaluate", help="Compare fixed tasks with recorded runs")
+    compare.add_argument("suite")
+    compare.add_argument("attempts")
+    compare.add_argument("report")
+    compare.add_argument("--port", type=int, default=8787)
     serving = commands.add_parser("serve")
     serving.add_argument("--host", default="127.0.0.1")
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
+
+    if args.action == "evaluate":
+        try:
+            raise SystemExit(evaluate(args, required("RUNTIME_REVIEW_TOKEN")))
+        except (OSError, ValueError, TypeError, RecursionError, httpx.HTTPError):
+            raise SystemExit("Evaluation failed. Check the suite, attempts and report.") from None
 
     if args.action == "grade":
         try:

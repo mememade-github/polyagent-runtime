@@ -1,0 +1,338 @@
+"""Compare a fixed population of tasks to owner-visible evidence, without dispatch."""
+
+import json
+import os
+import sys
+from collections import Counter
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+
+import httpx
+from pydantic import Field
+
+from . import workspace as ws
+from .api import unique_fields
+from .executor import ExecutionError, payload
+from .grading import _emit, _resolve
+from .harness import POLICY, Read
+from .storage import MAX_TOOL_CALLS, QUESTION_POLICY, Question, _digest
+
+
+class Step(ws.Arguments):
+    tool: Literal["ask_user", "read_document", "workspace_read", "run_command"]
+    args: dict
+    output: str | None
+
+
+class Task(ws.Arguments):
+    request: dict
+    steps: list[Step] = Field(max_length=MAX_TOOL_CALLS)
+    answer: str | None
+
+    def validate_plan(self):
+        _require(
+            self.request.get("mode") in ("local", "demo", "agent") and self.request.get("prompt")
+        )
+        _require(len(self.steps) <= self.request.get("max_tool_calls", 1))
+        for i, step in enumerate(self.steps):
+            if step.tool == "ask_user":
+                _require(self.request.get("allow_questions") is True)
+                _require(step.args == {} and step.output is not None)
+            elif step.tool == "read_document":
+                Read.model_validate(step.args)
+            else:
+                ws.TOOLS[step.tool].model_validate(step.args)
+                _require("workspace_image" in self.request)
+            if step.output is None:
+                _require(i == len(self.steps) - 1)
+        _require((self.answer is None) == bool(self.steps and self.steps[-1].output is None))
+
+
+class Attempts(ws.Arguments):
+    suite_sha256: str
+    environment_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    runs: list[str | None] = Field(max_length=256)
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError("Invalid evidence or plan")
+
+
+def _load(path):
+    with open(path, "rb") as file:
+        raw = file.read(1048577)
+    _require(len(raw) <= 1048576)
+    return json.loads(raw.decode(), object_pairs_hook=unique_fields), sha256(raw).hexdigest()
+
+
+def _history(client, run):
+    response = client.get(f"/runs/{run['id']}/events").raise_for_status()
+    events = []
+    ids = set()
+    for block in response.text.removesuffix("\n\n").split("\n\n"):
+        cursor, kind, line = block.split("\n")
+        _require(line.startswith("data: "))
+        event = json.loads(line[6:], object_pairs_hook=unique_fields)
+        _require(
+            cursor == f"id: {event['seq']}"
+            and kind == f"event: {event['kind']}"
+            and (not events or event["seq"] == events[-1]["seq"] + 1)
+            and event["run_id"] == run["id"]
+            and event["session_id"] == run["session_id"]
+            and event["schema_version"] == 1
+            and event["id"] not in ids
+        )
+        ids.add(event["id"])
+        events.append(event)
+    return events
+
+
+def _take(stream, kind):
+    event = next(stream)
+    _require(event["kind"] == kind)
+    return event["data"]
+
+
+def _choices(events, steps):
+    proposals = [
+        event["data"]["call"]
+        for event in events
+        if event["kind"] in ("approval.requested", "input.requested")
+    ]
+    names = arguments = 0
+    for call, step in zip(proposals, steps):
+        if step.tool == call["name"]:
+            names += 1
+            if step.tool == "ask_user":
+                Question.model_validate(call["args"])
+                arguments += 1
+            else:
+                actual = (
+                    {"path": call["path"], "version": call["version"]}
+                    if step.tool == "read_document"
+                    else call["args"]
+                )
+                arguments += _digest(actual) == _digest(step.args)
+    return {
+        "expected": len(steps),
+        "proposed": len(proposals),
+        "tools_matched": names,
+        "arguments_matched": arguments,
+    }
+
+
+def _step(stream, index, step, request, files, seen):
+    question = step.tool == "ask_user"
+    proposal = _take(stream, "input.requested" if question else "approval.requested")
+    call = proposal["call"]
+    ref = proposal["id"], proposal["digest"]
+    _require(proposal["step"] == index and call["name"] == step.tool)
+    for field, value in zip(("approval", "digest", "call"), (*ref, call["id"]), strict=True):
+        _require(value and (field, value) not in seen)
+        seen.add((field, value))
+    if question:
+        _require(call["policy"] == QUESTION_POLICY and proposal["effect"] == "input")
+    elif step.tool == "read_document":
+        _require(call["policy"] == POLICY and proposal["effect"] == "read")
+    else:
+        _require(
+            call["policy"] == ws.POLICY
+            and proposal["effect"] == ("execute" if step.tool == "run_command" else "read")
+            and call["image"] == request["workspace_image"]
+            and call["version"] == request["input_revision"]
+            and call["workspace_sha256"] == request["input_digest"]
+        )
+        if step.tool == "run_command":
+            digest = sha256(payload(files, step.args["argv"])).hexdigest()
+            _require(call["input_sha256"] == digest)
+    rejected = step.output is None
+    decision = _take(
+        stream,
+        "input.answered" if question else "approval.rejected" if rejected else "approval.granted",
+    )
+    _require((decision["id"], decision["digest"]) == ref)
+    if rejected:
+        return
+    if question:
+        _require(decision["by"] == request["recipient"] and decision["text"] == step.output)
+
+    def receipt(kind):
+        data = _take(stream, kind)
+        _require(
+            (data["approval_id"], data["digest"]) == ref
+            and data["step"] == index
+            and data["call_id"] == call["id"]
+        )
+        return data
+
+    if step.tool == "run_command":
+        _require(receipt("tool.started")["input_sha256"] == digest)
+    result = receipt("tool.completed")["result"]
+    _require(result["version"] == call["version"])
+    if step.tool == "run_command":
+        command = result["command"]
+        _require(
+            command["image"] == call["image"]
+            and command["input_sha256"] == digest
+            and ws.assess(sha256(step.output.encode()).hexdigest(), command) == "passed"
+        )
+    elif step.tool == "workspace_read":
+        observed = ws.observe(files, step.tool, step.args)
+        _require(
+            observed["text"] == step.output and all(result[k] == v for k, v in observed.items())
+        )
+    else:
+        _require(result["content"] == step.output)
+
+
+def _compare(client, port, token, row, task):
+    rid = row["run_id"]
+    run = client.get(f"/runs/{rid}").raise_for_status().json()
+    _require(run["id"] == rid)
+    status = run["status"]
+    row.update(status=status, model_usage=run["model_usage"])
+    if status not in ("succeeded", "failed", "cancelled"):
+        return "unfinished"
+    events = _history(client, run)
+    if events[0]["seq"] != 1:
+        return "reused_session"
+    start, end = (datetime.fromisoformat(e["created_at"]) for e in (events[0], events[-1]))
+    row.update(
+        elapsed_ms=round(1000 * (end - start).total_seconds()), events_sha256=_digest(events)
+    )
+    row["request_match"] = events[0]["kind"] == "run.queued" and _digest(
+        events[0]["data"]
+    ) == _digest(task.request)
+    terminal = events[-1]
+    _require(
+        terminal["kind"]
+        in {
+            "succeeded": ("run.succeeded",),
+            "failed": ("run.failed",),
+            "cancelled": ("run.cancelled", "approval.expired", "approval.rejected"),
+        }[status]
+    )
+    expected = "succeeded" if task.answer is not None else "cancelled"
+    row["status_match"] = status == expected
+    row["answer_match"] = None
+    if terminal["kind"] == "run.succeeded":
+        _require(isinstance(run["result"], str) and run["result"] == terminal["data"]["result"])
+        if task.answer is not None:
+            row["answer_match"] = run["result"] == task.answer
+    row["choices"] = _choices(events, task.steps)
+    row["effects_match"] = None
+    if run["guest_allocated"] or run["unconfirmed_command"]:
+        return "unresolved"
+    if row["choices"]["arguments_matched"] != len(task.steps) or row["choices"]["proposed"] != len(
+        task.steps
+    ):
+        row["effects_match"] = False
+        return "wrong_proposals"
+    files = None
+    if "workspace_image" in task.request:
+        target = _resolve(rid, port, token)
+        _require(target["session_id"] == run["session_id"] and target["run_status"] == status)
+        _require(
+            target["digest"] == task.request["input_digest"]
+            and target["version"] == task.request["input_revision"]
+            and target["image"] == task.request["workspace_image"]
+        )
+        files = target["files"]
+    # Rejection is itself a decision. Other terminal events may follow
+    # a complete sequence of effects, even if the final model response failed.
+    end_index = len(events) if terminal["kind"] == "approval.rejected" else len(events) - 1
+    stream = (event for event in events[1:end_index] if event["kind"] != "run.claimed")
+    seen = set()
+    try:
+        for index, step in enumerate(task.steps, 1):
+            _step(stream, index, step, task.request, files, seen)
+        _require(next(stream, None) is None)
+        _require(task.answer is not None or terminal["kind"] == "approval.rejected")
+    except (StopIteration, ValueError):
+        row["effects_match"] = False
+        return "unverified_effects"
+    row["effects_match"] = True
+    if not row["request_match"]:
+        return "wrong_request"
+    if not row["status_match"]:
+        return "wrong_status"
+    return "wrong_answer" if row["answer_match"] is False else "passed"
+
+
+def evaluate(args, token):
+    suite, digest = _load(args.suite)
+    raw, attempts = _load(args.attempts)
+    bindings = Attempts.model_validate(raw)
+    _require(isinstance(suite, list) and 0 < len(suite) <= 256 and digest == bindings.suite_sha256)
+    _require(0 < args.port <= 65535)
+    counts = Counter(bindings.runs)
+    total = max(len(suite), len(bindings.runs))
+    passed = 0
+    code = [
+        Path(__file__).with_name(f"{name}.py").read_text()
+        for name in ("evaluation", "grading", "workspace", "executor", "storage", "harness", "api")
+    ]
+    fd = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with (
+        os.fdopen(fd, "w") as handle,
+        httpx.Client(
+            base_url=f"http://127.0.0.1:{args.port}",
+            trust_env=False,
+            follow_redirects=False,
+            headers={"Authorization": "Bearer " + token},
+            timeout=10,
+        ) as client,
+    ):
+        _emit(
+            handle,
+            {
+                "event": "start",
+                "suite_sha256": digest,
+                "attempts_sha256": attempts,
+                "declared_environment_sha256": bindings.environment_sha256,
+                "verifier_sha256": _digest([code, sys.version]),
+                "planned": len(suite),
+                "total": total,
+            },
+        )
+        for i in range(total):
+            row = {"event": "result", "case": i}
+            rid = bindings.runs[i] if i < len(bindings.runs) else None
+            verdict = "collection_error"
+            try:
+                if i >= len(suite):
+                    verdict = "unexpected_attempt"
+                else:
+                    task = Task.model_validate(suite[i])
+                    task.validate_plan()
+                    if rid is None:
+                        verdict = "missing"
+                    elif str(UUID(rid)) == rid:
+                        row["run_id"] = rid
+                        verdict = (
+                            "duplicate"
+                            if counts[rid] > 1
+                            else _compare(client, args.port, token, row, task)
+                        )
+            except httpx.HTTPError:
+                verdict = "unavailable"
+            except (
+                KeyError,
+                IndexError,
+                AttributeError,
+                TypeError,
+                ValueError,
+                OverflowError,
+                ExecutionError,
+                RecursionError,
+            ):
+                if "run_id" in row:
+                    verdict = "verifier_error"
+            passed += verdict == "passed"
+            _emit(handle, {**row, "verdict": verdict})
+        _emit(handle, {"event": "summary", "total": total, "passed": passed})
+    return 0 if total == passed else 1

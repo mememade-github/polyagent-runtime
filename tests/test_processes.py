@@ -850,3 +850,139 @@ def test_pause_during_proposal_and_answer_never_repeats_requests(store, processe
             assert events.count("run.paused") == events.count("run.resumed") == 2
         finally:
             leave(store, owner, run)
+
+
+def test_fixed_task_population_includes_guesses_rejections_and_missing_runs(
+    store, processes, tmp_path
+):
+    from hashlib import sha256
+
+    from fake_inference import STRICT_REJECTED
+
+    from polyagent_runtime.gateway import Gateway
+    from polyagent_runtime.runner import Worker
+
+    token = token_urlsafe(32)
+    owner = uuid4().hex, "reader"
+    identity = {"tenant": owner[0], "user": owner[1], "token": token, "id": "reader"}
+    path = "/memories/score.txt"
+    store.put_memory(owner, path, DOC, 0)
+    request = {"mode": "agent", "prompt": "Return the note at version one."}
+    step = {"tool": "read_document", "args": {"path": path, "version": 1}, "output": DOC}
+    task = {"request": request, "steps": [step], "answer": DOC}
+    denial = {**task, "steps": [{**step, "output": None}], "answer": None}
+    suite, bindings, report = [tmp_path / n for n in ("suite", "runs", "report")]
+    suite.write_text(
+        json.dumps([task, task, task, denial, denial, task, task, task, task, task, task])
+    )
+    digest = sha256(suite.read_bytes()).hexdigest()
+    replies = [
+        text(DOC),
+        tool_call(call(path)),
+        text("`" + DOC + "`"),
+        tool_call(call(path)),
+        tool_call(call(path), usage=USAGE),
+        text(DOC, usage=USAGE),
+        tool_call(call(path)),
+        STRICT_REJECTED,
+    ]
+    runs = []
+    with FakeInference(KEY, MODEL, replies) as fake:
+        worker = Worker(store, Gateway(fake.url, MODEL, KEY), "agent")
+
+        def submit():
+            run = store.enqueue(
+                owner, store.create_session(owner), "trial", request["prompt"], "agent"
+            )
+            runs.append(run)
+            return run
+
+        submit()
+        assert worker.once()
+        run = submit()
+        assert worker.once()
+        approve(store, owner, run)
+        assert worker.once()
+        runs.append(None)
+        run = submit()
+        assert worker.once()
+        proposal = store.get_run(owner, run)["approval"]
+        store.decide(owner, proposal["id"], proposal["digest"], False, "approver")
+        store.cancel(owner, submit())
+        other = str(uuid4())
+        runs.extend([other, other, str(uuid4())])
+        run = submit()
+        assert worker.once()
+        approve(store, owner, run)
+        assert worker.once()
+        run = submit()
+        assert worker.once()
+        approve(store, owner, run)
+        assert worker.once()
+        assert kinds(store, owner, run)[-2:] == ["tool.completed", "run.failed"]
+        pending = submit()
+        bindings.write_text(
+            json.dumps({"suite_sha256": digest, "environment_sha256": "a" * 64, "runs": runs})
+        )
+        port = str(free_port())
+        env = environment(store, fake, RUNTIME_IDENTITIES=json.dumps([identity]))
+        server = start(processes, env, "serve", "--external-worker", "--port", port)
+
+        def live():
+            assert server.poll() is None
+            try:
+                return httpx.get(f"http://127.0.0.1:{port}/health/live").status_code == 200
+            except httpx.TransportError:
+                return False
+
+        until(live, "evaluation API")
+
+        def compare(target):
+            process = start(
+                processes,
+                {**os.environ, "RUNTIME_REVIEW_TOKEN": token},
+                "evaluate",
+                str(suite),
+                str(bindings),
+                str(target),
+                "--port",
+                port,
+            )
+            out, err = process.communicate(timeout=45)
+            assert process.returncode == 1 and token not in out + err and DOC not in out + err
+            return out, err
+
+        try:
+            out, err = compare(report)
+            assert not err and report.read_text() == out and report.stat().st_mode & 0o777 == 0o600
+            data = list(map(json.loads, out.splitlines()))
+            assert data[0]["suite_sha256"] == digest and data[0]["planned"] == 11
+            rows = data[1:-1]
+            assert [row["verdict"] for row in rows] == [
+                "wrong_proposals",
+                "wrong_answer",
+                "missing",
+                "passed",
+                "wrong_proposals",
+                "duplicate",
+                "duplicate",
+                "unavailable",
+                "passed",
+                "wrong_status",
+                "unfinished",
+            ]
+            assert rows[0]["answer_match"] and not rows[0]["effects_match"]
+            assert rows[0]["choices"]["proposed"] == 0 and rows[0]["choices"]["expected"] == 1
+            assert rows[1]["choices"]["arguments_matched"] == 1
+            assert rows[1]["effects_match"] and not rows[1]["answer_match"]
+            assert rows[3]["status"] == rows[4]["status"] == "cancelled"
+            assert rows[8]["model_usage"]["reported_tokens"] == 70 and rows[8]["elapsed_ms"] >= 0
+            assert rows[9]["status"] == "failed" and rows[9]["effects_match"]
+            assert rows[9]["answer_match"] is None and not rows[9]["status_match"]
+            assert data[-1] == {"event": "summary", "total": 11, "passed": 2}
+            assert compare(report)[1] and report.read_text() == out
+            suite.write_text(suite.read_text() + " ")
+            assert compare(tmp_path / "other")[1] and not (tmp_path / "other").exists()
+            assert len(fake.requests) == 8 and store.get_run(owner, pending)["status"] == "queued"
+        finally:
+            leave(store, owner, pending)
