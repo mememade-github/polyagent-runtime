@@ -17,7 +17,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
-from . import access, channels, memory, sharing
+from . import access, channels, memory, procedures, sharing
 from .artifacts import Grant
 from .authorization import Channel
 from .continuity import Continuity
@@ -414,6 +414,29 @@ def create_app(
         return store.put_workspace(
             caller.owner, str(session_id), body.files, body.if_version, body.git_source
         )
+
+    @app.post("/runs/{run_id}/procedures", status_code=201)
+    def propose_procedure(run_id: UUID, body: procedures.Proposal, caller: Caller):
+        return procedures.propose(store, caller, str(run_id), body)
+
+    @app.get("/procedures/{revision}")
+    def inspect_procedure(revision: str, caller: Caller):
+        return procedures.inspect(store, caller, revision)
+
+    @app.post("/procedures/{revision}/review", status_code=204)
+    def publish_procedure(revision: str, body: procedures.Decision, caller: Caller):
+        procedures.decide(store, caller, revision, body)
+
+    @app.post("/procedures/{revision}/runs", status_code=202)
+    def start_procedure(
+        revision: str,
+        body: procedures.Execution,
+        caller: Caller,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ):
+        if mode != "agent":
+            raise HTTPException(409, "mode_mismatch")
+        return procedures.start(store, caller, revision, body, idempotency_key)
 
     @app.post("/runs/{run_id}/memory-changes", status_code=201)
     def propose_memory(run_id: UUID, body: memory.Change, caller: Caller):

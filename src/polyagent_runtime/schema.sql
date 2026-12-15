@@ -546,6 +546,45 @@ ALTER TABLE memories ADD COLUMN IF NOT EXISTS author text;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS change_id text;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS sources text[] NOT NULL DEFAULT '{}';
 
+CREATE TABLE IF NOT EXISTS procedures (
+    id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    author text NOT NULL,
+    name text NOT NULL,
+    revision bigint NOT NULL CHECK (revision > 0),
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    body jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (tenant_id,user_id,author,name,revision),
+    UNIQUE (id,tenant_id,user_id),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS procedure_trials (
+    procedure_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    run_id text NOT NULL UNIQUE,
+    session_id text NOT NULL,
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id),
+    FOREIGN KEY (procedure_id,tenant_id,user_id) REFERENCES procedures(id,tenant_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS procedure_reviews (
+    procedure_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    reviewer text NOT NULL,
+    digest text NOT NULL,
+    approved boolean NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (procedure_id,tenant_id,user_id) REFERENCES procedures(id,tenant_id,user_id)
+);
+
 CREATE TABLE IF NOT EXISTS memory_changes (
     id text PRIMARY KEY,
     tenant_id text NOT NULL,
@@ -670,7 +709,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories','procedures','procedure_trials','procedure_reviews','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -822,7 +861,9 @@ GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revis
     TO polyagent_approver;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS handling text[] NOT NULL DEFAULT '{}';
-GRANT SELECT,INSERT ON memory_changes TO polyagent_api;
+GRANT SELECT,INSERT ON procedures,procedure_trials,memory_changes TO polyagent_api;
+GRANT SELECT ON procedure_reviews TO polyagent_api;
+GRANT INSERT ON procedure_reviews TO polyagent_approver;
 GRANT SELECT ON memory_decisions TO polyagent_api,polyagent_worker;
 GRANT INSERT ON memory_decisions TO polyagent_approver;
 GRANT SELECT(path, version, tenant_id, user_id, handling, retired) ON memories TO polyagent_approver;

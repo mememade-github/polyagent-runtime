@@ -457,7 +457,7 @@ def invoke(
             if not model._agent or image:
                 raise GatewayError("invalid_route")
             model._definitions = DESKTOP_TOOLS if approved else [DESKTOP_TOOLS[0]]
-        if job.get("task"):
+        if job.get("task") or job.get("procedure"):
             model._definitions = [
                 t
                 for t in model._definitions

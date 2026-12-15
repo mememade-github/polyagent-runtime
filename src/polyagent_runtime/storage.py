@@ -250,6 +250,8 @@ def _sent_history(db, run, messages):
 
 
 def _check_context_version(request, version):
+    if pin := request.get("procedure"):
+        _require(pin["policy"] == version, "policy_changed")
     if "mcp" in request:
         _require(request.get("mcp_policy") == version, "policy_changed")
     if guide := request.get("workspace_guide"):
@@ -301,11 +303,15 @@ def _stale_history(db, session):
                 JOIN memory_decisions d ON d.withdrawn=e.id
              WHERE s.id=%s AND e.seq>s.history_after
            UNION ALL
+           SELECT 1 FROM sessions s JOIN events q ON s.id=q.session_id
+                JOIN memory_decisions d ON (q.data#>'{procedure,outcomes}') ? d.withdrawn
+             WHERE s.id=%s AND q.seq>s.history_after AND q.kind='run.queued'
+           UNION ALL
            SELECT 1 FROM sessions s JOIN events q ON s.id=q.session_id JOIN events a ON a.run_id=q.run_id
             WHERE s.id=%s AND q.seq>s.history_after AND q.kind='run.queued' AND a.kind='run.succeeded'
               AND q.data ? 'context_plan' AND (q.data->>'continuity_version')::bigint IS DISTINCT FROM %s
             LIMIT 1""",
-        (session, session, list(unavailable), session, session, version),
+        (session, session, list(unavailable), session, session, session, version),
     ).fetchone()
 
 
@@ -1039,9 +1045,49 @@ def _release(db, run, status):
     )
 
 
+def _procedure_sources(db, owner, outcomes, reads):
+    # Source sessions can clear their history. Follow the immutable terminal
+    # event IDs and pinned document versions independently of that cursor.
+    _memory_lock(db, owner)
+    unavailable = authorization.unavailable(db, authorization.current(db)[1])
+    _require(
+        not db.execute(
+            "SELECT 1 FROM memory_decisions WHERE withdrawn=ANY(%s)", (outcomes,)
+        ).fetchone(),
+        "memory_changed",
+    )
+    for ref in reads:
+        _require(
+            ref["path"] not in unavailable and _latest_version(db, ref["path"]) == ref["version"],
+            "memory_changed",
+        )
+
+
+def _procedure_scope(db, run, request):
+    if pin := request.get("procedure"):
+        _check_context_version(request, authorization.current(db)[0])
+        _procedure_sources(
+            db,
+            (run["tenant_id"], run["user_id"]),
+            pin["outcomes"],
+            request.get("required_reads", []),
+        )
+
+
 def _task_scope(db, run, request, call):
     """Validate against the operator's pinned operations, including on revision and replay."""
     _require(("desktop" in request) == (call["name"] in desktop.TOOLS), "outside_task")
+    if pin := request.get("procedure"):
+        _procedure_scope(db, run, request)
+        prior = _completed(db, run)
+        position = next(
+            (i for i, (c, _, _) in enumerate(prior) if c["id"] == call["id"]), len(prior)
+        )
+        _require(
+            position < len(pin["steps"])
+            and pin["steps"][position] == {"tool": call["name"], "args": _arguments(call)},
+            "outside_task",
+        )
     if "task" not in request:
         return
     if call["name"] == "read_document":
@@ -1345,6 +1391,9 @@ class Store:
                     )
                 if role == "api":
                     db.execute("SELECT proposal FROM memory_changes LIMIT 0")
+                    db.execute(
+                        "SELECT p.body,t.run_id,r.digest FROM procedures p, procedure_trials t, procedure_reviews r LIMIT 0"
+                    )
                     db.execute("SELECT session_id, cursor, receipt FROM station_transfers LIMIT 0")
                     db.execute(
                         "SELECT scope,digest,expires_at,revoked_at FROM result_shares LIMIT 0"
@@ -1370,6 +1419,9 @@ class Store:
                           AND to_regclass('polyagent.plan_members') IS NOT NULL
                           AND to_regclass('polyagent.submitted_request') IS NOT NULL
                           AND to_regclass('polyagent.assigned_label') IS NOT NULL
+                          AND (current_user<>'polyagent_api' OR
+                            (has_table_privilege('procedures','INSERT') AND has_table_privilege('procedure_trials','INSERT')))
+                          AND (current_user<>'polyagent_approver' OR has_table_privilege('procedure_reviews','INSERT'))
                           AND (current_user<>'polyagent_worker' OR
                                has_column_privilege('runs','followup','UPDATE'))
                           AND (current_user='polyagent_api' OR
@@ -1954,6 +2006,7 @@ class Store:
         mcp: str | None = None,
         mcp_roots: mcp_client.Roots | None = None,
         mcp_sampling: str | None = None,
+        procedure: dict | None = None,
         partial_output: bool = False,
         memory: MemoryPage | None = None,
         checkpoint: continuity.Continuity | None = None,
@@ -2011,6 +2064,11 @@ class Store:
                 "policy_tool",
             )
             request["mcp"] = mcp
+        if procedure is not None:
+            _require(opening and mode == "agent" and admission is not None and not required_checks)
+            request["procedure"] = procedure
+            if procedure["checks"]:
+                request["required_checks"] = procedure["checks"]
         if mcp_sampling is not None:
             _require(
                 _text(mcp_sampling)
@@ -2461,6 +2519,10 @@ class Store:
                         session_id,
                         {rules.frames["audio"], rules.frames["caption"]},
                         {"@audio", "@caption"},
+                    )
+                if procedure:
+                    authorization.remember(
+                        db, session_id, set(procedure["handling"]), set(procedure["origins"])
                     )
                 if scheduled_labels:
                     authorization.remember(db, session_id, set(scheduled_labels))
@@ -3271,6 +3333,7 @@ class Store:
                 "workspace_image": run["workspace_image"],
                 "planning": request.get("planning", False),
                 "task": request.get("task"),
+                "procedure": request.get("procedure"),
                 "summaries": request.get("summaries"),
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
@@ -3420,6 +3483,7 @@ class Store:
                 request = _event(db, run, "run.queued")
                 if request.get("mcp"):
                     _check_context_version(request, version)
+                _procedure_scope(db, run, request)
                 if request.get("context_plan"):
                     boundary = db.execute(
                         "SELECT seq FROM events WHERE run_id=%s AND kind='run.queued'", (run_id,)
@@ -3480,6 +3544,9 @@ class Store:
                 authorization.remember(db, run["session_id"], labels, origins)
                 target = rules.resolve(destination)
                 permitted = names & permissions[1] if permissions else set()
+                if pin := request.get("procedure"):
+                    _require(target == pin["target"], "policy_destination")
+                    permitted.intersection_update(s["tool"] for s in pin["steps"])
                 if mcp_calls.NAME in permitted and not rules.permits_mcp(subject, labels, alias):
                     permitted.remove(mcp_calls.NAME)
                 guide = request.get("workspace_guide")
@@ -5533,6 +5600,7 @@ class Store:
         def dispatch(container, daemon):
             with self._leased(run_id, generation, boundary=True) as (db, run):
                 _require(_approved(db, run) == approved, "conflict")
+                _procedure_scope(db, run, _event(db, run, "run.queued"))
                 _tool_authority(db, run, call, prior=approved)
                 snapshot = _snapshot(db, run["session_id"], body=False)
                 _require(
@@ -5793,6 +5861,7 @@ class Store:
                     return
             answer = {"result": result, **tokens}
             request = _event(db, run, "run.queued")
+            _procedure_scope(db, run, request)
             if "workspace_guide" in request or "continuity_version" in request:
                 _check_context_version(request, authorization.current(db)[0])
             if request.get("planning"):

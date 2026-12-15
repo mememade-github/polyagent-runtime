@@ -95,6 +95,8 @@ def _dependencies(db, rules, version, event_id, labels, proposed):
             pending.extend(attempt["history_ids"])
         request = run["data"]
         _check_context_version(request, version)
+        if pin := request.get("procedure"):
+            pending.extend(pin["outcomes"])
         for key in request.get("summaries", {}):
             predecessor = request["prerequisites"][key]["run_id"]
             prior = db.execute(

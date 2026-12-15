@@ -144,6 +144,12 @@ Each branch spends from the same plan. When a worker proposes a tool it holds th
 
 A [plan control](REFERENCE.md#control-a-plan) takes the membership lock, locks active children by ID and locks the submitting session. It records the affected child IDs and a single `plan.controlled` event under the approval role in the same transaction as the child transitions. A pause of a running child is a request for a checkpoint. Resume validates every surviving checkpoint it owns before the transaction can commit. A cancellation fences further execution under the run locks. Guest releases can arrive later. Successful results and decisions already committed remain inspectable.
 
+### Reusable procedures
+
+A [procedure revision](REFERENCE.md#publish-a-reusable-procedure) binds an author's proposed instructions to the observed order of a successful run's required reads and checks, original inputs, usage, route, policy and event digests. The registry holds immutable revisions, trial bindings and approval decisions under the owner's row policy. A trial starts a fresh session on the same input. The reviewer authorizes a specific revision and terminal trial evidence. A later run selects that ID explicitly. Its prompt includes the new question and untrusted procedure text. The original tool scope, grades, image and limits remain fixed.
+
+The worker restricts the offered tools and checks the order and arguments at the operation boundary. Each grant is local to its call and run. The source and trial event IDs travel with the selected version so that a withdrawal can fence a queued operation even after a history reset. Derived memory follows the same sources. The server compares recorded outputs and tool receipts. The reviewer still has to judge whether the procedure is useful and the original criteria are sound.
+
 ### What a successful answer establishes
 
 The default success condition is an answer. A model can return the expected text without reading a document. For tasks that require specific reads, submit their paths and versions in [`required_reads`](REFERENCE.md#http-example). They are part of the idempotent request. The agent sees these references appended to the current question, and the normal context limit still applies. Each proposed read still needs a separate grant.
