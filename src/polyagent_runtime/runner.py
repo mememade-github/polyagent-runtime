@@ -63,9 +63,16 @@ class Worker:
 
     def once(self) -> bool:
         expired = self.store.expire_one(self.identity, self.mode)
+        cleaned = False
+        if self.executor:
+            try:
+                cleaned = self.store.reap_guest(self.executor)
+            except StorageError as exc:
+                # Leave the affected run fenced. Other sessions can still advance.
+                logger.error("Guest cleanup pending (%s)", exc)
         job = self.store.claim(self.identity, 120, self.mode)
         if not job:
-            return expired
+            return expired or cleaned
         run, generation = job["id"], job["generation"]
         usage = Usage()
 

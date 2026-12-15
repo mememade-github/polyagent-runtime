@@ -150,3 +150,26 @@ def test_guest_receives_exact_bytes_and_reports_a_signal(executor):
         {}, ["python", "-c", "import os,signal;os.kill(os.getpid(),signal.SIGTERM)"]
     )
     assert signal["status"] == "signalled" and signal["code"] == -15
+
+
+def test_changed_daemon_cannot_confirm_an_absent_container(monkeypatch):
+    from polyagent_runtime import executor as backend
+
+    identities = iter(["original", "replacement"])
+    monkeypatch.setattr(backend, "_daemon", lambda: next(identities))
+    monkeypatch.setattr(backend, "_present", lambda cid: "")
+    with pytest.raises(ExecutionError, match="wrong_executor_host"):
+        Executor("sha256:" + "a" * 64, 991).reclaim("c" * 64, "original")
+
+
+def test_reclaim_leaves_an_unlabelled_control_untouched(executor):
+    from polyagent_runtime import executor as backend
+
+    # This test owns the stopped control. No device, command input or boot.
+    cid = backend._docker("create", "--pull=never", "--network=none", "--read-only", executor.image)
+    try:
+        with pytest.raises(ExecutionError, match="wrong_container"):
+            executor.reclaim(cid, executor.daemon_id())
+        assert backend._present(cid) == cid
+    finally:
+        backend._docker("rm", cid)

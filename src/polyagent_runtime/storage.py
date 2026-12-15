@@ -343,6 +343,10 @@ class Store:
                     "SELECT s.seq, r.status, e.schema_version, a.digest, m.version "
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
+                if role == "api":
+                    db.execute("SELECT run_id, session_id, released_at FROM guests LIMIT 0")
+                elif role == "worker":
+                    db.execute("SELECT * FROM guests LIMIT 0")
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
@@ -362,6 +366,9 @@ class Store:
                                   AND has_column_privilege('runs','generation','UPDATE')
                                   AND has_column_privilege('runs','approval_until','UPDATE')
                                   AND has_column_privilege('runs','deadline','UPDATE')
+                                  AND has_table_privilege('guests','INSERT')
+                                  AND has_column_privilege('guests','released_at','UPDATE')
+                                  AND has_column_privilege('guests','last_check','UPDATE')
                                   AND has_table_privilege('model_attempts','INSERT')
                                   AND has_column_privilege('model_attempts','tokens','UPDATE')
                               ELSE true
@@ -520,6 +527,12 @@ class Store:
                 (session_id,),
             ).fetchone()
             _require(not busy, "conflict")
+            if workspace:
+                previous = db.execute(
+                    "SELECT 1 FROM guests WHERE session_id=%s AND released_at IS NULL",
+                    (session_id,),
+                ).fetchone()
+                _require(not previous, "guest_cleanup_pending")
             run = db.execute(
                 """INSERT INTO runs(session_id, tenant_id, user_id, request_key, request_digest, mode, workspace_image)
                    VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
@@ -547,6 +560,11 @@ class Store:
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
                 "unconfirmed_command": outstanding and outstanding["data"],
+                "guest_allocated": bool(
+                    db.execute(
+                        "SELECT 1 FROM guests WHERE run_id=%s AND released_at IS NULL", (run_id,)
+                    ).fetchone()
+                ),
                 "limits": _limits(db, run).model_dump(),
                 "deadline": run["deadline"] and run["deadline"].isoformat(),
                 "model_usage": _meter(db, run),
@@ -623,17 +641,25 @@ class Store:
         _duration(lease_seconds)
         _require(_text(worker) and mode in MODES)
         with self._transaction("worker") as db:
-            run = db.execute(
-                """WITH picked AS (
-                        SELECT id FROM runs WHERE mode=%s
-                           AND (workspace_image IS NULL OR workspace_image=%s) AND (status='queued'
+            picked = db.execute(
+                """SELECT id FROM runs WHERE mode=%s
+                           AND (workspace_image IS NULL OR workspace_image=%s)
+                           AND NOT EXISTS (SELECT FROM guests g WHERE g.run_id=runs.id AND g.released_at IS NULL)
+                           AND (status='queued'
                            OR (status='running' AND lease_until <= clock_timestamp()))
-                        ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
-                   )
-                   UPDATE runs SET status='running', worker=%s, generation=generation+1,
+                        ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1""",
+                (mode, self.workspace_image),
+            ).fetchone()
+            if not picked:
+                return None
+            # READ COMMITTED gives this statement a new snapshot after the run
+            # lock. The candidate scan may predate a just-committed dispatch.
+            run = db.execute(
+                """UPDATE runs SET status='running', worker=%s, generation=generation+1,
                        lease_until=clock_timestamp()+%s * interval '1 second'
-                   FROM picked WHERE runs.id=picked.id RETURNING runs.*""",
-                (mode, self.workspace_image, worker, lease_seconds),
+                   WHERE id=%s AND NOT EXISTS (SELECT FROM guests g
+                       WHERE g.run_id=runs.id AND g.released_at IS NULL) RETURNING runs.*""",
+                (worker, lease_seconds, picked["id"]),
             ).fetchone()
             if not run:
                 return None
@@ -965,6 +991,67 @@ class Store:
             )
             return result
 
+    def reap_guest(self, executor: Executor):
+        """Remove an abandoned guest before reclaiming its run. Never trust the caller's IDs."""
+        _require(self.workspace_image == executor.image, "conflict")
+        with self._transaction("worker") as db:
+            abandoned = """SELECT g.* FROM guests g JOIN runs r ON r.id=g.run_id
+                  WHERE g.released_at IS NULL AND r.workspace_image=%s
+                  AND (r.status<>'running' OR r.lease_until<=clock_timestamp())"""
+            if not db.execute(abandoned + " LIMIT 1", (executor.image,)).fetchone():
+                return False
+            try:
+                daemon = executor.daemon_id()
+            except ExecutionError as exc:
+                raise StorageError(str(exc)) from None
+            slot = db.execute(
+                abandoned
+                + """ AND g.daemon_id=%s ORDER BY g.last_check NULLS FIRST,r.created_at
+                    LIMIT 1 FOR UPDATE OF r SKIP LOCKED""",
+                (executor.image, daemon),
+            ).fetchone()
+            if not slot:
+                return False
+            owner = (slot["tenant_id"], slot["user_id"])
+            _scope(db, owner)
+            held = db.execute(
+                """SELECT 1 FROM guests WHERE run_id=%s AND call_id=%s
+                          AND released_at IS NULL FOR UPDATE SKIP LOCKED""",
+                (slot["run_id"], slot["call_id"]),
+            ).fetchone()
+            if not held:
+                return False
+            # Rotate the queue before attempting cleanup. Even a permanent
+            # daemon refusal cannot monopolize subsequent polls.
+            advanced = db.execute(
+                """UPDATE guests SET last_check=clock_timestamp()
+                        WHERE run_id=%s AND call_id=%s AND released_at IS NULL""",
+                (slot["run_id"], slot["call_id"]),
+            )
+            if not advanced.rowcount:
+                return False
+        # Never hold the run lock during a daemon operation. A late release
+        # can close this exact registration. No grant can reopen it.
+        with self._transaction("worker", owner) as db:
+            locked = db.execute(
+                """SELECT 1 FROM guests WHERE run_id=%s AND call_id=%s
+                    AND released_at IS NULL FOR UPDATE SKIP LOCKED""",
+                (slot["run_id"], slot["call_id"]),
+            ).fetchone()
+            if not locked:
+                return False
+            try:
+                executor.reclaim(slot["container_id"], slot["daemon_id"])
+            except ExecutionError as exc:
+                raise StorageError(str(exc)) from None
+            updated = db.execute(
+                """UPDATE guests SET released_at=clock_timestamp()
+                       WHERE run_id=%s AND call_id=%s""",
+                (slot["run_id"], slot["call_id"]),
+            )
+            _require(updated.rowcount == 1, "conflict")
+            return True
+
     def execute_workspace(self, run_id, generation, call, executor: Executor):
         """One atomic observation or edit, or one non-replayable offline launch."""
         with self._leased(run_id, generation) as (db, run):
@@ -1019,7 +1106,7 @@ class Store:
                 return result
 
         # Provision without a database lock. Authorize again immediately before boot.
-        def dispatch():
+        def dispatch(container, daemon):
             with self._leased(run_id, generation) as (db, run):
                 _require(_approved(db, run) == approved, "conflict")
                 snapshot = _snapshot(db, run["session_id"], body=False)
@@ -1029,10 +1116,28 @@ class Store:
                     "conflict",
                 )
                 _capacity(db, run)
+                owner = (run["tenant_id"], run["user_id"])
+                db.execute(
+                    """INSERT INTO guests(run_id,session_id,tenant_id,user_id,call_id,
+                           generation,container_id,daemon_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (run_id, run["session_id"], *owner, call["id"], generation, container, daemon),
+                )
                 self._append(
                     db, run, "tool.started", {**operation, "input_sha256": call["input_sha256"]}
                 )
                 _require(not _expired(db, approved), "expired")
+
+            def released():
+                # A late cleanup can free this slot after cancellation. It
+                # cannot advance the run or authorize another operation.
+                with self._transaction("worker", owner) as db:
+                    db.execute(
+                        """UPDATE guests SET released_at=clock_timestamp() WHERE run_id=%s
+                          AND call_id=%s AND generation=%s AND container_id=%s AND released_at IS NULL""",
+                        (run_id, call["id"], generation, container),
+                    )
+
+            return released
 
         def active():
             with self._leased(run_id, generation):
@@ -1056,6 +1161,12 @@ class Store:
             raise StorageError(str(exc)) from None
         with self._leased(run_id, generation) as (db, run):
             _require(_approved(db, run) == approved, "conflict")
+            closed = db.execute(
+                """SELECT 1 FROM guests WHERE run_id=%s AND call_id=%s
+                                  AND generation=%s AND released_at IS NOT NULL""",
+                (run_id, call["id"], generation),
+            ).fetchone()
+            _require(closed, "guest_cleanup_pending")
             started = db.execute(
                 """SELECT data FROM events WHERE run_id=%s AND kind='tool.started'
                      AND data->>'call_id'=%s AND generation=%s""",

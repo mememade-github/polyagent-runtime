@@ -52,6 +52,24 @@ def _docker(*args):
     ).strip()
 
 
+def _daemon():
+    value = _docker("info", "--format", "{{.ID}}")
+    if not value:
+        raise ExecutionError("daemon_unavailable")
+    return sha256(value.encode()).hexdigest()
+
+
+def _present(container):
+    return _docker("ps", "-aq", "--no-trunc", "--filter", "id=" + container)
+
+
+def _remove(container):
+    _docker("stop", "--time=1", container)
+    _docker("rm", container)
+    if _present(container):
+        raise ExecutionError("guest_cleanup_failed")
+
+
 def _exchange(container, data, check):
     # The Docker CLI can detach from the output stream on input EOF. Keep stdin
     # open until we receive a complete reply. Bound both directions and elapsed time.
@@ -110,6 +128,46 @@ class Executor:
         ):
             raise ExecutionError("invalid_executor")
 
+    def daemon_id(self):
+        try:
+            return _daemon()
+        except (OSError, subprocess.SubprocessError):
+            raise ExecutionError("daemon_unavailable") from None
+
+    def reclaim(self, container, daemon):
+        """Reconcile an abandoned dispatch on its original trusted control host."""
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            raise ExecutionError("invalid_container")
+        try:
+            if _daemon() != daemon:
+                raise ExecutionError("wrong_executor_host")
+            visible = _present(container)
+            if not visible:
+                if _daemon() != daemon:
+                    raise ExecutionError("wrong_executor_host")
+                return
+            spec = json.loads(_docker("inspect", container))[0]
+            if (
+                visible != container
+                or spec["Id"] != container
+                or spec["Image"] != self.image
+                or spec["Config"]["Labels"].get("org.polyagent.executor") != "kvm"
+            ):
+                raise ExecutionError("wrong_container")
+            _remove(container)
+            if _daemon() != daemon:
+                raise ExecutionError("wrong_executor_host")
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            json.JSONDecodeError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+        ):
+            raise ExecutionError("guest_cleanup_failed") from None
+
     def run(self, files: dict[str, str], argv: list[str], *, before_start=None, check=None) -> dict:
         data = payload(files, argv)
         try:
@@ -125,6 +183,7 @@ class Executor:
             raise ExecutionError("executor_unavailable") from None
 
     def _launch(self, data, before_start, check):
+        released = None
         user = f"65532:{self.kvm_gid}"
         container = _docker(
             "create",
@@ -186,7 +245,8 @@ class Executor:
             ):
                 raise ExecutionError("unsafe_executor")
             if before_start:
-                before_start()
+                daemon = _daemon()
+                released = before_start(container, daemon)
             result = _exchange(container, data, check)
             if not isinstance(result, dict) or result.get("status") not in (
                 "exited",
@@ -198,5 +258,8 @@ class Executor:
             return {**result, "image": self.image, "input_sha256": sha256(data).hexdigest()}
         finally:
             # Only the complete ID returned by our own successful create.
-            _docker("stop", "--time=1", container)
-            _docker("rm", container)
+            _remove(container)
+            if released:
+                if _daemon() != daemon:
+                    raise ExecutionError("wrong_executor_host")
+                released()

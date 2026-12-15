@@ -147,6 +147,38 @@ CREATE TABLE IF NOT EXISTS workspace_revisions (
     FOREIGN KEY (session_id, tenant_id, user_id) REFERENCES sessions(id, tenant_id, user_id)
 );
 
+-- Register the inspected container before boot. A replacement worker can
+-- reconcile a lost launcher only on the original Docker daemon.
+CREATE TABLE IF NOT EXISTS guests (
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    call_id text NOT NULL,
+    generation bigint NOT NULL,
+    daemon_id text NOT NULL,
+    container_id text NOT NULL CHECK (container_id ~ '^[a-f0-9]{64}$'),
+    released_at timestamptz,
+    PRIMARY KEY (run_id,call_id),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS last_check timestamptz;
+CREATE UNIQUE INDEX IF NOT EXISTS one_live_guest ON guests(session_id) WHERE released_at IS NULL;
+DO $$
+BEGIN
+    CREATE POLICY cleanup_queue ON guests FOR SELECT TO polyagent_worker USING (released_at IS NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE POLICY release_once ON guests AS RESTRICTIVE FOR UPDATE
+        USING (released_at IS NULL) WITH CHECK (released_at IS NOT NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER POLICY release_once ON guests WITH CHECK (released_at IS NOT NULL OR last_check IS NOT NULL);
+
 -- Start the clock at first claim. Neither a review nor reclaim resets it.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
 CREATE INDEX IF NOT EXISTS waiting_run_deadlines ON runs (mode, deadline)
@@ -196,7 +228,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -286,6 +318,8 @@ GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker;
+GRANT SELECT, INSERT, UPDATE(released_at,last_check) ON guests TO polyagent_worker;
+GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at) ON guests TO polyagent_api;
 GRANT SELECT, INSERT ON workspace_revisions TO polyagent_api, polyagent_worker;
 GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revisions
     TO polyagent_approver;

@@ -211,9 +211,15 @@ def test_interrupted_command_is_never_resent(db):
         image = store.workspace_image
 
         def run(self, tree, argv, *, before_start, check):
-            before_start()
+            before_start("c" * 64, "daemon")
             launches.append(argv)
             raise ConnectionError("interrupted")
+
+        def daemon_id(self):
+            return "daemon"
+
+        def reclaim(self, container, daemon):
+            assert (container, daemon) == ("c" * 64, "daemon")
 
     with pytest.raises(ConnectionError):
         store.execute_workspace(run, job["generation"], job["approved"], Lost())
@@ -332,7 +338,7 @@ def test_cancel_after_preflight_prevents_dispatch(db):
 
         def run(self, tree, argv, *, before_start, check):
             store.cancel(owner, run)
-            before_start()
+            before_start("d" * 64, "daemon")
             pytest.fail("cancelled command launched")
 
     with pytest.raises(StorageError, match="conflict"):
@@ -442,7 +448,8 @@ def test_sensitive_output_is_withheld_before_storage_and_replay(db):
         image = store.workspace_image
 
         def run(self, tree, argv, *, before_start, check):
-            before_start()
+            release = before_start("e" * 64, "daemon")
+            release()
             return {
                 "status": "exited",
                 "code": 0,
@@ -526,3 +533,240 @@ def test_missing_usage_exhausts_allowance_before_workspace_approval(db):
         state["model_usage"]["reserved_tokens"] == 8192 and state["model_usage"]["unreported"] == 1
     )
     assert not any(e["kind"].startswith(("approval.", "tool.")) for e in store.events(owner, run))
+
+
+def test_worker_death_reaps_only_the_original_guest(db):
+    import subprocess
+    import sys
+    import time
+
+    from polyagent_runtime import executor as backend
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, sid = db
+    run, generation = setup_run(db)
+    job = grant(db, run, generation, proposal("run_command", {"argv": ["sleep", "60"]}))
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    code = """
+import os,json,sys
+from polyagent_runtime.executor import Executor
+from polyagent_runtime.storage import Store
+rid,generation,call=json.load(sys.stdin)
+executor=Executor(os.environ["RUNTIME_TEST_KVM_IMAGE"],int(os.environ["RUNTIME_TEST_KVM_GID"]))
+store=Store(os.environ["TEST_DATABASE_URL"],workspace_image=executor.image)
+store.execute_workspace(rid,generation,call,executor)
+"""
+    child = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, text=True)
+    try:
+        json.dump([run, job["generation"], job["approved"]], child.stdin)
+        child.stdin.close()
+        end = time.monotonic() + 25
+        while True:
+            assert time.monotonic() < end and child.poll() is None
+            with store._transaction("worker", owner) as conn:
+                slot = conn.execute("SELECT * FROM guests WHERE run_id=%s", (run,)).fetchone()
+            if (
+                slot
+                and backend._docker(
+                    "inspect", "--format", "{{.State.Running}}", slot["container_id"]
+                )
+                == "true"
+            ):
+                break
+            time.sleep(0.15)
+        assert not store.reap_guest(executor)
+        child.kill()
+        assert child.wait(timeout=10) < 0
+        cid = slot["container_id"]
+        assert backend._present(cid) == cid
+        with pytest.raises(backend.ExecutionError, match="wrong_executor_host"):
+            executor.reclaim(cid, "wrong")
+        with pytest.raises(backend.ExecutionError, match="wrong_container"):
+            Executor(OTHER, 991).reclaim(cid, slot["daemon_id"])
+        assert backend._present(cid) == cid
+        with store._transaction("worker", owner) as conn:
+            conn.execute("UPDATE runs SET lease_until=clock_timestamp() WHERE id=%s", (run,))
+        assert store.claim("blocked", 60, "agent") is None
+        assert store.get_run(owner, run)["guest_allocated"]
+        with FakeInference(KEY) as fake:
+            assert Worker(
+                store, Gateway(fake.url, "local-agent", KEY), "agent", executor=executor
+            ).once()
+            assert not fake.requests
+        state = store.get_run(owner, run)
+        assert not backend._present(cid) and not state["guest_allocated"]
+        assert state["error"] == "command_unresolved" and state["unconfirmed_command"]
+        assert not store.reap_guest(executor)
+        assert sum(e["kind"] == "tool.started" for e in store.events(owner, run)) == 1
+        assert store.enqueue(owner, sid, "next", "next", "agent", workspace=True) != run
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        with store._transaction("worker", owner) as conn:
+            slot = conn.execute(
+                "SELECT * FROM guests WHERE run_id=%s AND released_at IS NULL", (run,)
+            ).fetchone()
+        if slot:
+            executor.reclaim(slot["container_id"], slot["daemon_id"])
+
+
+def test_cancelled_guest_blocks_new_workspace_until_confirmed(db):
+    store, owner, sid = db
+    run, generation = setup_run(db)
+    job = grant(db, run, generation, proposal("run_command", COMMAND))
+
+    class Lost:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "original"
+
+        def reclaim(self, container, daemon):
+            assert (container, daemon) == ("f" * 64, "original")
+
+        def run(self, tree, argv, *, before_start, check):
+            before_start("f" * 64, "original")
+            raise ConnectionError("stopped")
+
+    with pytest.raises(ConnectionError):
+        store.execute_workspace(run, job["generation"], job["approved"], Lost())
+    store.cancel(owner, run)
+    other = Lost()
+    other.daemon_id = lambda: "different"
+    assert not store.reap_guest(other)
+    assert store.get_run(owner, run)["guest_allocated"]
+    with pytest.raises(StorageError, match="guest_cleanup_pending"):
+        store.enqueue(owner, sid, "later", "test", "agent", workspace=True)
+    assert store.reap_guest(Lost())
+    state = store.get_run(owner, run)
+    assert not state["guest_allocated"] and state["status"] == "cancelled"
+    assert store.enqueue(owner, sid, "later", "test", "agent", workspace=True)
+
+
+def test_claim_rechecks_guest_after_lock_with_a_fresh_snapshot(db, monkeypatch):
+    """Pause the candidate query after its snapshot and commit the registration."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, owner, sid = db
+    run, generation = setup_run(db)
+    with store._transaction("worker", owner) as conn:
+        conn.execute("UPDATE runs SET lease_until=clock_timestamp() WHERE id=%s", (run,))
+    execute = psycopg.Connection.execute
+    key = uuid4().int % (2**31 - 1)
+
+    def pause(conn, query, *args, **kwargs):
+        if isinstance(query, str) and "SELECT id FROM runs WHERE mode=" in query:
+            query = query.replace(
+                "WHERE mode=", f"WHERE (SELECT 1 FROM pg_advisory_xact_lock({key}))=1 AND mode="
+            )
+        return execute(conn, query, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store._transaction("worker", owner) as db1:
+            db1.execute("SELECT pg_advisory_xact_lock(%s)", (key,))
+            db1.execute("SELECT id FROM runs WHERE id=%s FOR UPDATE", (run,))
+            db1.execute(
+                """INSERT INTO guests(run_id,session_id,tenant_id,user_id,call_id,
+                    generation,daemon_id,container_id) VALUES (%s,%s,%s,%s,'test',%s,'host',%s)""",
+                (run, sid, *owner, generation, "a" * 64),
+            )
+            with store._transaction("worker") as observer:
+                future = pool.submit(store.claim, "other", 60, "agent")
+                end = time.monotonic() + 5
+                while not observer.execute(
+                    """SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                        AND NOT granted AND objid=%s""",
+                    (key,),
+                ).fetchone():
+                    assert time.monotonic() < end and not future.done()
+                    time.sleep(0.01)
+        assert future.result(timeout=6) is None
+    with store._transaction("worker", owner) as conn:
+        assert (
+            conn.execute("SELECT generation FROM runs WHERE id=%s", (run,)).fetchone()["generation"]
+            == generation
+        )
+
+
+def test_cleanup_failure_does_not_starve_another_session(db):
+    from polyagent_runtime.executor import ExecutionError
+
+    store, owner, _ = db
+
+    class Selective:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "test"
+
+        def reclaim(self, container, daemon):
+            if container == "a" * 64:
+                raise ExecutionError("guest_cleanup_failed")
+
+        def run(self, tree, argv, *, before_start, check):
+            before_start(self.cid, "test")
+            raise ConnectionError("lost controller")
+
+    backend = Selective()
+    runs = []
+    for tag in ("a", "b"):
+        backend.cid = tag * 64
+        context = (store, owner, store.create_session(owner))
+        run, generation = setup_run(context)
+        job = grant(context, run, generation, proposal("run_command", COMMAND))
+        with pytest.raises(ConnectionError):
+            store.execute_workspace(run, job["generation"], job["approved"], backend)
+        store.cancel(owner, run)
+        runs.append(run)
+    with pytest.raises(StorageError, match="guest_cleanup_failed"):
+        store.reap_guest(backend)
+    assert store.reap_guest(backend)
+    assert [store.get_run(owner, run)["guest_allocated"] for run in runs] == [True, False]
+
+
+def test_guest_privileges(db):
+    store, owner, _ = db
+    for role, query in [
+        ("api", "SELECT container_id FROM guests"),
+        ("api", "UPDATE guests SET released_at=clock_timestamp()"),
+        ("approver", "SELECT call_id FROM guests"),
+        ("worker", "UPDATE guests SET daemon_id='other'"),
+    ]:
+        with (
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+            store._transaction(role, owner) as conn,
+        ):
+            conn.execute(query)
+
+
+@pytest.mark.parametrize("missing", ["session_id", "run_id", "container_id"])
+def test_guest_readiness_rejects_incomplete_access(db, monkeypatch, missing):
+    from contextlib import contextmanager
+
+    store, _, _ = db
+    connect = psycopg.connect
+    worker = missing == "container_id"
+
+    @contextmanager
+    def incomplete(dsn, **kwargs):
+        with connect(dsn, **kwargs) as conn, conn.transaction(force_rollback=True):
+            if worker:
+                conn.execute("REVOKE SELECT ON polyagent.guests FROM polyagent_worker")
+                conn.execute("GRANT SELECT(released_at) ON polyagent.guests TO polyagent_worker")
+            else:
+                conn.execute(
+                    psycopg.sql.SQL(
+                        "REVOKE SELECT({}) ON polyagent.guests FROM polyagent_api"
+                    ).format(psycopg.sql.Identifier(missing))
+                )
+            yield conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg, "connect", incomplete)
+        with pytest.raises((psycopg.errors.InsufficientPrivilege, StorageError)):
+            store.check(worker=worker, api=not worker)
+    store.check(worker=True)
