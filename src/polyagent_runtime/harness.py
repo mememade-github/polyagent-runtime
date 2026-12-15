@@ -26,7 +26,6 @@ from . import desktop, planning
 from . import workspace as ws
 from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
 from .storage import QUESTION_POLICY, REQUEST_TOKENS, Question
-from .telemetry import span
 
 PATH = r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$"
 POLICY = "read-v1"
@@ -285,7 +284,6 @@ class SessionModel(BaseChatModel):
     _turns: int = PrivateAttr(default=0)
     _usage: Usage = PrivateAttr(default_factory=Usage)
     _attempts: int = PrivateAttr(default=0)
-    _finishes: list = PrivateAttr(default_factory=list)
     _call: dict | None = PrivateAttr(default=None)
 
     @property
@@ -299,7 +297,7 @@ class SessionModel(BaseChatModel):
             raise GatewayError("unexpected_tools")
         return self
 
-    def _request(self, wire: list[dict], current, **tools) -> Completion:
+    def _request(self, wire: list[dict], **tools) -> Completion:
         if _size(wire) > CEILING:
             raise GatewayError("context_limit")
         if self._renew:
@@ -308,26 +306,19 @@ class SessionModel(BaseChatModel):
         try:
             reply = self._gateway.complete(wire, max_tokens=1024 if self._agent else 512, **tools)
             usage = reply.usage_total
-            self._finishes.append(reply.finish_reason)
         except GatewayError as exc:
             usage = exc.usage
             raise
         finally:
             self._usage.add(usage)
-            if self._usage.total is not None:
-                current.set_attribute("runtime.total_tokens", self._usage.total)
-                current.set_attribute("runtime.usage_partial", self._usage.partial)
-            current.set_attribute("gen_ai.response.finish_reasons", self._finishes)
         if len(reply.text) > 8192 or (usage is not None and usage > REQUEST_TOKENS):
             raise GatewayError("response_limit")
         return reply
 
-    def _propose(self, wire, current) -> AIMessage:
-        codes = []
+    def _propose(self, wire) -> AIMessage:
         while self._attempts < 3:
             self._attempts += 1
-            current.set_attribute("runtime.attempts", self._attempts)
-            reply = self._request(wire, current, tools=self._definitions, tool_choice="auto")
+            reply = self._request(wire, tools=self._definitions, tool_choice="auto")
             if reply.call is None:
                 return AIMessage(content=reply.text)
             args, echo, problems = _check(
@@ -337,8 +328,6 @@ class SessionModel(BaseChatModel):
                 # The runtime names the call. Text beside it is not kept.
                 self._call = {"id": str(uuid4()), "name": reply.call["name"], "args": args}
                 return AIMessage(content="", tool_calls=[self._call])
-            codes += problems
-            current.set_attribute("runtime.validation_codes", codes)
             call_id = reply.call["id"]
             function = {"name": reply.call["name"], "arguments": echo}
             wire = [
@@ -356,7 +345,7 @@ class SessionModel(BaseChatModel):
             ]
         raise GatewayError("invalid_arguments")
 
-    def _answer(self, messages, current) -> AIMessage:
+    def _answer(self, messages) -> AIMessage:
         call, result = self._read, messages[-1]
         if result.tool_call_id != call["id"] or not isinstance(result.content, str):
             raise GatewayError("approval_mismatch")
@@ -368,8 +357,8 @@ class SessionModel(BaseChatModel):
             *_exchange(call, result.content),
         ]
         if self._more:
-            return self._propose(wire, current)
-        reply = self._request(wire, current, tools=self._definitions, tool_choice="none")
+            return self._propose(wire)
+        reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if reply.call is not None:
             raise GatewayError("unexpected_tool_call")
         return AIMessage(content=reply.text)
@@ -378,24 +367,23 @@ class SessionModel(BaseChatModel):
         self._turns += 1
         if self._turns > (1 if self._gateway and not self._agent else 2):
             raise GatewayError("turn_limit")
-        with span("chat", **{"gen_ai.operation.name": "chat"}) as current:
-            if isinstance(messages[-1], ToolMessage):
-                if messages[-1].status != "success":
-                    raise GatewayError("read_failed")
-                if self._agent:
-                    reply = self._answer(messages, current)
-                else:
-                    reply = AIMessage(content=messages[-1].content)
-            elif self._read:
-                # A recorded call is replayed without asking the model again.
-                reply = AIMessage(content="", tool_calls=[self._read])
-            elif self._agent:
-                reply = self._propose(convert_to_openai_messages(messages), current)
-            elif self._gateway:
-                payload = convert_to_openai_messages(messages)
-                reply = AIMessage(content=self._request(payload, current).text)
+        if isinstance(messages[-1], ToolMessage):
+            if messages[-1].status != "success":
+                raise GatewayError("read_failed")
+            if self._agent:
+                reply = self._answer(messages)
             else:
-                reply = AIMessage(content="Demo echo: " + messages[-1].text)
+                reply = AIMessage(content=messages[-1].content)
+        elif self._read:
+            # A recorded call is replayed without asking the model again.
+            reply = AIMessage(content="", tool_calls=[self._read])
+        elif self._agent:
+            reply = self._propose(convert_to_openai_messages(messages))
+        elif self._gateway:
+            payload = convert_to_openai_messages(messages)
+            reply = AIMessage(content=self._request(payload).text)
+        else:
+            reply = AIMessage(content="Demo echo: " + messages[-1].text)
         return ChatResult(generations=[ChatGeneration(message=reply)])
 
 
@@ -491,8 +479,7 @@ def invoke(
                 or model._call is not None
             ):
                 raise GatewayError("approval_mismatch")
-            with span("execute_tool", **{"gen_ai.tool.name": name}):
-                return read(approved)["content"]
+            return read(approved)["content"]
 
         return StructuredTool.from_function(
             func=execute, name=name, args_schema=schema, description=definition["description"]

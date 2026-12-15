@@ -46,25 +46,32 @@ class _RunGateway:
             kwargs["upstream"] = destination["upstream"]
         if version and definitions:
             kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
-        tokens = None
-        try:
-            response = self.gateway.complete(*args, **kwargs)
-            tokens = response.usage_total
-            if version and response.call and response.call["name"] not in names:
-                raise GatewayError("policy_tool", tokens)
-            return response
-        except GatewayError as exc:
-            tokens = exc.usage
-            raise
-        finally:
+        with span(
+            "chat", **{"gen_ai.operation.name": "chat", "runtime.attempts": ordinal}
+        ) as current:
+            tokens = None
             try:
-                self.store.settle(
-                    self.run, self.generation, ordinal, tokens, policy_version=version
-                )
-            except StorageError as exc:
-                if str(exc) == "policy_changed":
-                    raise GatewayError("policy_changed", tokens) from None
+                response = self.gateway.complete(*args, **kwargs)
+                tokens = response.usage_total
+                current.set_attribute("gen_ai.response.finish_reasons", [response.finish_reason])
+                if version and response.call and response.call["name"] not in names:
+                    raise GatewayError("policy_tool", tokens)
+                return response
+            except GatewayError as exc:
+                tokens = exc.usage
                 raise
+            finally:
+                current.set_attribute("runtime.usage_partial", tokens is None)
+                if tokens is not None:
+                    current.set_attribute("runtime.total_tokens", tokens)
+                try:
+                    self.store.settle(
+                        self.run, self.generation, ordinal, tokens, policy_version=version
+                    )
+                except StorageError as exc:
+                    if str(exc) == "policy_changed":
+                        raise GatewayError("policy_changed", tokens) from None
+                    raise
 
 
 class Worker:
@@ -125,10 +132,6 @@ class Worker:
             self.store.renew(run, generation, 120)
 
         try:
-            if self.background:
-                self.store.execute_workspace(run, generation, job["approved"], self.executor)
-                self.store.return_command(run, generation)
-                return True
             if job.get("destination") and self.gateway.destination != job["destination"]:
                 raise StorageError("destination_changed")
             with span(
@@ -136,10 +139,15 @@ class Worker:
                 **{
                     "gen_ai.conversation.id": job["session_id"],
                     "runtime.run_id": run,
+                    "runtime.policy_version": job["policy_version"],
                     "runtime.generation": generation,
                     "runtime.mode": job["mode"],
                 },
             ):
+                if self.background:
+                    self.store.execute_workspace(run, generation, job["approved"], self.executor)
+                    self.store.return_command(run, generation)
+                    return True
                 if answer := job.get("deferred"):
                     self.store.finish(
                         run,

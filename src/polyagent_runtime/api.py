@@ -1,5 +1,6 @@
 """Loopback API. Bind each bearer credential to an owner at startup."""
 
+import asyncio
 import json
 import re
 from contextlib import asynccontextmanager
@@ -37,8 +38,11 @@ def unique_fields(pairs):
     return values
 
 
-class RequestRoute(APIRoute):
+class FramedRoute(APIRoute):
     """Reject ambiguous decisions before the framework chooses a value."""
+
+    async def dispatch(self, request, handle):
+        return await handle(request)
 
     def get_route_handler(self):
         handle = super().get_route_handler()
@@ -79,16 +83,22 @@ class RequestRoute(APIRoute):
                         json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
                     except (ValueError, RecursionError):
                         raise HTTPException(422, "invalid_request") from None
-            if self.path.startswith("/health/"):
-                response = await handle(request)
-            else:
-                caller = request.app.state.identify(request)
-                with access.bind(caller, request, self.path):
-                    response = await handle(request)
+            response = await self.dispatch(request, handle)
             response.headers["Cache-Control"] = "no-store"
             return response
 
         return checked
+
+
+class RequestRoute(FramedRoute):
+    """Bind an owner for the runtime API. Release sites authenticate their own caller."""
+
+    async def dispatch(self, request, handle):
+        if self.path.startswith("/health/"):
+            return await handle(request)
+        caller = request.app.state.identify(request)
+        with access.bind(caller, request, self.path):
+            return await handle(request)
 
 
 class Input(BaseModel):
@@ -271,7 +281,7 @@ def create_app(
             if embedded_worker:
                 worker.join(timeout=3)
             if tracing is not None:
-                tracing.force_flush(timeout_millis=5000)
+                await asyncio.to_thread(tracing.force_flush, timeout_millis=5000)
 
     app = FastAPI(
         telemetry={"auto_configure": False, "tracing": False, "metrics": False, "logs": False},

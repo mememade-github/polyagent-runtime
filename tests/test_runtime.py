@@ -263,7 +263,6 @@ def test_trace_contains_references_without_document_content(store, monkeypatch):
     spans = exporter.get_finished_spans()
     tool = next(s for s in spans if s.name == "execute_tool")
     assert {s.name for s in spans if s.context.trace_id == tool.context.trace_id} == {
-        "chat",
         "execute_tool",
         "invoke_agent",
     }
@@ -449,6 +448,11 @@ def test_agent_run_is_approved_and_resumed_by_a_new_worker(store, monkeypatch):
     assert events["run.succeeded"] == {"result": answer, "usage": 35}
     spans = exporter.get_finished_spans()
     chats = [s for s in spans if s.name == "chat"]
+    assert len(chats) == len(fake.requests) == 2
+    assert [s.attributes["runtime.total_tokens"] for s in chats] == [35, 35]
+    assert [s.attributes["gen_ai.tool.call.id"] for s in spans if s.name == "execute_tool"] == [
+        call_id
+    ]
     assert any(s.attributes.get("runtime.attempts") == 1 for s in chats)
     assert {tuple(s.attributes.get("gen_ai.response.finish_reasons", ())) for s in chats} >= {
         ("tool_calls",),

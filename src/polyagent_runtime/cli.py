@@ -476,7 +476,7 @@ def main():
         if os.getenv("RUNTIME_TRACE", "off") not in {"off", "loopback", "otlp"}:
             raise SystemExit("RUNTIME_TRACE must be off, loopback or otlp")
         try:
-            tracing = configure_tracing()
+            tracing = configure_tracing(store)
         except ValueError as exc:
             raise SystemExit(f"Tracing setup failed ({exc})") from None
         try:

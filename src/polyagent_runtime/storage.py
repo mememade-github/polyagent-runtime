@@ -3,7 +3,7 @@
 import json
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from hashlib import sha256
 from importlib.resources import files
@@ -20,6 +20,7 @@ from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
 from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
+from .telemetry import tool_span
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
@@ -790,6 +791,32 @@ class Store:
             yield db
             if owner is not None and not snapshot:
                 _require(access.permitted(db), "policy_access")
+
+    @contextmanager
+    def trace_delivery(self, run_id, session_id, version, endpoint):
+        """Hold the policy and session classification through a single OTLP attempt."""
+        with self._transaction("worker") as db:
+            db.execute("SET LOCAL lock_timeout = '1s'")
+            current, rules = authorization.current(db)
+            if current != version or (rules and rules.collector != endpoint):
+                yield False
+                return
+            run = db.execute(
+                "SELECT * FROM runs WHERE id=%s AND session_id=%s", (run_id, session_id)
+            ).fetchone()
+            if not run:
+                yield False
+                return
+            if not rules:
+                yield True
+                return
+            _scope(db, (run["tenant_id"], run["user_id"]))
+            db.execute("SELECT id FROM sessions WHERE id=%s FOR SHARE", (session_id,))
+            request = _event(db, run, "run.queued")
+            _, labels, _, permissions = authorization.context(
+                db, rules, run, request.get("recipient"), request
+            )
+            yield bool(permissions) and all("trace" in rules.classes[c].delivery for c in labels)
 
     def check(self, *, worker: bool = False, api: bool = True) -> None:
         """Check the roles a command uses: the API's two, the worker's, or all three."""
@@ -2142,6 +2169,16 @@ class Store:
                     (_limits(db, run).seconds, run["id"]),
                 )
             approved = _approved(db, run)
+            claim = {
+                "id": run["id"],
+                "policy_version": db.execute(
+                    "SELECT coalesce(max(version),0) AS version FROM model_policies"
+                ).fetchone()["version"],
+                "session_id": run["session_id"],
+                "generation": run["generation"],
+                "mode": request["mode"],
+                "approved": approved and approved["call"],
+            }
             if background:
                 _require(
                     approved
@@ -2158,20 +2195,12 @@ class Store:
                     "conflict",
                 )
                 self._append(db, run, "run.claimed", {"background": True})
-                return {
-                    "id": run["id"],
-                    "generation": run["generation"],
-                    "approved": approved["call"],
-                }
+                return claim
             self._append(db, run, "run.claimed", {})
             return {
-                "id": run["id"],
-                "session_id": run["session_id"],
+                **claim,
                 "owner": owner,
                 "prompt": request["prompt"],
-                "mode": request["mode"],
-                "generation": run["generation"],
-                "approved": approved and approved["call"],
                 "deferred": _event(db, run, "answer.deferred"),
                 "destination": request.get("workstation", {}).get("destination")
                 or request.get("arrival", {}).get("target", {}).get("destination"),
@@ -2652,20 +2681,21 @@ class Store:
             receipt = _receipt(db, run, current)
             if receipt:
                 return receipt["result"]
-            result = {"version": call["version"], "content": reply["text"]}
-            self._append(
-                db,
-                run,
-                "tool.completed",
-                {
-                    "approval_id": current["id"],
-                    "step": current["step"],
-                    "digest": current["digest"],
-                    "call_id": call["id"],
-                    "result": result,
-                },
-            )
-            return result
+            with tool_span(current):
+                result = {"version": call["version"], "content": reply["text"]}
+                self._append(
+                    db,
+                    run,
+                    "tool.completed",
+                    {
+                        "approval_id": current["id"],
+                        "step": current["step"],
+                        "digest": current["digest"],
+                        "call_id": call["id"],
+                        "result": result,
+                    },
+                )
+                return result
 
     def revise(self, owner, approval_id, digest, args, by):
         """Supersede one pending proposal. Neither grant it nor renew its deadline."""
@@ -2934,8 +2964,9 @@ class Store:
             }
             for lookup in [True] if started else [False, True]:
                 try:
-                    reply = desktop.exchange(device, request, lookup=lookup)
-                    result = desktop.verify(device, request, reply)
+                    with nullcontext() if lookup else tool_span(approval):
+                        reply = desktop.exchange(device, request, lookup=lookup)
+                        result = desktop.verify(device, request, reply)
                     break
                 except (ValueError, OSError, RecursionError):
                     continue
@@ -2962,37 +2993,40 @@ class Store:
             if receipt:
                 return receipt["result"]
             _tool_authority(db, run, call, prior=approved)
-            # Never fetch a newer revision into the worker, even to reject it.
-            result = db.execute(
-                """SELECT content, version FROM memories
-                   WHERE path=%s AND version=%s
-                     AND version=(SELECT max(version) FROM memories WHERE path=%s)
-                     AND clock_timestamp() < (SELECT expires_at FROM approvals WHERE id=%s)""",
-                (call["path"], call["version"], call["path"], approved["id"]),
-            ).fetchone()
-            _require(not _expired(db, approved), "expired")
-            _require(result, "conflict")
-            _, rules = authorization.current(db)
-            if rules:
-                authority = approved["authority"]
-                subject = rules.subject((run["tenant_id"], run["user_id"]), authority["subject"])
-                _require(
-                    rules.eligible(subject, set(authority["results"]) | rules.classify(result)),
-                    "policy_access",
+            with tool_span(approved):
+                # Never fetch a newer revision into the worker, even to reject it.
+                result = db.execute(
+                    """SELECT content, version FROM memories
+                       WHERE path=%s AND version=%s
+                         AND version=(SELECT max(version) FROM memories WHERE path=%s)
+                         AND clock_timestamp() < (SELECT expires_at FROM approvals WHERE id=%s)""",
+                    (call["path"], call["version"], call["path"], approved["id"]),
+                ).fetchone()
+                _require(not _expired(db, approved), "expired")
+                _require(result, "conflict")
+                _, rules = authorization.current(db)
+                if rules:
+                    authority = approved["authority"]
+                    subject = rules.subject(
+                        (run["tenant_id"], run["user_id"]), authority["subject"]
+                    )
+                    _require(
+                        rules.eligible(subject, set(authority["results"]) | rules.classify(result)),
+                        "policy_access",
+                    )
+                self._append(
+                    db,
+                    run,
+                    "tool.completed",
+                    {
+                        "approval_id": approved["id"],
+                        "step": approved["step"],
+                        "digest": approved["digest"],
+                        "call_id": call["id"],
+                        "result": result,
+                    },
                 )
-            self._append(
-                db,
-                run,
-                "tool.completed",
-                {
-                    "approval_id": approved["id"],
-                    "step": approved["step"],
-                    "digest": approved["digest"],
-                    "call_id": call["id"],
-                    "result": result,
-                },
-            )
-            return result
+                return result
 
     def reap_guest(self, executor: Executor):
         """Remove an abandoned guest before reclaiming its run. Never trust the caller's IDs."""
@@ -3564,23 +3598,24 @@ class Store:
                 or call["name"] in ("workspace_browser", "workspace_interact")
             )
             if not browsing and call["name"] not in ("run_command", "open_terminal"):
-                if updated is not None:
-                    result["published"] = _publish(
-                        db,
-                        (run["tenant_id"], run["user_id"]),
-                        run["session_id"],
-                        updated,
-                        call["version"],
-                    )
-                else:
-                    result.update(ws.observe(tree, call["name"], call["args"]))
-                try:
-                    result["content"] = ws.content(result)
-                except ws.WorkspaceError as exc:
-                    raise StorageError(str(exc)) from None
-                self._append(db, run, "tool.completed", {**operation, "result": result})
-                _require(not _expired(db, approved), "expired")
-                return result
+                with tool_span(approved):
+                    if updated is not None:
+                        result["published"] = _publish(
+                            db,
+                            (run["tenant_id"], run["user_id"]),
+                            run["session_id"],
+                            updated,
+                            call["version"],
+                        )
+                    else:
+                        result.update(ws.observe(tree, call["name"], call["args"]))
+                    try:
+                        result["content"] = ws.content(result)
+                    except ws.WorkspaceError as exc:
+                        raise StorageError(str(exc)) from None
+                    self._append(db, run, "tool.completed", {**operation, "result": result})
+                    _require(not _expired(db, approved), "expired")
+                    return result
 
         # Provision without a database lock. Authorize again immediately before boot.
         def dispatch(container, daemon):
@@ -3688,9 +3723,10 @@ class Store:
                 "control_guard": control_guard,
             }
         try:
-            command = executor.run(
-                tree, call["args"].get("argv"), before_start=dispatch, check=active, **options
-            )
+            with tool_span(approved):
+                command = executor.run(
+                    tree, call["args"].get("argv"), before_start=dispatch, check=active, **options
+                )
         except ExecutionError as exc:
             raise StorageError(str(exc)) from None
         _require(

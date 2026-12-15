@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 from pydantic import Field
 
 from . import workspace as ws
-from .api import RequestRoute, unique_fields
+from .api import FramedRoute, unique_fields
 from .executor import payload
 from .handoff import _check, _confirm, _git, _message, plan, read_handoff
 from .storage import _digest
@@ -285,7 +285,7 @@ def application(site, key):
         profile = site._current(db)["profile"]
     _check(hmac.compare_digest(profile["caller"], _key(key)), "wrong_caller")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.router.route_class = RequestRoute
+    app.router.route_class = FramedRoute
 
     @app.post("/invoke/{generation}")
     def invoke(request: Request, generation: int, body: Invocation):

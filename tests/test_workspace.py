@@ -2081,7 +2081,14 @@ def test_background_command_reclaims_committed_receipt_before_agent_continues(db
     assert store.get_run(owner, run)["background_approval"] == approval["id"]
     assert store.claim("not-an-executor", 60, "agent") is None
     supervisor = store.claim("first-supervisor", 60, "agent", background=True)
-    assert set(supervisor) == {"id", "generation", "approved"}
+    assert set(supervisor) == {
+        "id",
+        "session_id",
+        "generation",
+        "approved",
+        "policy_version",
+        "mode",
+    }
     with pytest.raises(StorageError, match="conflict"):
         store.return_command(run, supervisor["generation"])
     assert store.claim("other", 60, "agent", background=True) is None

@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import desktop
 from . import workspace as ws
-from .gateway import _endpoint
+from .gateway import _endpoint, _service_url
 
 Name = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
 TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user"}
@@ -37,8 +37,8 @@ class Subject(Record):
 
 
 class Class(Record):
-    delivery: list[Literal["share", "artifact", "preview", "form", "git", "transfer"]] = Field(
-        default_factory=list
+    delivery: list[Literal["share", "artifact", "preview", "form", "git", "transfer", "trace"]] = (
+        Field(default_factory=list)
     )
     purposes: list[Name]
     targets: list[Name]
@@ -47,6 +47,7 @@ class Class(Record):
 
 class Rules(Record):
     network: Literal["offline", "hybrid"]
+    collector: str | None = None
     subjects: list[Subject]
     targets: dict[Name, Target]
     classes: dict[Name, Class]
@@ -60,6 +61,10 @@ class Rules(Record):
 
     @model_validator(mode="after")
     def coherent(self):
+        if self.collector is not None:
+            url = _service_url(self.collector)
+            if url is None or str(url) != self.collector:
+                raise ValueError("invalid_collector")
         labels = {
             self.legacy,
             self.workspace,

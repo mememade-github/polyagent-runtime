@@ -115,11 +115,27 @@ def test_replacement_and_rollback(site):
     api, port = application(app, key)
     assert port == 9841
     with TestClient(api) as client:
+        before = app.executor.started
         assert client.post("/invoke/3", json={"value": "x"}).status_code == 401
+        for headers in (
+            [("Authorization", "Bearer wrong")],
+            [("Authorization", "Bearer " + key)] * 2,
+        ):
+            assert client.post("/invoke/3", json={"value": "x"}, headers=headers).status_code == 401
         client.headers["Authorization"] = "Bearer " + key
+        malformed = client.post(
+            "/invoke/3",
+            content='{"value":"x","value":"y"}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert malformed.status_code == 422
         assert client.post("/invoke/2", json={"value": "x"}).status_code == 409
         assert client.post("/invoke/3", json={"value": "x", "argv": "x"}).status_code == 422
-        assert client.post("/invoke/3", json={"value": "x"}).json()["text"] == "data\n"
+        assert app.executor.started == before
+        response = client.post("/invoke/3", json={"value": "x"})
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["text"] == "data\n"
+        assert app.executor.started == before + 1
         assert apply(app, app.proposal("stop"))["state"] == "stopped"
         assert client.post("/invoke/3", json={"value": "x"}).status_code == 409
 
