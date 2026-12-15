@@ -88,6 +88,15 @@ class Terminal(Command):
     columns: int = Field(ge=1, le=500)
 
 
+class Preview(Arguments):
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    call_id: str = Field(min_length=1, max_length=64)
+    generation: int = Field(ge=1, lt=2**63)
+    viewer: str = Field(pattern=r"^[\w.-]{1,64}$")
+    port: int = Field(ge=1024, le=65535)
+    seconds: int = Field(ge=1, le=90)
+
+
 class Control(Arguments):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
     call_id: str = Field(min_length=1, max_length=64)

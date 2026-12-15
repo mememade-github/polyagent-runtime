@@ -78,7 +78,7 @@ def _remove(container):
         raise ExecutionError("guest_cleanup_failed")
 
 
-def _exchange(container, data, check, handle=None):
+def _exchange(container, data, check, handle=None, preview_guard=None):
     # The Docker CLI can detach from the output stream on input EOF. Keep stdin
     # open until we receive a complete reply. Bound both directions and elapsed time.
     with (
@@ -96,6 +96,7 @@ def _exchange(container, data, check, handle=None):
         poll.register(proc.stdin, selectors.EVENT_WRITE)
         poll.register(proc.stdout, selectors.EVENT_READ)
         reply = bytearray()
+        preview = None
         try:
             while b"\n" not in reply:
                 remaining = end - time.monotonic()
@@ -106,7 +107,17 @@ def _exchange(container, data, check, handle=None):
                     check()
                 for key, _ in ready:
                     if key.fileobj is proc.stdin:
-                        data = data[os.write(key.fd, data[:4096]) :]
+                        if preview is not None:
+                            # One writable Linux pipe, one writer and a record within
+                            # PIPE_BUF. Serialize the write itself with revocation.
+                            with preview_guard(preview) as authorized:
+                                record = data if authorized else b"null\n"
+                                if os.write(key.fd, record) != len(record):
+                                    raise ExecutionError("incomplete_preview_dispatch")
+                            preview = None
+                            data = b""
+                        else:
+                            data = data[os.write(key.fd, data[:4096]) :]
                         if not data:
                             poll.unregister(proc.stdin)
                     else:
@@ -123,6 +134,14 @@ def _exchange(container, data, check, handle=None):
                                 data = json.dumps(command, ensure_ascii=True).encode() + b"\n"
                                 if len(data) > 4096:
                                     raise ExecutionError("terminal_input_limit")
+                                if (
+                                    preview_guard
+                                    and command
+                                    and command["action"] in ("probe", "preview")
+                                ):
+                                    if len(data) > os.fpathconf(proc.stdin.fileno(), "PC_PIPE_BUF"):
+                                        raise ExecutionError("terminal_input_limit")
+                                    preview = command
                                 poll.register(proc.stdin, selectors.EVENT_WRITE)
                                 reply.clear()
             proc.stdin.close()
@@ -196,12 +215,13 @@ class Executor:
         check=None,
         screen=None,
         handle=None,
+        preview_guard=None,
     ) -> dict:
         if (screen is None) != (handle is None):
             raise ExecutionError("invalid_screen")
         data = payload(files, argv, screen=screen)
         try:
-            return self._launch(data, before_start, check, handle)
+            return self._launch(data, before_start, check, handle, preview_guard)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -212,7 +232,7 @@ class Executor:
         ):
             raise ExecutionError("executor_unavailable") from None
 
-    def _launch(self, data, before_start, check, handle):
+    def _launch(self, data, before_start, check, handle, preview_guard):
         released = None
         user = f"65532:{self.kvm_gid}"
         container = _docker(
@@ -281,19 +301,26 @@ class Executor:
             if handle or before_start:
                 daemon = _daemon()
 
+            def check_guest():
+                if _daemon() != daemon:
+                    raise ExecutionError("wrong_executor_host")
+                inspect()
+
             def checked_handle(frame):
+                if "preview" in frame:
+                    check_guest()
                 action = handle(frame)
                 if action is not None:
-                    if _daemon() != daemon:
-                        raise ExecutionError("wrong_executor_host")
-                    inspect()
+                    check_guest()
                     if check:
                         check()
                 return action
 
             if before_start:
                 released = before_start(container, daemon)
-            result = _exchange(container, data, check, checked_handle if handle else None)
+            result = _exchange(
+                container, data, check, checked_handle if handle else None, preview_guard
+            )
             if not isinstance(result, dict) or result.get("status") not in (
                 "exited",
                 "signalled",

@@ -41,7 +41,7 @@ The command creates missing objects and can run again against the same schema. I
 
 ### Restoring a database dump
 
-Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc`. Record the application revision, database owner, service role memberships and backup time separately. A database dump omits cluster roles. Rehearse recovery on a separate, empty cluster of the same PostgreSQL version before relying on the backup.
+Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc --exclude-table-data=polyagent.previews`. Record the application revision, database owner, service role memberships and backup time separately. A database dump omits cluster roles. Rehearse recovery on a separate, empty cluster of the same PostgreSQL version before relying on the backup.
 
 1. Provision the original owner and service logins. Create the three roles above with `NOLOGIN NOSUPERUSER NOBYPASSRLS` as defined in [schema.sql](src/polyagent_runtime/schema.sql). Restore the required memberships. Missing roles can prevent the row policies from loading.
 2. Restore into an empty database with `pg_restore --exit-on-error` using an account able to restore ownership and grants. Leave the application stopped if any step fails. Start from a fresh target for another attempt.
@@ -58,7 +58,7 @@ Use a private backup directory with restricted access. With PostgreSQL service n
 
 ```bash
 umask 077
-pg_dump -Fc --schema=polyagent --data-only -f runtime-data.dump 'service=runtime_source'
+pg_dump -Fc --schema=polyagent --exclude-table-data=polyagent.previews --data-only -f runtime-data.dump 'service=runtime_source'
 pg_restore --exit-on-error --single-transaction --data-only -d 'service=runtime_target' runtime-data.dump
 ```
 
@@ -66,7 +66,7 @@ Run the new migration again on the target. Before switching all clients and work
 
 ### Identities and startup
 
-The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user, a required `id` and an optional boolean `approve` flag. Use a distinct ID for each credential of the same tenant and user. The server rejects missing or duplicate IDs within that scope and IDs equal to configured tokens. Tenant, user and `id` take 1–64 letters, digits, underscores, dots or hyphens. An approval-enabled identity can decide requests in its own tenant and user scope, and the decision event records its `id`, never the token. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
+The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user, a required `id` and optional boolean `approve` and [`preview_only`](#terminal-service-previews) flags. Enabling both flags for one credential prevents startup. Use a distinct ID for each credential of the same tenant and user. The server rejects missing or duplicate IDs within that scope and IDs equal to configured tokens. Tenant, user and `id` take 1–64 letters, digits, underscores, dots or hyphens. An approval-enabled identity can decide requests in its own tenant and user scope, and the decision event records its `id`, never the token. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
 
 ```sh
 export RUNTIME_TOKEN="$(openssl rand -hex 32)"
@@ -116,6 +116,9 @@ runtime_request "$base/runs/$rid/events"
 | `POST /runs/{id}/receipt` | Confirms one final event. An exact retry also returns 204. |
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
+| `POST /runs/{id}/previews` | Grants a [service preview](#terminal-service-previews) to one viewer after probing the foreground program. |
+| `GET /runs/{id}/previews/{grant}` | Fetches root text for that viewer only. |
+| `DELETE /runs/{id}/previews/{grant}` | Revokes access with an approval-enabled owner credential. |
 | `POST /runs/{id}/terminal` | Accepts one [interactive control](#interactive-terminals) for a live call, with an approval-enabled owner credential. |
 | `GET /jobs` | Lists the owner's [allocated workspace commands](#command-discovery-and-cancellation) in all sessions. |
 | `GET /runs/{id}/jobs` | Lists the run's dispatched workspace commands, including those already released. |
@@ -297,6 +300,24 @@ Use an approval-enabled credential of the same owner to send one control per `PO
 A 202 response confirms that the request is recorded. An identical retry by the same credential returns the same ID. Changing the request under that ID returns 409. Wait for `terminal.ack` before issuing another control. At most 32 controls fit in a single call. Check its status and the write byte count. A partial write needs a separate decision for the remaining bytes. Even a full write only confirms delivery to the PTY. Check the program output for its effect. An unacknowledged control may be lost or have an unknown outcome. Do not resend it under a fresh ID without checking.
 
 Use synthetic inputs. Controls and output are private session events visible to the owner. Output is capped at 8,192 bytes. A detected secret can withhold output. Earlier chunks cannot be recalled and split values can escape recognition. The model receives the outcome without the transcript. The command has up to 90 seconds of wall time, subject to its run deadline, with the usual CPU and memory limits. The launcher times out at 105 seconds and the outer exchange at 115 seconds. Cancelling the run interrupts the exchange. Check `guest_allocated` and `unconfirmed_command` as for [other commands](ARCHITECTURE.md#workspace-operations). A replacement worker cannot attach to a lost serial stream. It reclaims the guest and never automatically relaunches an uncertain command.
+
+### Terminal service previews
+
+Migrate and [rebuild the launcher](#disposable-kvm-executor). Configure a separate identity with `"preview_only":true` and a unique ID such as `display` within the same tenant and user. Give it a separate token. It cannot approve, control a terminal, read session files or access the journal. Never assign its ID to someone else during an outstanding grant. Revoke before rotating an identity to a new recipient.
+
+1. Approve an [interactive terminal](#interactive-terminals) for the exact foreground server. For a synthetic example, include a short UTF-8 `index.html` in the snapshot and use `["python","-u","-m","http.server","8011","--bind","127.0.0.1"]`. Wait for the startup message. The initial terminal approval alone exposes no service.
+2. Check that fetching the root is safe to repeat and that the named viewer may see anything this program could return. Both the readiness probe and each read send a real `GET /`. A program can act on that request, read any file in its guest, or change its response. Do not offer sensitive inputs. A pattern check on the returned text can miss secrets.
+3. With an approval-enabled owner credential, send the following JSON to `POST /runs/{id}/previews`. Use the actual generation and call ID and a fresh 32-character lowercase hexadecimal grant ID. Select a port from 1024 to 65535 and a lifetime of 1–90 seconds. The clock starts on grant. An earlier command exit, loss of lease, cancellation or run deadline cuts access short.
+
+```json
+{"call_id":"b362ed10-613b-4350-9db6-9bfa51d084eb","generation":2,"id":"4bc37683c5bf414a8b76f81082b201de","port":8011,"viewer":"display","seconds":45}
+```
+
+A 201 response gives the relative `path` and `expires_at` after a successful probe. An identical retry recovers the same grant without extending it. A changed request with the same ID returns 409. A failed probe gives no address. Check [response limits](ARCHITECTURE.md#workspace-operations), the server output and the journal before requesting a new grant. Each terminal allows 16 grants and 32 viewer requests in total.
+
+Give only the path to the designated viewer. Use that viewer's bearer token for a GET on the exact path. Do not add query parameters, a body, an upgrade or a target URL. Display the JSON `text` field as plain text. Never insert it as HTML. The path grants no authority on its own. There is no forwarding of cookies or credentials, subresource loading, file download or script execution by the runtime.
+
+Use an approval-enabled credential to `DELETE` the same path to revoke it, even if a read is pending. Repeating revocation returns 204. Revocation blocks later delivery checks. It cannot undo a request already sent to the guest or recall bytes already released. A 410 indicates expiry or revocation. A 409 can indicate a stale terminal, another outstanding read, a refused response or a missing acknowledgement. Check for `preview.dispatch` and `preview.result` before making another request. The service waits about four seconds for an exchange. It never automatically repeats an uncertain read.
 
 ### Import selected Git files
 

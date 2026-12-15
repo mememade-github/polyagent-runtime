@@ -59,6 +59,8 @@ def test_credentials():
         Principal(tenant="one", user="alex", token=token_urlsafe())
     with pytest.raises(ValueError):
         create_app(None, [p, person("one", id=p.token.get_secret_value())])
+    with pytest.raises(ValueError):
+        create_app(None, [p.model_copy(update={"approve": True, "preview_only": True})])
     create_app(None, [p, person("another", id=p.id)])
 
 

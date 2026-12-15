@@ -1,6 +1,7 @@
 """Loopback API. Bind each bearer credential to an owner at startup."""
 
 import json
+import re
 from contextlib import asynccontextmanager
 from hmac import compare_digest
 from threading import Event, Thread
@@ -19,7 +20,7 @@ from .git_snapshot import GitSource
 from .harness import Read
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
-from .workspace import Check, Control
+from .workspace import Check, Control, Preview
 
 
 def unique_fields(pairs):
@@ -68,6 +69,7 @@ class Principal(Input):
     tenant: str = Field(pattern=r"^[\w.-]{1,64}$")
     user: str = Field(pattern=r"^[\w.-]{1,64}$")
     approve: bool = False
+    preview_only: bool = False
     # A configured name for the credential, recorded with decisions. Never the token.
     id: str = Field(pattern=r"^[\w.-]{1,64}$")
 
@@ -117,6 +119,7 @@ def create_app(
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
         not credentials
+        or any(p.approve and p.preview_only for p in principals)
         or len(credentials) != len(principals)
         or len({(p.owner, p.id) for p in principals}) != len(principals)
         or any(p.id in credentials for p in principals)
@@ -154,13 +157,19 @@ def create_app(
 
     app.router.route_class = RequestRoute
 
-    def authenticate(request: Request) -> Principal:
+    def identify(request: Request) -> Principal:
         values = request.headers.getlist("authorization")
         if len(values) == 1 and values[0].isascii():
             for key, principal in credentials.items():
                 if compare_digest(values[0], "Bearer " + key):
                     return principal
         raise HTTPException(status_code=401, detail="unauthorized")
+
+    def authenticate(request: Request) -> Principal:
+        principal = identify(request)
+        if principal.preview_only:
+            raise HTTPException(403, "preview_only")
+        return principal
 
     Caller = Annotated[Principal, Depends(authenticate)]
 
@@ -290,6 +299,49 @@ def create_app(
     @app.get("/runs/{run_id}/jobs")
     def run_jobs(run_id: UUID, caller: Caller):
         return store.jobs(caller.owner, run_id=str(run_id))
+
+    @app.post("/runs/{run_id}/previews", status_code=201)
+    def grant_preview(run_id: UUID, body: Preview, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        if not any(
+            p.owner == caller.owner and p.id == body.viewer and p.preview_only for p in principals
+        ):
+            raise HTTPException(422, "invalid_viewer")
+        expires = store.grant_preview(caller.owner, str(run_id), body, caller.id)
+        return {"path": f"/runs/{run_id}/previews/{body.id}", "expires_at": expires}
+
+    @app.delete("/runs/{run_id}/previews/{grant_id}", status_code=204)
+    def revoke_preview(run_id: UUID, grant_id: str, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        if not re.fullmatch(r"[a-f0-9]{32}", grant_id):
+            raise HTTPException(422, "invalid_preview")
+        store.revoke_preview(caller.owner, str(run_id), grant_id, caller.id)
+
+    @app.get("/runs/{run_id}/previews/{grant_id}")
+    def view_preview(run_id: UUID, grant_id: str, request: Request):
+        viewer = identify(request)
+        if not viewer.preview_only:
+            raise HTTPException(403, "viewer_required")
+        if (
+            not re.fullmatch(r"[a-f0-9]{32}", grant_id)
+            or request.scope["query_string"]
+            or "upgrade" in request.headers
+            or "transfer-encoding" in request.headers
+            or request.headers.get("content-length", "0") != "0"
+            or request.scope["raw_path"] != f"/runs/{run_id}/previews/{grant_id}".encode()
+        ):
+            raise HTTPException(422, "invalid_preview")
+        text = store.read_preview(viewer.owner, str(run_id), grant_id, viewer.id)
+        return JSONResponse(
+            {"text": text},
+            headers={
+                "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
 
     @app.post("/runs/{run_id}/terminal", status_code=202)
     def control(run_id: UUID, body: Control, caller: Caller):

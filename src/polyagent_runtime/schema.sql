@@ -183,6 +183,41 @@ END $$;
 
 ALTER POLICY release_once ON guests WITH CHECK (released_at IS NOT NULL OR last_check IS NOT NULL);
 
+-- Losing this exchange invalidates the address. Durable grants and receipt
+-- metadata remain in events. Never reconstruct a live grant from a backup.
+CREATE UNLOGGED TABLE IF NOT EXISTS previews (
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    grant_id text NOT NULL,
+    call_id text NOT NULL,
+    generation bigint NOT NULL,
+    viewer text NOT NULL,
+    port integer NOT NULL CHECK (port BETWEEN 1024 AND 65535),
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz,
+    request_id text NOT NULL,
+    requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    dispatched text,
+    answered text,
+    status text CHECK (status IN ('ready','ok','unavailable')),
+    body text CHECK (octet_length(body) <= 2048),
+    PRIMARY KEY (run_id,grant_id),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id),
+    FOREIGN KEY (run_id,call_id) REFERENCES guests(run_id,call_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS preview_grant ON events(run_id,(data->>'id'))
+    WHERE kind='preview.granted';
+
+DO $$
+BEGIN
+    CREATE POLICY live_preview ON previews AS RESTRICTIVE FOR UPDATE TO polyagent_api
+        USING (revoked_at IS NULL) WITH CHECK (body IS NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 -- Start the clock at first claim. Neither a review nor reclaim resets it.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
 CREATE INDEX IF NOT EXISTS waiting_run_deadlines ON runs (mode, deadline)
@@ -262,7 +297,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -324,9 +359,9 @@ WITH CHECK (
     END);
 ALTER POLICY event_writer ON events WITH CHECK (
     CASE current_user
-        WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled')
+        WHEN 'polyagent_api' THEN kind IN ('run.queued', 'run.cancelled', 'preview.read')
         WHEN 'polyagent_approver' THEN kind IN (
-            'terminal.input', 'approval.granted', 'approval.rejected', 'approval.expired')
+            'preview.granted', 'preview.revoked', 'terminal.input', 'approval.granted', 'approval.rejected', 'approval.expired')
             OR (actor=user_id AND (
                     (kind='limit.exceeded' AND data='{"error":"time_limit"}'::jsonb)
                  OR (kind='run.failed' AND data='{"error":"time_limit","usage":null}'::jsonb))
@@ -334,7 +369,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.status='awaiting_approval' AND r.deadline <= r.approval_until
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
-            'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack',
+            'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack',
             'run.claimed', 'approval.requested', 'tool.started', 'tool.completed', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
@@ -347,6 +382,10 @@ GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_wo
 GRANT UPDATE(seq) ON sessions TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON sessions, runs, memories TO polyagent_api;
+GRANT SELECT ON previews TO polyagent_api, polyagent_worker;
+GRANT INSERT ON previews TO polyagent_approver;
+GRANT UPDATE(request_id,requested_at,revoked_at,body) ON previews TO polyagent_api;
+GRANT UPDATE(dispatched,answered,status,body) ON previews TO polyagent_worker;
 GRANT SELECT, INSERT ON delivery_receipts TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;

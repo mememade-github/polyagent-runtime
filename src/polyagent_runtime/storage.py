@@ -2,9 +2,11 @@
 
 import json
 import re
+import time
 from contextlib import contextmanager
 from hashlib import sha256
 from importlib.resources import files
+from uuid import uuid4
 
 import psycopg
 from psycopg import sql
@@ -431,6 +433,11 @@ class Store:
                           AND (current_user='polyagent_approver' OR (
                             has_table_privilege('workspace_revisions','SELECT')
                             AND has_table_privilege('workspace_revisions','INSERT')))
+                          AND CASE WHEN current_user='polyagent_approver'
+                              THEN has_table_privilege(to_regclass('previews'),'INSERT')
+                              ELSE has_table_privilege(to_regclass('previews'),'SELECT')
+                                  AND has_column_privilege(to_regclass('previews'),'body','UPDATE')
+                              END
                           AND has_table_privilege('events', 'INSERT')
                           AND has_column_privilege('sessions','seq','UPDATE')
                           AND has_column_privilege('runs','status','UPDATE')
@@ -540,7 +547,7 @@ class Store:
             (run["session_id"],),
         ).fetchone()
         _require(row, "conflict")
-        if kind == "terminal.input":
+        if kind in ("terminal.input", "preview.granted", "preview.revoked"):
             # Lock and read as the API, then require the approval role for the write.
             db.execute("SET LOCAL ROLE polyagent_approver")
         db.execute(
@@ -1321,7 +1328,203 @@ class Store:
                 (slot["run_id"], slot["call_id"]),
             )
             _require(updated.rowcount == 1, "conflict")
+            db.execute(
+                "UPDATE previews SET body=NULL WHERE run_id=%s AND call_id=%s",
+                (slot["run_id"], slot["call_id"]),
+            )
             return True
+
+    def _live_terminal(self, db, run, generation, call_id):
+        _require(
+            self.workspace_image
+            and run["workspace_image"] == self.workspace_image
+            and _time_remaining(db, run),
+            "conflict",
+        )
+        _owns_lease(db, run, generation)
+        ready = db.execute(
+            """SELECT 1 FROM events e JOIN guests g ON g.run_id=e.run_id
+            AND g.call_id=e.data->>'call_id'
+            WHERE e.kind='terminal.ready' AND e.run_id=%s AND e.generation=%s
+            AND g.call_id=%s AND g.released_at IS NULL""",
+            (run["id"], generation, call_id),
+        ).fetchone()
+        _require(ready, "conflict")
+
+    def grant_preview(self, owner, run_id, request: ws.Preview, by):
+        item = {**request.model_dump(), "by": by}
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            self._live_terminal(db, run, request.generation, request.call_id)
+            previous = db.execute(
+                """SELECT data FROM events WHERE run_id=%s AND kind='preview.granted'
+                   AND data->>'id'=%s""",
+                (run_id, request.id),
+            ).fetchone()
+            if previous:
+                _require(previous["data"] == item, "conflict")
+            else:
+                count = db.execute(
+                    """SELECT count(*) AS total FROM events WHERE run_id=%s AND generation=%s
+                    AND kind='preview.granted'""",
+                    (run_id, request.generation),
+                ).fetchone()
+                _require(count["total"] < 16, "conflict")
+                self._append(db, {**run, "worker": by}, "preview.granted", item)
+                db.execute(
+                    """INSERT INTO previews (run_id,session_id,tenant_id,user_id,grant_id,
+                    call_id,generation,viewer,port,expires_at,request_id)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    clock_timestamp()+make_interval(secs=>%s),%s)""",
+                    (
+                        run_id,
+                        run["session_id"],
+                        *owner,
+                        request.id,
+                        request.call_id,
+                        request.generation,
+                        request.viewer,
+                        request.port,
+                        request.seconds,
+                        request.id,
+                    ),
+                )
+        return self._wait_preview(owner, run_id, request.id, request.viewer)
+
+    def revoke_preview(self, owner, run_id, grant_id, by):
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            row = db.execute(
+                "SELECT revoked_at FROM previews WHERE run_id=%s AND grant_id=%s",
+                (run_id, grant_id),
+            ).fetchone()
+            _require(row, "not_found")
+            if row["revoked_at"] is None:
+                db.execute(
+                    """UPDATE previews SET body=NULL,revoked_at=clock_timestamp()
+                        WHERE run_id=%s AND grant_id=%s""",
+                    (run_id, grant_id),
+                )
+                self._append(
+                    db, {**run, "worker": by}, "preview.revoked", {"id": grant_id, "by": by}
+                )
+
+    def _preview(self, db, run, grant_id, viewer):
+        row = db.execute(
+            """SELECT *,expires_at>clock_timestamp() AS live,
+                      requested_at>clock_timestamp()-interval '4 seconds' AS recent
+                FROM previews WHERE run_id=%s AND grant_id=%s AND viewer=%s""",
+            (run["id"], grant_id, viewer),
+        ).fetchone()
+        _require(row, "not_found")
+        _require(row["live"] and row["revoked_at"] is None, "expired")
+        self._live_terminal(db, run, row["generation"], row["call_id"])
+        _require(row["status"] != "unavailable", "conflict")
+        return row
+
+    def read_preview(self, owner, run_id, grant_id, viewer):
+        request_id = "read-" + uuid4().hex
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            row = self._preview(db, run, grant_id, viewer)
+            _require(row["answered"] == row["request_id"] and row["body"] is None, "conflict")
+            count = db.execute(
+                """SELECT count(*) AS total FROM events WHERE run_id=%s AND generation=%s
+                AND kind='preview.read'""",
+                (run_id, row["generation"]),
+            ).fetchone()
+            _require(count["total"] < 32, "conflict")
+            db.execute(
+                """UPDATE previews SET request_id=%s, requested_at=clock_timestamp()
+                    WHERE run_id=%s AND grant_id=%s""",
+                (request_id, run_id, grant_id),
+            )
+            self._append(
+                db, {**run, "worker": viewer}, "preview.read", {"id": request_id, "grant": grant_id}
+            )
+        return self._wait_preview(owner, run_id, grant_id, viewer, request_id)
+
+    def _wait_preview(self, owner, run_id, grant_id, viewer, request_id=None):
+        # Release the run lock between observations. Never requeue a lost request.
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            with self._transaction("api", owner) as db:
+                run = _run(db, run_id)
+                page = self._preview(db, run, grant_id, viewer)
+                if request_id is None and page["status"] in ("ok", "ready"):
+                    return page["expires_at"]
+                if request_id:
+                    _require(page["request_id"] == request_id, "conflict")
+                    if page["answered"] == request_id:
+                        _require(page["body"] is not None and page["recent"], "conflict")
+                        db.execute(
+                            "UPDATE previews SET body=NULL WHERE run_id=%s AND grant_id=%s",
+                            (run_id, grant_id),
+                        )
+                        # Clearing can wait for a concurrent release. Check the
+                        # authority and database clock again after acquiring the row.
+                        current = self._preview(db, run, grant_id, viewer)
+                        _require(current["recent"], "conflict")
+                        return page["body"]
+                _require(page["recent"], "conflict")
+            time.sleep(0.075)
+        raise StorageError("conflict")
+
+    def _next_preview(self, db, run, call_id):
+        row = db.execute(
+            """SELECT * FROM previews WHERE run_id=%s AND generation=%s AND call_id=%s
+               AND revoked_at IS NULL AND expires_at>clock_timestamp()
+               AND requested_at>clock_timestamp()-interval '4 seconds'
+               AND dispatched IS DISTINCT FROM request_id ORDER BY requested_at LIMIT 1""",
+            (run["id"], run["generation"], call_id),
+        ).fetchone()
+        if not row:
+            return None
+        grant, request = row["grant_id"], row["request_id"]
+        db.execute(
+            "UPDATE previews SET dispatched=request_id WHERE run_id=%s AND grant_id=%s",
+            (run["id"], grant),
+        )
+        action = {
+            "id": request,
+            "grant": grant,
+            "port": row["port"],
+            "action": "probe" if request == grant else "preview",
+        }
+        self._append(db, run, "preview.dispatch", {**action, "call_id": call_id})
+        return action
+
+    def _preview_result(self, db, run, call_id, page):
+        row = db.execute(
+            """SELECT grant_id,revoked_at IS NULL AND expires_at>clock_timestamp()
+                     AND requested_at>clock_timestamp()-interval '4 seconds' AS live
+               FROM previews WHERE run_id=%s AND generation=%s AND call_id=%s
+               AND dispatched=%s AND dispatched=request_id AND answered IS DISTINCT FROM dispatched""",
+            (run["id"], run["generation"], call_id, page["id"]),
+        ).fetchone()
+        # An unlogged exchange can disappear on database recovery.
+        if not row:
+            return
+        status = "unavailable"
+        body = None
+        if row["live"]:
+            if row["grant_id"] == page["id"]:
+                if page["status"] == "ready":
+                    status = "ready"
+            elif page["status"] == "ok" and not ws.SECRET.search(page["text"]):
+                body = page["text"]
+                status = "ok"
+        db.execute(
+            """UPDATE previews SET answered=dispatched,status=%s,body=%s
+                WHERE run_id=%s AND grant_id=%s""",
+            (status, body, run["id"], row["grant_id"]),
+        )
+        self._append(
+            db,
+            run,
+            "preview.result",
+            {"grant": row["grant_id"], "id": page["id"], "status": status},
+        )
 
     def terminal_input(self, owner, run_id, request: ws.Control, by):
         try:
@@ -1338,23 +1541,7 @@ class Store:
             if current:
                 _require(current["data"] == item, "conflict")
                 return
-            _require(
-                run["status"] == "running"
-                and run["generation"] == request.generation
-                and self.workspace_image
-                and run["workspace_image"] == self.workspace_image
-                and _time_remaining(db, run),
-                "conflict",
-            )
-            _owns_lease(db, run, request.generation)
-            ready = db.execute(
-                """SELECT 1 FROM events e JOIN guests g ON g.run_id=e.run_id
-                AND g.call_id=e.data->>'call_id'
-                WHERE e.kind='terminal.ready' AND e.run_id=%s AND e.generation=%s
-                AND g.call_id=%s AND g.released_at IS NULL""",
-                (run_id, request.generation, request.call_id),
-            ).fetchone()
-            _require(ready, "conflict")
+            self._live_terminal(db, run, request.generation, request.call_id)
             counts = db.execute(
                 """SELECT count(*) FILTER(WHERE kind='terminal.input') AS sent,
                 count(*) FILTER(WHERE kind='terminal.ack') AS acked FROM events
@@ -1400,6 +1587,8 @@ class Store:
                     },
                 )
             _require(frame["pid"] == pid, "conflict")
+            if "preview" in frame:
+                self._preview_result(db, run, call["id"], frame["preview"])
             self._terminal_ack(db, run, call["id"], frame["ack"])
             output = frame.get("stdout", "")
             if not withheld and (output != previous or frame.get("output_withheld")):
@@ -1439,7 +1628,7 @@ class Store:
                         db, run, "terminal.dispatch", {"call_id": call["id"], "id": control.id}
                     )
                     return {k: v for k, v in item.items() if k not in ("generation", "call_id")}
-                return None
+                return self._next_preview(db, run, call["id"])
 
         return handle, observe
 
@@ -1527,12 +1716,37 @@ class Store:
                           AND call_id=%s AND generation=%s AND container_id=%s AND released_at IS NULL""",
                         (run_id, call["id"], generation, container),
                     )
+                    db.execute(
+                        "UPDATE previews SET body=NULL WHERE run_id=%s AND call_id=%s",
+                        (run_id, call["id"]),
+                    )
 
             return released
 
         def active():
             with self._leased(run_id, generation):
                 pass
+
+        @contextmanager
+        def preview_guard(preview):
+            # The controller calls back only when its pipe is writable. Keep
+            # the same run lock used by cancellation and revocation through handoff.
+            with self._leased(run_id, generation) as (db, _):
+                allowed = db.execute(
+                    """SELECT 1 FROM previews WHERE run_id=%s AND generation=%s AND call_id=%s
+                       AND grant_id=%s AND dispatched=%s AND dispatched=request_id AND port=%s
+                       AND revoked_at IS NULL AND expires_at>clock_timestamp()
+                       AND requested_at>clock_timestamp()-interval '4 seconds'""",
+                    (
+                        run_id,
+                        generation,
+                        call["id"],
+                        preview["grant"],
+                        preview["id"],
+                        preview["port"],
+                    ),
+                ).fetchone()
+                yield bool(allowed)
 
         interactive = call["name"] == "open_terminal"
         options = {}
@@ -1541,6 +1755,7 @@ class Store:
             options = {
                 "screen": (call["args"]["rows"], call["args"]["columns"]),
                 "handle": control,
+                "preview_guard": preview_guard,
             }
         try:
             command = executor.run(

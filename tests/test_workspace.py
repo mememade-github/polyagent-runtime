@@ -15,7 +15,7 @@ from polyagent_runtime.executor import Executor
 from polyagent_runtime.gateway import Gateway
 from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import StorageError, Store
-from polyagent_runtime.workspace import POLICY
+from polyagent_runtime.workspace import POLICY, Preview
 
 KEY = "test-gateway"
 IMAGE = "sha256:" + "a" * 64
@@ -557,7 +557,7 @@ def test_missing_usage_exhausts_allowance_before_workspace_approval(db):
     assert not any(e["kind"].startswith(("approval.", "tool.")) for e in store.events(owner, run))
 
 
-@pytest.mark.parametrize("interactive", [False, True])
+@pytest.mark.parametrize("interactive", [False, True, "service"])
 def test_worker_death_reaps_only_the_original_guest(db, interactive):
     import subprocess
     import sys
@@ -574,6 +574,16 @@ def test_worker_death_reaps_only_the_original_guest(db, interactive):
         if interactive
         else proposal("run_command", {"argv": ["sleep", "60"]})
     )
+    if interactive == "service":
+        operation["args"]["argv"] = [
+            "python",
+            "-u",
+            "-m",
+            "http.server",
+            "8033",
+            "--bind",
+            "127.0.0.1",
+        ]
     job = grant(db, run, generation, operation)
     executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
     code = """
@@ -608,6 +618,21 @@ store.execute_workspace(rid,generation,call,executor)
                 break
             time.sleep(0.15)
         assert not store.reap_guest(executor)
+        if interactive == "service":
+            while "Serving HTTP" not in str(store.events(owner, run)):
+                assert child.poll() is None and time.monotonic() < end
+                time.sleep(0.1)
+            grant_id = uuid4().hex
+            request = Preview(
+                id=grant_id,
+                call_id=operation["id"],
+                generation=job["generation"],
+                viewer="review",
+                port=8033,
+                seconds=60,
+            )
+            store.grant_preview(owner, run, request, "operator")
+            assert "test_maths.py" in store.read_preview(owner, run, grant_id, "review")
         child.kill()
         assert child.wait(timeout=10) < 0
         cid = slot["container_id"]
@@ -619,6 +644,9 @@ store.execute_workspace(rid,generation,call,executor)
         assert backend._present(cid) == cid
         with store._transaction("worker", owner) as conn:
             conn.execute("UPDATE runs SET lease_until=clock_timestamp() WHERE id=%s", (run,))
+        if interactive == "service":
+            with pytest.raises(StorageError, match="conflict"):
+                store.read_preview(owner, run, grant_id, "review")
         assert store.claim("blocked", 60, "agent") is None
         assert store.get_run(owner, run)["guest_allocated"]
         with FakeInference(KEY) as fake:
@@ -629,6 +657,10 @@ store.execute_workspace(rid,generation,call,executor)
         state = store.get_run(owner, run)
         assert not backend._present(cid) and not state["guest_allocated"]
         assert state["error"] == "command_unresolved" and state["unconfirmed_command"]
+        if interactive == "service":
+            with pytest.raises(StorageError, match="conflict"):
+                store.read_preview(owner, run, grant_id, "review")
+            assert sum(e["kind"] == "preview.read" for e in store.events(owner, run)) == 1
         assert not store.reap_guest(executor)
         assert sum(e["kind"] == "tool.started" for e in store.events(owner, run)) == 1
         assert store.enqueue(owner, sid, "next", "next", "agent", workspace=True) != run
@@ -1277,3 +1309,82 @@ def test_workspace_file_and_versioned_memory_keep_their_own_grants(db):
     assert "file marker" in fake.requests[1]["messages"][-1]["content"]
     assert "memory marker" not in json.dumps(fake.requests[1])
     assert fake.requests[2]["messages"][-1]["content"] == "memory marker"
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_revoke_preview_while_waiting_to_write(db, monkeypatch, expire):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from polyagent_runtime import executor as backend
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, _ = db
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    run, generation = setup_run(db)
+    operation = proposal(
+        "open_terminal",
+        {
+            "argv": ["python", "-u", "-m", "http.server", "8044", "--bind", "127.0.0.1"],
+            "rows": 24,
+            "columns": 80,
+        },
+    )
+    job = grant(db, run, generation, operation)
+    waiting = Event()
+    resume = Event()
+    armed = Event()
+
+    class SlowPipe(backend.selectors.DefaultSelector):
+        def select(self, timeout=None):
+            ready = super().select(timeout)
+            if armed.is_set() and any(mask & backend.selectors.EVENT_WRITE for _, mask in ready):
+                events = store.events(owner, run)
+                if any(
+                    e["kind"] == "preview.dispatch" and e["data"]["action"] == "preview"
+                    for e in events
+                ):
+                    armed.clear()
+                    waiting.set()
+                    assert resume.wait(5)
+            return ready
+
+    monkeypatch.setattr(backend.selectors, "DefaultSelector", SlowPipe)
+    current = job["generation"]
+    request = Preview(
+        id=uuid4().hex,
+        call_id=operation["id"],
+        generation=current,
+        viewer="display",
+        port=8044,
+        seconds=2 if expire else 60,
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        worker = pool.submit(store.execute_workspace, run, current, job["approved"], executor)
+        try:
+            deadline = time.monotonic() + 20
+            while "Serving HTTP" not in str(store.events(owner, run)):
+                assert time.monotonic() < deadline and not worker.done()
+                time.sleep(0.1)
+            store.grant_preview(owner, run, request, "owner")
+            armed.set()
+            view = pool.submit(store.read_preview, owner, run, request.id, "display")
+            assert waiting.wait(4)
+            if expire:
+                time.sleep(2.1)
+            else:
+                store.revoke_preview(owner, run, request.id, "owner")
+            resume.set()
+            with pytest.raises(StorageError, match="expired"):
+                view.result(timeout=5)
+            # Another successful probe proves the controller kept running.
+            store.grant_preview(owner, run, request.model_copy(update={"id": uuid4().hex}), "owner")
+            events = store.events(owner, run)
+            output = "".join(e["data"]["text"] for e in events if e["kind"] == "terminal.output")
+            assert output.count("GET / HTTP/1.0") == 2, output
+            assert sum(e["kind"] == "preview.result" for e in events) == 2
+        finally:
+            resume.set()
+            store.cancel(owner, run)

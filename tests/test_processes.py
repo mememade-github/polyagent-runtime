@@ -640,3 +640,173 @@ print('total',v+int(input()))
                 c.get(url).json()["status"] == "succeeded"
                 and not c.get(url).json()["guest_allocated"]
             )
+
+
+def test_preview_grant_delivery_and_inflight_revocation(store, processes):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime
+
+    image = os.getenv("RUNTIME_TEST_KVM_IMAGE")
+    if not image:
+        pytest.skip("Requires KVM")
+    store = Store(store.dsn, workspace_image=image)
+    owner = (uuid4().hex, "operator")
+    sid = store.create_session(owner)
+    source = r"""import socket,time
+with socket.socket() as server:
+    server.bind(('127.0.0.1',8011))
+    server.listen()
+    print('listening')
+    for n in range(1,30):
+        with server.accept()[0] as c:
+            request=b''
+            while not request.endswith(b'\r\n\r\n'):
+                block=c.recv(1024)
+                assert block
+                request+=block
+            assert request==b'GET / HTTP/1.0\r\nHost: 127.0.0.1:8011\r\nConnection: close\r\n\r\n'
+            print('received',n)
+            if n in (3,5): time.sleep(1.1)
+            data=f'<script>read({n})</script>'.encode()
+            if n==7: data=b'password'+b'=synthetic'
+            c.sendall(b'HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=b\r\nContent-Length: %d\r\n\r\n'%len(data)+data)
+"""
+    store.put_workspace(owner, sid, {"web.py": source}, 0)
+    identities = [
+        {
+            "tenant": owner[0],
+            "user": user,
+            "approve": approve,
+            "preview_only": limited,
+            "id": label,
+            "token": token_urlsafe(),
+        }
+        for user, approve, limited, label in [
+            ("operator", True, False, "owner"),
+            ("operator", False, False, "ordinary"),
+            ("operator", False, True, "display"),
+            ("operator", False, True, "second"),
+            ("other", False, True, "display"),
+        ]
+    ]
+    args = {"argv": ["python", "-u", "web.py"], "rows": 25, "columns": 80}
+    with FakeInference(
+        KEY, replies=[tool_call(json.dumps(args), name="open_terminal"), text("done")]
+    ) as fake:
+        env = environment(
+            store,
+            fake,
+            RUNTIME_KVM_IMAGE=image,
+            RUNTIME_KVM_GID=os.environ["RUNTIME_TEST_KVM_GID"],
+            RUNTIME_IDENTITIES=json.dumps(identities),
+        )
+        port = free_port()
+        start(processes, env, "serve", "--external-worker", "--port", str(port))
+        run = store.enqueue(owner, sid, "serve", "show the service", "agent", workspace=True)
+        assert once(processes, env) == "processed"
+        grant = approve(store, owner, run)
+        worker = start(processes, env, "once")
+        root = f"/runs/{run}"
+
+        def headers(i):
+            return {"Authorization": "Bearer " + identities[i]["token"]}
+
+        def listening():
+            assert worker.poll() is None, worker.communicate()
+            return "listening" in str(store.events(owner, run))
+
+        until(listening, "guest web service", 20)
+        generation = next(
+            e["generation"] for e in store.events(owner, run) if e["kind"] == "terminal.ready"
+        )
+        terminal = {"generation": generation, "call_id": grant["call"]["id"]}
+        item = {**terminal, "id": uuid4().hex, "viewer": "display", "port": 8011, "seconds": 60}
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7) as c:
+
+            def request(i=0, **extra):
+                return c.post(root + "/previews", headers=headers(i), json={**item, **extra})
+
+            def read(path, i=2, **kwargs):
+                return c.get(path, headers={**headers(i), **kwargs})
+
+            assert request(1).status_code == 403 and request(2).status_code == 403
+            assert request(viewer="ordinary").status_code == 422
+            assert request(generation=generation + 1).status_code == 409
+            assert request(call_id="wrong").status_code == 409
+            assert request(port=80).status_code == 422 and request(path="/").status_code == 422
+            assert request(id=uuid4().hex, port=8020).status_code == 409
+            first = request().raise_for_status().json()
+            path = first["path"]
+            assert request().json() == first
+            assert request(port=8012).status_code == 409
+            assert c.get(path).status_code == 401 and read(path, 0).status_code == 403
+            assert read(path, 3).status_code == 404 and read(path, 4).status_code == 404
+            assert read(root + "/events").status_code == 403
+            assert read("/sessions/" + sid + "/workspace").status_code == 403
+            assert c.delete(path, headers=headers(2)).status_code == 403
+            assert (
+                c.post(
+                    root + "/terminal",
+                    headers=headers(2),
+                    json={**terminal, "action": "stop", "id": uuid4().hex},
+                ).status_code
+                == 403
+            )
+            assert read(path + "?port=9011").status_code == 422
+            assert read(path + "/http://localhost:9/").status_code == 404
+            assert read(path, Upgrade="websocket").status_code == 422
+            page = read(path, Cookie="a=private").raise_for_status()
+            assert page.json() == {"text": "<script>read(2)</script>"}
+            assert page.headers["content-type"] == "application/json"
+            assert page.headers["x-content-type-options"] == "nosniff"
+            assert page.headers["cache-control"] == "no-store"
+            assert (
+                "sandbox" in page.headers["content-security-policy"]
+                and "set-cookie" not in page.headers
+            )
+            with store._transaction("api", owner) as db:
+                assert not db.execute("SELECT FROM previews WHERE body IS NOT NULL").fetchone()
+            with store._transaction("api", (owner[0], "other")) as db:
+                assert not db.execute("SELECT FROM previews").fetchone()
+
+            with ThreadPoolExecutor() as pool:
+                pending = pool.submit(read, path)
+                until(
+                    lambda: kinds(store, owner, run).count("preview.dispatch") == 4,
+                    "read dispatch",
+                    4,
+                )
+                sleep(0.45)
+                assert read(path).status_code == 409
+                assert c.delete(path, headers=headers(0)).status_code == 204
+                assert pending.result().status_code == 410
+            assert read(path).status_code == 410 and request().status_code == 410
+            assert c.delete(path, headers=headers(0)).status_code == 204
+            short = request(id=uuid4().hex, seconds=3).raise_for_status().json()
+            expire = datetime.fromisoformat(short["expires_at"])
+            sleep(max(0, (expire - datetime.now(UTC)).total_seconds() - 0.85))
+            assert read(short["path"]).status_code == 410
+            hidden = request(id=uuid4().hex).raise_for_status().json()["path"]
+            assert read(hidden).status_code == 409
+            final = request(id=uuid4().hex).raise_for_status().json()["path"]
+            assert read(final).json() == {"text": "<script>read(9)</script>"}
+            stop = {**terminal, "id": uuid4().hex, "action": "stop"}
+            assert c.post(root + "/terminal", headers=headers(0), json=stop).status_code == 202
+            assert result(worker) == "processed"
+            assert read(final).status_code == 409
+            events = store.events(owner, run)
+            assert kinds(store, owner, run).count("preview.revoked") == 1
+            assert "received 9" in str(events)
+            assert "read(9)" not in str(events) + str(fake.requests)
+            assert [e["data"]["status"] for e in events if e["kind"] == "preview.result"] == [
+                "unavailable",
+                "ready",
+                "ok",
+                "unavailable",
+                "ready",
+                "unavailable",
+                "ready",
+                "unavailable",
+                "ready",
+                "ok",
+            ]
