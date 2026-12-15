@@ -551,6 +551,32 @@ The command rechecks the session revision, original Git blobs and local checkout
 
 If a reply is lost, repeat the same command with the original digest. An existing destination can only return a matching clean commit. On any conflict or hook failure, inspect both worktrees and the branch before doing further work. An incomplete checkout or a rejected or altered commit can remain for inspection. Keep unrelated edits. The command never resets a branch, removes a worktree or publishes anything.
 
+### Publish to a registered bare Git receiver
+
+This path transfers Git objects between two trusted, separately managed repositories on the same protected filesystem. It needs direct access to both. Use a dedicated private bare receiver with the same object format, a matching baseline branch, no object alternates and no external writers to the receipt namespace. The operator must be allowed to install objects and create refs directly. This uses Git pack transfer and ref transactions. It does not implement hosted branch protection or run receive-pack hooks. Do not point it at a hosted repository's backing store. Keep these repositories off mirrors that publish private refs.
+
+1. Complete [local review](#commit-a-reviewed-workspace-locally). Independently verify the destination, its access rules and what a newly visible branch can trigger. Use the following commands only on the trusted pair. Set both variables to canonical absolute paths. Keep the registration, filesystem identity, permissions and source fixed through the operation.
+
+```bash
+git -C "$CHECKOUT" config --local polyagent.receiver "$BARE"
+git -C "$BARE" config --local polyagent.acceptFrom "$CHECKOUT"
+polyagent-runtime publish-git "$CHECKOUT" "$RUN_ID" --port 8787
+```
+
+2. Inspect the publication proposal including receiver identity, baseline, destination branch, Git tree, exact commit, author and message. Recheck the original local review and any effects on the receiver. The commit approval covers local changes only. With a separate decision use the **publication** digest.
+
+```bash
+polyagent-runtime publish-git "$CHECKOUT" "$RUN_ID" --approve "$PUBLICATION_DIGEST" --port 8787
+```
+
+3. If the response is lost, query the original operation. This query requires neither the API token nor a running service.
+
+```bash
+polyagent-runtime git-receipt "$CHECKOUT" "$PUBLICATION_DIGEST"
+```
+
+Compare `recorded` and `current`. A `published` response confirms matching receiver refs at lookup. A `moved` result means the branch no longer matches the recorded effect. Preserve intervening work. An `unknown` result means an intent exists without a verifiable receipt. Both outcomes return a nonzero status. Inspect the receiver before any new decision. Object bytes may already be present even if ref creation failed. Never republish on the strength of a missing response. A local edit, branch switch or worktree recovery does not undo publication. This command requests no review and runs no deployment.
+
 ### Required command outputs
 
 Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.

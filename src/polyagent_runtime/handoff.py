@@ -269,12 +269,16 @@ def _confirm(root, review, message):
     return commit
 
 
+def _message(review, approval):
+    return "Apply reviewed runtime changes for " + review["run"] + "\n\nApproval: " + approval
+
+
 def _apply(proposal, approval):
     review = proposal["review"]
     _check(_digest(review) == approval == proposal["digest"], "approval_mismatch")
     root = Path(review["root"])
     target = Path(review["destination"])
-    message = "Apply reviewed runtime changes for " + review["run"] + "\n\nApproval: " + approval
+    message = _message(review, approval)
     _base(root, review)
     present = os.path.lexists(target)
     if not present:
@@ -318,7 +322,7 @@ def _apply(proposal, approval):
     return {**proposal, "commit": commit, "reconciled": present}
 
 
-def handoff(args, token):
+def resolve(args, token):
     response = httpx.get(
         f"http://127.0.0.1:{args.port}/runs/{UUID(args.run_id)}/git-handoff",
         headers={"Authorization": "Bearer " + token},
@@ -330,7 +334,11 @@ def handoff(args, token):
         raise SnapshotError("workspace_advanced")
     run = response.raise_for_status().json()
     _check(run["run_id"] == args.run_id, "wrong_run")
-    proposal = plan(args.repository, run, run["initial"])
+    return plan(args.repository, run, run["initial"])
+
+
+def handoff(args, token):
+    proposal = resolve(args, token)
     if args.approve is not None:
         return _apply(proposal, args.approve)
     return proposal
