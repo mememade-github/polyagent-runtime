@@ -524,6 +524,12 @@ CREATE TABLE IF NOT EXISTS memories (
 
 -- NULL distinguishes a historical attempt without recorded context.
 ALTER TABLE model_attempts ADD COLUMN IF NOT EXISTS history_ids text[];
+ALTER TABLE model_attempts
+    ADD COLUMN IF NOT EXISTS policy_seq bigint,
+    ADD COLUMN IF NOT EXISTS prompt_tokens numeric CHECK (prompt_tokens>=0 AND prompt_tokens=trunc(prompt_tokens)),
+    ADD COLUMN IF NOT EXISTS completion_tokens numeric CHECK (completion_tokens>=0 AND completion_tokens=trunc(completion_tokens)),
+    ADD COLUMN IF NOT EXISTS cached_tokens numeric CHECK (cached_tokens>=0 AND cached_tokens=trunc(cached_tokens)),
+    ADD COLUMN IF NOT EXISTS invalid_detail boolean NOT NULL DEFAULT false;
 
 -- Revisions and reviews are immutable. A retirement is another revision.
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS retired boolean NOT NULL DEFAULT false;
@@ -791,7 +797,7 @@ GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(background_approval) ON runs TO polyagent_approver, polyagent_worker;
 GRANT UPDATE(generation, approval_until, deadline, followup) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
-GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens) ON model_attempts TO polyagent_worker;
+GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens, prompt_tokens, completion_tokens, cached_tokens, invalid_detail) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;
 GRANT SELECT, INSERT, UPDATE(released_at,last_check) ON guests TO polyagent_worker;
 GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at) ON guests TO polyagent_api;

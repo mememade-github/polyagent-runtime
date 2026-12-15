@@ -81,7 +81,13 @@ def test_requests_and_split_stream(caplog):
 
     endpoint = client(respond)
     endpoint.check()
-    assert endpoint.complete(messages, max_tokens=8) == ("Hello 🌍", None, 7, "stop")
+    assert endpoint.complete(messages, max_tokens=8) == (
+        "Hello 🌍",
+        None,
+        7,
+        "stop",
+        gateway.TokenDetail(),
+    )
     assert paths == [
         ("GET", URL + "/models"),
         ("GET", URL + "/models"),
@@ -103,7 +109,7 @@ def test_requests_and_split_stream(caplog):
     ],
 )
 def test_usage_is_optional(stream, total):
-    assert complete(stream) == ("Hello", None, total, "stop")
+    assert complete(stream)[:4] == ("Hello", None, total, "stop")
 
 
 @pytest.mark.parametrize(
@@ -126,6 +132,44 @@ def test_nonstandard_json_in_usage_fails_the_completion(tokens):
         complete(TEXT + stop + DONE)
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"prompt_tokens": True},
+        {"prompt_tokens": 4},
+        {"prompt_tokens_details": "invalid"},
+        {"prompt_tokens_details": {"cached_tokens": 7}},
+        {"prompt_tokens_details": {"cached_tokens": False}},
+        {"prompt_tokens_details": {"cached_tokens": -1}},
+        {"prompt_tokens": None, "prompt_tokens_details": {"cached_tokens": 7}},
+    ],
+)
+def test_unusable_breakdown_never_replaces_the_reported_total(extra):
+    usage = {"prompt_tokens": 6, "completion_tokens": 1, "total_tokens": 7, **extra}
+    reply = complete(TEXT + STOP + event(choices=[], usage=usage) + DONE)
+    assert reply.usage_total == 7 and reply.detail == gateway.TokenDetail(invalid=True)
+
+
+def test_rejected_and_broken_streams_keep_only_an_unambiguous_measurement():
+    usage = {
+        "prompt_tokens": 6,
+        "completion_tokens": 1,
+        "total_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+    event_usage = event(choices=[], usage=usage)
+    for stream in [
+        TEXT + STOP + event_usage,
+        TEXT + event(choices=[choice({}, "length")]) + event_usage + DONE,
+    ]:
+        with pytest.raises(GatewayError) as error:
+            complete(stream)
+        assert error.value.usage == 7 and error.value.detail == gateway.TokenDetail(6, 1, 4)
+    with pytest.raises(GatewayError) as error:
+        complete(TEXT + STOP + event_usage + USAGE + DONE)
+    assert error.value.usage is None and error.value.detail == gateway.TokenDetail()
+
+
 def test_litellm_stripped_report_requires_one_matching_final_usage_chunk():
     envelope = {
         "id": "chatcmpl-1",
@@ -142,7 +186,13 @@ def test_litellm_stripped_report_requires_one_matching_final_usage_chunk():
         "usage": {"prompt_tokens": 36, "completion_tokens": 1, "total_tokens": 37},
     }
     usage = event(**metered)
-    assert complete(text + stop + stripped + usage + DONE) == ("Done", None, 37, "stop")
+    assert complete(text + stop + stripped + usage + DONE) == (
+        "Done",
+        None,
+        37,
+        "stop",
+        gateway.TokenDetail(36, 1),
+    )
     for stream in (
         text + stripped + stop + usage,
         text + stop + stripped,
@@ -374,8 +424,20 @@ CALL = {"id": "call-1", "name": "read_document", "arguments": ARGS}
 def test_tool_stream_variants():
     tools = {"tools": [TOOL], "tool_choice": "auto"}
     # A valid call split across chunks, ending in tool_calls or (some engines) stop.
-    assert complete(tool_call(ARGS, pieces=5), **tools) == ("", CALL, None, "tool_calls")
-    assert complete(tool_call(ARGS, finish="stop"), **tools) == ("", CALL, None, "stop")
+    assert complete(tool_call(ARGS, pieces=5), **tools) == (
+        "",
+        CALL,
+        None,
+        "tool_calls",
+        gateway.TokenDetail(),
+    )
+    assert complete(tool_call(ARGS, finish="stop"), **tools) == (
+        "",
+        CALL,
+        None,
+        "stop",
+        gateway.TokenDetail(),
+    )
     # Content next to a call may be null or empty. Text beside a call is returned, not replayed.
     for content in (None, ""):
         assert complete(tool_call(ARGS, content=content), **tools).call == CALL
@@ -457,7 +519,7 @@ def litellm_tool_stream(later):
 def test_litellm_repeats_the_call_type_on_every_chunk():
     tools = {"tools": [TOOL], "tool_choice": "auto"}
     stream = litellm_tool_stream({"type": "function"})
-    assert complete(stream, **tools) == ("", CALL, 35, "tool_calls")
+    assert complete(stream, **tools) == ("", CALL, 35, "tool_calls", gateway.TokenDetail(30, 5))
     # Only the same type may repeat. A changed type or a repeated id is not one call.
     for later in ({"type": "custom"}, {"type": "function", "id": "call-1"}):
         with pytest.raises(GatewayError, match="invalid_tool_call"):

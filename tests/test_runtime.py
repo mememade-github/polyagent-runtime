@@ -805,6 +805,41 @@ def test_corrections_consume_the_same_budget(store, limits, first_usage, expecte
         ]
 
 
+def test_attempt_detail_after_correction_and_missing_total(store):
+    owner = (uuid4().hex, "alex")
+    run = store.enqueue(owner, store.create_session(owner), "cached", "question", "agent")
+    replies = [
+        tool_call("{}", usage={**USAGE, "prompt_tokens_details": {"cached_tokens": 0}}),
+        tool_call("{}", usage={"prompt_tokens": 30, "completion_tokens": 5}),
+        text("ok", usage={**USAGE, "prompt_tokens_details": {"cached_tokens": 12}}),
+    ]
+    with FakeInference(KEY, MODEL, replies) as fake:
+        assert Worker(store, Gateway(fake.url, MODEL, KEY), "agent").once()
+    state = store.get_run(owner, run)
+    assert state["status"] == "succeeded"
+    assert state["model_usage"] == {
+        "requests": 3,
+        "reported_tokens": 70,
+        "pending": 0,
+        "unreported": 1,
+        "reserved_tokens": 8192,
+    }
+    assert state["model_attempts"] == [
+        {
+            "attempt": i,
+            "generation": 1,
+            "state": "settled",
+            "prompt_tokens": 30,
+            "completion_tokens": 5,
+            "cached_tokens": cached,
+            "reported_tokens": total,
+            "policy_seq": None,
+            "invalid_detail": False,
+        }
+        for i, (cached, total) in enumerate([(0, 35), (None, None), (12, 35)], 1)
+    ]
+
+
 def test_late_answer_cannot_complete_the_run(store):
     owner = (uuid4().hex, "alex")
     sid = store.create_session(owner)

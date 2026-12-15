@@ -10,12 +10,41 @@ from typing import NamedTuple
 import httpx
 
 
+class TokenDetail(NamedTuple):
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cached_tokens: int | None = None
+    invalid: bool = False
+
+
+def _detail(usage: dict) -> TokenDetail:
+    """Keep a valid total independent of any optional, untrusted breakdown."""
+    prompt = usage.get("prompt_tokens")
+    output = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    details = usage.get("prompt_tokens_details")
+    if details is not None and not isinstance(details, dict):
+        return TokenDetail(invalid=True)
+    cached = (details or {}).get("cached_tokens")
+    if any(n is not None and (type(n) is not int or n < 0) for n in (prompt, cached)):
+        return TokenDetail(invalid=True)
+    if cached is not None and prompt is not None and cached > prompt:
+        return TokenDetail(invalid=True)
+    if total is not None:
+        # Even when prompt is missing, its cached subset is a lower bound.
+        minimum = (prompt if prompt is not None else cached or 0) + (output or 0)
+        if minimum > total or (prompt is not None and output is not None and minimum != total):
+            return TokenDetail(invalid=True)
+    return TokenDetail(prompt, output, cached)
+
+
 class GatewayError(ValueError):
     """A stable failure code safe to record without the prompt or upstream error."""
 
-    def __init__(self, code: str, usage: int | None = None):
+    def __init__(self, code: str, usage: int | None = None, detail: TokenDetail | None = None):
         super().__init__(code)
         self.usage = usage
+        self.detail = detail or TokenDetail()
 
 
 class Completion(NamedTuple):
@@ -23,6 +52,7 @@ class Completion(NamedTuple):
     call: dict | None
     usage_total: int | None
     finish_reason: str
+    detail: TokenDetail = TokenDetail()
 
 
 _MAX_BYTES = 8 << 20
@@ -204,6 +234,7 @@ def _completion(body: str, *, tools: bool, max_tokens: int) -> Completion:
         return _accumulate(body, tools, max_tokens, seen)
     except GatewayError as exc:
         exc.usage = seen.get("total")
+        exc.detail = seen.get("detail", TokenDetail())
         raise
 
 
@@ -268,6 +299,7 @@ def _accumulate(
                 if count is not None and (type(count) is not int or count < 0):
                     raise GatewayError("invalid_usage")
             seen["total"] = usage.get("total_tokens")
+            seen["detail"] = _detail(usage)
 
     if rejected is not None:
         raise rejected
@@ -285,7 +317,7 @@ def _accumulate(
     text = "".join(parts)
     if call is None and not text.strip():
         raise GatewayError("text_required")
-    return Completion(text, call, seen.get("total"), finish)
+    return Completion(text, call, seen.get("total"), finish, seen.get("detail", TokenDetail()))
 
 
 def _live_events(blocks: Iterator[bytes], received: bytearray) -> Iterator[str]:
@@ -303,10 +335,10 @@ def _live_events(blocks: Iterator[bytes], received: bytearray) -> Iterator[str]:
         raise GatewayError("incomplete_stream")
 
 
-def _received_usage(data: bytearray) -> int | None:
+def _received_usage(data: bytearray) -> tuple[int | None, TokenDetail]:
     """Keep a validated usage event even if the transport subsequently fails."""
     if not data:
-        return None
+        return None, TokenDetail()
     try:
         prefix = data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -317,7 +349,7 @@ def _received_usage(data: bytearray) -> int | None:
     except GatewayError:
         # The request still fails. Only metering from complete events survives.
         pass
-    return seen.get("total")
+    return seen.get("total"), seen.get("detail", TokenDetail())
 
 
 def _bad_request(response: httpx.Response) -> str:
@@ -468,7 +500,9 @@ class Gateway:
             code = "timeout"
         except (httpx.HTTPError, httpx.InvalidURL, OSError, UnicodeError):
             code = "transport_error"
-        raise GatewayError(code, _received_usage(result) if body is not None else None)
+        if body is not None:
+            raise GatewayError(code, *_received_usage(result))
+        raise GatewayError(code)
 
     def check(self) -> None:
         """Verify the alias is listed and that the endpoint refuses a request without the key.

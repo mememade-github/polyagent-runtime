@@ -28,6 +28,7 @@ from . import (
 )
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
+from .gateway import TokenDetail
 from .git_snapshot import GitSource, SnapshotError
 from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
 from .telemetry import tool_span
@@ -770,6 +771,22 @@ def _meter(db, run, *, shared=False):
     return row
 
 
+def _attempts(db, run_id):
+    rows = db.execute(
+        """SELECT ordinal AS attempt, generation, policy_seq, tokens AS reported_tokens,
+            CASE WHEN finished_at IS NOT NULL THEN 'settled'
+                 WHEN dispatch_at IS NOT NULL THEN 'dispatched' ELSE 'reserved' END AS state,
+            prompt_tokens, completion_tokens, cached_tokens, invalid_detail
+            FROM model_attempts WHERE run_id=%s ORDER BY ordinal""",
+        (run_id,),
+    ).fetchall()
+    for row in rows:
+        for key in ("reported_tokens", "prompt_tokens", "completion_tokens", "cached_tokens"):
+            if row[key] is not None:
+                row[key] = int(row[key])
+    return rows
+
+
 def _time_remaining(db, run):
     return (
         not run["deadline"]
@@ -1214,7 +1231,9 @@ class Store:
                 )
                 if role != "approver":
                     db.execute("SELECT withdrawn FROM memory_decisions LIMIT 0")
-                    db.execute("SELECT history_ids FROM model_attempts LIMIT 0")
+                    db.execute(
+                        "SELECT history_ids,policy_seq,prompt_tokens,completion_tokens,cached_tokens,invalid_detail FROM model_attempts LIMIT 0"
+                    )
                 if role == "api":
                     db.execute("SELECT proposal FROM memory_changes LIMIT 0")
                     db.execute("SELECT session_id, cursor, receipt FROM station_transfers LIMIT 0")
@@ -1297,6 +1316,10 @@ class Store:
                                   AND has_column_privilege(to_regclass('visual_inputs'),'pixels','SELECT')
                                   AND has_table_privilege('model_attempts','INSERT')
                                   AND has_column_privilege('model_attempts','tokens','UPDATE')
+                                  AND has_column_privilege('model_attempts','prompt_tokens','UPDATE')
+                                  AND has_column_privilege('model_attempts','completion_tokens','UPDATE')
+                                  AND has_column_privilege('model_attempts','cached_tokens','UPDATE')
+                                  AND has_column_privilege('model_attempts','invalid_detail','UPDATE')
                               ELSE true
                           END AS ready"""
                 ).fetchone()
@@ -1650,6 +1673,8 @@ class Store:
                 Jsonb(data),
             ),
         )
+
+        return row["seq"]
 
     def tasks(self, owner, plan_id):
         with self._observe_run(owner, plan_id) as (db, run):
@@ -2463,6 +2488,7 @@ class Store:
                 "limits": _limits(db, run).model_dump(),
                 "deadline": run["deadline"] and run["deadline"].isoformat(),
                 "model_usage": _meter(db, run),
+                "model_attempts": _attempts(db, run_id),
                 **({"plan_budget": _budget(db, run["plan_id"])} if run["plan_id"] else {}),
                 "approval": approval,
                 "question": question,
@@ -3101,15 +3127,15 @@ class Store:
         with self._leased(run_id, generation, boundary=True) as (db, run):
             return self._reserve(db, run)
 
-    def _reserve(self, db, run, history_ids=None):
+    def _reserve(self, db, run, history_ids=None, policy_seq=None):
         run_id, generation = run["id"], run["generation"]
         ordinal = _capacity(db, run)
         if run["followup"]:
             db.execute("UPDATE runs SET followup=false WHERE id=%s", (run_id,))
         db.execute(
             """INSERT INTO model_attempts
-               (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved,history_ids)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+               (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved,history_ids,policy_seq)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 run_id,
                 run["session_id"],
@@ -3119,6 +3145,7 @@ class Store:
                 ordinal,
                 REQUEST_TOKENS,
                 history_ids,
+                policy_seq,
             ),
         )
         return ordinal
@@ -3170,6 +3197,7 @@ class Store:
                 _check_summaries(db, _event(db, run, "run.queued"))
             reason = None
             summary = None
+            policy_seq = None
             visual = None
             if rules:
                 request = _event(db, run, "run.queued")
@@ -3314,7 +3342,7 @@ class Store:
                             )
                 elif names and not permitted:
                     reason = "policy_tools"
-                self._append(
+                policy_seq = self._append(
                     db,
                     run,
                     "policy.model",
@@ -3349,7 +3377,7 @@ class Store:
                     )
                 else:
                     history_ids = _sent_history(db, run, messages)
-                ordinal = self._reserve(db, run, history_ids)
+                ordinal = self._reserve(db, run, history_ids, policy_seq)
                 self._dispatch(db, run, ordinal)
                 return ordinal, version, names, visual
         raise StorageError(reason)
@@ -3391,10 +3419,20 @@ class Store:
             )
 
     def settle(
-        self, run_id: str, generation: int, ordinal: int, tokens: int | None, *, policy_version=None
+        self,
+        run_id: str,
+        generation: int,
+        ordinal: int,
+        tokens: int | None,
+        *,
+        policy_version=None,
+        detail: TokenDetail | None = None,
     ) -> None:
         """A delayed report may settle its own reservation, never advance the run."""
         _usage(tokens, False)
+        detail = detail or TokenDetail()
+        for count in (detail.prompt_tokens, detail.completion_tokens, detail.cached_tokens):
+            _usage(count, False)
         with self._transaction("worker") as db:
             affected = []
             if tokens is not None and tokens > REQUEST_TOKENS:
@@ -3416,9 +3454,10 @@ class Store:
             if run["plan_id"]:
                 _run(db, run["plan_id"])
             changed = db.execute(
-                """UPDATE model_attempts SET tokens=%s, finished_at=clock_timestamp()
+                """UPDATE model_attempts SET tokens=%s, finished_at=clock_timestamp(),
+                      prompt_tokens=%s,completion_tokens=%s,cached_tokens=%s,invalid_detail=%s
                    WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NOT NULL AND finished_at IS NULL""",
-                (tokens, run_id, generation, ordinal),
+                (tokens, *detail, run_id, generation, ordinal),
             )
             _require(changed.rowcount == 1, "conflict")
             # No new reservation can be made while awaiting approval. A late

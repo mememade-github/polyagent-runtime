@@ -59,7 +59,15 @@ def hold(fake):
         + sse(
             chunk({"content": SUFFIX}),
             chunk({"content": "!"}, "stop"),
-            {"choices": [], "usage": {"total_tokens": 39}},
+            {
+                "choices": [],
+                "usage": {
+                    "total_tokens": 39,
+                    "prompt_tokens": 32,
+                    "completion_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 24},
+                },
+            },
         )
     ]
     fake.cut = len(prefix.encode())
@@ -91,6 +99,8 @@ def test_disconnect_and_resume_before_answer(stream):
                 assert first["data"]["offset"] == 0 and first["data"]["elapsed_ms"] >= 0
                 assert not active.done() and c.get(url).json()["status"] == "running"
                 assert c.get(url).json()["active_model"]["has_prefix"]
+                attempt = c.get(url).json()["model_attempts"][0]
+                assert attempt["state"] == "dispatched" and attempt["reported_tokens"] is None
                 assert c.post(url + "/receipt", json={"event_id": first["id"]}).status_code == 409
                 hidden = rows(c, url, headers=auth(review))[-1]
                 assert hidden["kind"] == "model.withheld" and not hidden["data"]
@@ -152,6 +162,21 @@ def test_provisional_text_is_never_a_receipt(stream, failure):
             "cancelled" if failure == "cancel" else "failed"
         ), state
         assert state["model_usage"]["reported_tokens"] == 39
+        assert state["model_attempts"] == [
+            {
+                "attempt": 1,
+                "generation": 1,
+                "state": "settled",
+                "prompt_tokens": 32,
+                "completion_tokens": 7,
+                "cached_tokens": 24,
+                "reported_tokens": 39,
+                "policy_seq": next(
+                    e["seq"] for e in store.events(OWNER, rid) if e["kind"] == "policy.model"
+                ),
+                "invalid_detail": False,
+            }
+        ]
         if failure == "cancel":
             assert len([r for r in rows(c, url) if r["kind"] == "model.partial"]) == 1
             assert state["model_usage"]["unreported"] == 0

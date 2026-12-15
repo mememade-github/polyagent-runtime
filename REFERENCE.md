@@ -600,6 +600,10 @@ A run accepts an optional `limits` object. The service defaults below also set t
 
 `GET /runs/{id}` returns the effective `limits`, the `deadline` once set and `model_usage`. Its `requests` count includes all reservations. A null `reported_tokens` means no measurement. Inspect `reserved_tokens`, `pending` attempts and completed but `unreported` attempts before interpreting a subtotal. Failures carry `request_limit`, `token_limit` or `time_limit`. The [attempt rules](ARCHITECTURE.md#model-attempts-and-limits) explain how lost responses are handled.
 
+For a single run inspect `model_attempts` in the same response. Each entry names the attempt number, worker generation and state (`reserved`, `dispatched` or `settled`). On governed attempts match `policy_seq` to the session sequence of the allowed `policy.model` event for the intended deployment. Older and ungoverned attempts have no such link. A dispatch can precede a failed send. Check the run outcome separately.
+
+Compare `prompt_tokens`, `completion_tokens` and `reported_tokens` for each attempt. The provider's `prompt_tokens_details.cached_tokens` appears as `cached_tokens`. Subtract it from the prompt count only when both are known. A null component is unknown, including on pre-upgrade rows. An explicit zero is a measurement. If `invalid_detail` is true, exclude the breakdown from comparisons and check the provider's report. A valid reported total still counts against the budget. Never add these rows to the run subtotal or add cached input twice. No price or GPU consumption follows from these counts alone.
+
 To require both reads in a compatible agent run, submit this body.
 
 ```json

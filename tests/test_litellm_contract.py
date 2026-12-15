@@ -28,7 +28,7 @@ from fake_inference import (
     tool_call,
 )
 
-from polyagent_runtime.gateway import Gateway, GatewayError
+from polyagent_runtime.gateway import Gateway, GatewayError, TokenDetail
 from polyagent_runtime.harness import TOOL
 from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import Store
@@ -241,6 +241,7 @@ def test_a_c_d_tool_request_and_rechunked_call(fake, litellm):
         {"id": "call-1", "name": "read_document", "arguments": ARGS},
         35,
         "tool_calls",
+        TokenDetail(30, 5),
     )
 
 
