@@ -62,6 +62,38 @@ class Command(Arguments):
     argv: list[str] = Field(min_length=1, max_length=64)
 
 
+class Check(Command):
+    """Owner-supplied exact text observation for one required argument vector."""
+
+    expected_stdout: str = Field(min_length=1, max_length=8192)
+
+    def requirement(self):
+        payload({}, self.argv)
+        if len(json.dumps({"argv": self.argv})) > 4096:
+            raise WorkspaceError("invalid_check")
+        data = self.expected_stdout.encode()
+        if len(data) > 8192 or "\x00" in self.expected_stdout or "\ufffd" in self.expected_stdout:
+            raise WorkspaceError("invalid_check")
+        if SECRET.search(self.expected_stdout) or any(SECRET.search(part) for part in self.argv):
+            raise WorkspaceError("sensitive_content")
+        return {"argv": self.argv, "stdout_sha256": sha256(data).hexdigest()}
+
+
+def assess(expected, command):
+    """Compare the captured observation outside the guest. Never trust test prose."""
+    if command["status"] != "exited":
+        return command["status"]
+    if type(command.get("code")) is not int or command["code"] != 0:
+        return "nonzero_exit"
+    if command.get("output_withheld"):
+        return "output_withheld"
+    if command.get("stdout_truncated") is not False or command.get("stderr_truncated") is not False:
+        return "truncated"
+    if not isinstance(command.get("stdout"), str) or not command["stdout"]:
+        return "empty_output"
+    return "passed" if _hash(command["stdout"]) == expected else "wrong_output"
+
+
 TOOLS = {
     "workspace_list": ListFiles,
     "workspace_read": ReadFile,

@@ -18,6 +18,7 @@ from .gateway import Gateway, GatewayError
 from .harness import Read
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
+from .workspace import Check
 
 
 def unique_fields(pairs):
@@ -79,6 +80,7 @@ class Start(Input):
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
+    required_checks: list[Check] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
     required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
 
 
@@ -230,6 +232,7 @@ def create_app(
                 mode,
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
+                required_checks=body.required_checks,
                 limits=body.limits,
                 required_reads=[item.model_dump() for item in body.required_reads],
             )

@@ -245,6 +245,25 @@ Use synthetic inputs on a dedicated test installation. Provision and qualify the
 
 The HTTP body limit is 100,000 bytes. A snapshot holds up to 128 text files. The serialized guest job including arguments must fit in 262,144 bytes. Use relative ASCII paths with letters, digits, underscores, hyphens and non-leading dots in each component. Links and hidden paths are unavailable. The serialized workspace tool arguments are limited to 4,096 characters after JSON encoding. `workspace_list` lists five files or literal line matches per page. `workspace_read` returns up to 2,048 characters from a zero-based offset. `workspace_patch` takes up to 16 ordered creates, unique text replacements, moves or deletes. It rejects ambiguous matches, collisions and changes to the [protected names](src/polyagent_runtime/workspace.py). `run_command` takes one argument vector, for example `["python","-m","unittest","-v"]`.
 
+### Required command outputs
+
+Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.
+
+```json
+{
+  "prompt": "Implement addition in answer.py. Run the example after the last edit.",
+  "workspace": true,
+  "max_tool_calls": 4,
+  "required_checks": [
+    {"argv": ["python", "answer.py", "2", "3"], "expected_stdout": "5\n"}
+  ]
+}
+```
+
+Each distinct argument vector needs its own grant and one place in the tool limit, in addition to any required document reads. The example must be nonempty UTF-8 text of at most 8,192 bytes without NUL or a replacement character. The request event retains a SHA-256 digest of the expected text. Short answers can be guessed from a digest. Use synthetic examples. The model sees each required vector and any observed output. It can propose other calls subject to the usual approvals.
+
+Check `checks` on the run. For each vector, compare the latest tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
+
 ## Disposable KVM executor
 
 The [launcher](src/polyagent_runtime/executor.py) runs on a trusted Linux control host with a local Docker daemon, its CLI at `/usr/bin/docker`, x86-64 KVM, and access to the approved launcher image. Docker daemon access carries host privileges. Keep it away from the API and from every guest. Use a dedicated host with no unrelated tenants. The image gives QEMU just the KVM device, a read-only root, no network, a private temporary directory and bounded CPU, memory and process count. The guest has its own Linux kernel, one virtual CPU and 384 MiB of RAM. The launcher requires [KVM acceleration](https://www.qemu.org/docs/master/system/security.html) on the pc machine type. No emulation fallback is enabled.

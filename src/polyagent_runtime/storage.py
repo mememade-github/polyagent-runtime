@@ -247,6 +247,57 @@ def _read_evidence(db, run):
     return {"completed": completed, "required": required, "missing": missing}
 
 
+def _checks(db, run):
+    """A later edit invalidates all checks, even if it restores identical text."""
+    request = _event(db, run, "run.queued")
+    required = request.get("required_checks", [])
+    if not required:
+        return []
+    version, digest = request["input_revision"], request["input_digest"]
+    observed = {}
+    for call, receipt in _completed(db, run):
+        if call["name"] == "read_document":
+            continue
+        _require(
+            call["image"] == request["workspace_image"]
+            and call["policy"] == ws.POLICY
+            and call["version"] == version
+            and call["workspace_sha256"] == digest,
+            "conflict",
+        )
+        if call["name"] == "workspace_patch":
+            published = receipt["result"]["published"]
+            _require(
+                published["version"] == version + 1 and published["digest"] == call["next_sha256"],
+                "conflict",
+            )
+            version, digest = published["version"], published["digest"]
+        if call["name"] == "run_command":
+            command = receipt["result"]["command"]
+            _require(
+                command["input_sha256"] == call["input_sha256"]
+                and command["image"] == call["image"],
+                "conflict",
+            )
+            observed[tuple(call["args"]["argv"])] = (call, command, receipt["approval_id"])
+    results = []
+    for item in required:
+        entry = observed.get(tuple(item["argv"]))
+        result = {"argv": item["argv"], "revision": version, "digest": digest, "status": "missing"}
+        if entry:
+            call, command, approval_id = entry
+            status = (
+                "stale_revision"
+                if call["version"] != version
+                else ws.assess(item["stdout_sha256"], command)
+            )
+            result.update(
+                status=status, call_id=call["id"], approval_id=approval_id, tested=call["version"]
+            )
+        results.append(result)
+    return results
+
+
 def _expired(db, approval):
     return db.execute(
         "SELECT clock_timestamp() >= expires_at AS expired FROM approvals WHERE id=%s",
@@ -481,6 +532,7 @@ class Store:
         *,
         max_tool_calls: int = 1,
         workspace: bool = False,
+        required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
         limits: Limits = DEFAULT_LIMITS,
     ) -> str:
@@ -505,6 +557,15 @@ class Store:
                 unique = {(item["path"], item["version"]) for item in required_reads}
                 _require(len(unique) == len(required_reads))
                 request["required_reads"] = required_reads
+        _require(required_checks is None or type(required_checks) is list)
+        if required_checks:
+            _require(workspace and all(isinstance(check, ws.Check) for check in required_checks))
+            _require(len(required_checks) + len(required_reads or []) <= max_tool_calls)
+            _require(len({tuple(c.argv) for c in required_checks}) == len(required_checks))
+            try:
+                request["required_checks"] = [c.requirement() for c in required_checks]
+            except (ws.WorkspaceError, ExecutionError):
+                raise StorageError("invalid_check") from None
         _require(isinstance(limits, Limits))
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
@@ -519,8 +580,22 @@ class Store:
                 (session_id, key),
             ).fetchone()
             if existing:
+                if required_checks:
+                    before = _event(db, existing, "run.queued")
+                    _require("input_revision" in before and "input_digest" in before, "conflict")
+                    digest = _digest(
+                        {
+                            **request,
+                            "input_revision": before["input_revision"],
+                            "input_digest": before["input_digest"],
+                        }
+                    )
                 _require(existing["request_digest"] == digest, "conflict")
                 return existing["id"]
+            if required_checks:
+                initial = _snapshot(db, session_id, body=False)
+                request.update(input_revision=initial["version"], input_digest=initial["digest"])
+                digest = _digest(request)
             busy = db.execute(
                 """SELECT id FROM runs WHERE session_id=%s
                    AND status IN ('queued','running','awaiting_approval')""",
@@ -559,6 +634,7 @@ class Store:
                 "result": success and success["result"],
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
+                "checks": _checks(db, run),
                 "unconfirmed_command": outstanding and outstanding["data"],
                 "guest_allocated": bool(
                     db.execute(
@@ -688,6 +764,7 @@ class Store:
                 "workspace_image": run["workspace_image"],
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),
+                "check_commands": [c["argv"] for c in request.get("required_checks", [])],
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
             }
@@ -1198,6 +1275,17 @@ class Store:
                 self._append(db, run, "run.failed", {"error": "required_read_missing", **tokens})
                 _release(db, run, "failed")
                 return
+            checks = _checks(db, run)
+            if checks:
+                revision = _snapshot(db, run["session_id"], body=False)
+                _require(
+                    checks[0]["revision"] == revision["version"]
+                    and checks[0]["digest"] == revision["digest"],
+                    "conflict",
+                )
+                if any(c["status"] != "passed" for c in checks):
+                    self._stop(db, run, "required_check_failed", tokens)
+                    return
             self._append(db, run, "run.succeeded", {"result": result, **tokens})
             _release(db, run, "succeeded")
 

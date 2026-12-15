@@ -770,3 +770,198 @@ def test_guest_readiness_rejects_incomplete_access(db, monkeypatch, missing):
         with pytest.raises((psycopg.errors.InsufficientPrivilege, StorageError)):
             store.check(worker=worker, api=not worker)
     store.check(worker=True)
+
+
+def test_external_expected_output_can_reject_a_zero_exit(db):
+    from polyagent_runtime.workspace import Check
+
+    store, owner, sid = db
+
+    class Wrong:
+        image = store.workspace_image
+
+        def run(self, tree, argv, *, before_start, check):
+            close = before_start("d" * 64, "host")
+            close()
+            return {
+                "status": "exited",
+                "code": 0,
+                "stdout": "wrong",
+                "stdout_truncated": False,
+                "stderr": "",
+                "stderr_truncated": False,
+                "image": self.image,
+                "input_sha256": job["approved"]["input_sha256"],
+            }
+
+    store.put_workspace(owner, sid, SEED, 0)
+    check = Check(argv=["python", "answer.py"], expected_stdout="right")
+    run = store.enqueue(
+        owner, sid, "grade", "test", "agent", workspace=True, required_checks=[check]
+    )
+    job = store.claim("a", 60, "agent")
+    job = grant(db, run, job["generation"], proposal("run_command", {"argv": check.argv}))
+    assert "right" not in json.dumps(job)
+    store.execute_workspace(run, job["generation"], job["approved"], Wrong())
+    store.finish(run, job["generation"], "all tests passed", None)
+    state = store.get_run(owner, run)
+    assert state["error"] == "required_check_failed" and state["result"] is None
+    assert state["checks"][0]["status"] == "wrong_output"
+    assert not store.history(owner, sid, "agent", store.workspace_image)
+
+
+def test_only_the_last_result_on_the_published_revision_qualifies(db):
+    from polyagent_runtime.workspace import Check
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, sid = db
+    store.put_workspace(owner, sid, {"answer.py": "print(2+3)"}, 0)
+    check = Check(argv=["python", "answer.py"], expected_stdout="5\n")
+    run = store.enqueue(
+        owner,
+        sid,
+        "check",
+        "test",
+        "agent",
+        workspace=True,
+        max_tool_calls=3,
+        required_checks=[check],
+    )
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    job = store.claim("a", 60, "agent")
+    calls = [
+        proposal("run_command", {"argv": check.argv}),
+        proposal("workspace_patch", {"changes": [change("replace", "answer.py", "2+3", "7-2")]}),
+        proposal("run_command", {"argv": check.argv}),
+    ]
+    for expected, call in zip(("passed", "stale_revision", "passed"), calls, strict=True):
+        job = grant(db, run, job["generation"], call)
+        store.execute_workspace(run, job["generation"], job["approved"], executor)
+        assert store.get_run(owner, run)["checks"][0]["status"] == expected
+    store.finish(run, job["generation"], "done", None)
+    assert store.get_run(owner, run)["status"] == "succeeded"
+    store.put_workspace(owner, sid, {"answer.py": "print(9)"}, 2)
+    assert store.get_run(owner, run)["checks"][0]["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    "response,status",
+    [
+        ({"status": "timeout"}, "timeout"),
+        ({"status": "launch_error"}, "launch_error"),
+        ({"status": "signalled", "code": -15}, "signalled"),
+        ({"stdout": "", "code": 0}, "empty_output"),
+        ({"code": 1}, "nonzero_exit"),
+        ({"stdout_truncated": True}, "truncated"),
+        ({"stderr_truncated": True}, "truncated"),
+        ({"output_withheld": True}, "output_withheld"),
+        ({"stdout": "ok"}, "wrong_output"),
+        ({"stdout": "ok\n"}, "passed"),
+    ],
+)
+def test_required_output_classification(response, status):
+    from polyagent_runtime.workspace import Check, assess
+
+    item = Check(argv=["run"], expected_stdout="ok\n").requirement()
+    command = {
+        "status": "exited",
+        "code": 0,
+        "stdout": "ok\n",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+    }
+    assert assess(item["stdout_sha256"], {**command, **response}) == status
+
+
+def test_check_requires_workspace_and_approved_command(db):
+    store, owner, sid = db
+    p = Principal(tenant=owner[0], user=owner[1], id="requester", token=token_urlsafe())
+    endpoint = f"/sessions/{sid}/runs"
+    header = {"Idempotency-Key": "same"}
+    check = {"argv": ["python", "maths.py"], "expected_stdout": "held-out-observation\n"}
+    data = {"prompt": "Run and check.", "workspace": True, "required_checks": [check]}
+    with FakeInference(KEY, replies=[text("Tests passed")]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gateway, mode="agent", embedded_worker=False)
+        with TestClient(
+            app, headers={"Authorization": "Bearer " + p.token.get_secret_value()}
+        ) as c:
+            for bad in (
+                {"workspace": False},
+                {"max_tool_calls": 2, "required_checks": [check, check]},
+                {"required_checks": [{**check, "expected_stdout": ""}]},
+                {"required_checks": [{**check, "argv": ["a" * 5000]}]},
+                {"required_reads": [{"path": "/memories/one.txt", "version": 1}]},
+            ):
+                assert c.post(endpoint, headers=header, json={**data, **bad}).status_code == 422
+            run = c.post(endpoint, headers=header, json=data).json()["id"]
+            assert Worker(
+                store, gateway, "agent", executor=Executor(store.workspace_image, 991)
+            ).once()
+            assert len(fake.requests) == 1 and "maths.py" in json.dumps(fake.requests)
+            assert "held-out-observation" not in json.dumps(fake.requests)
+            assert "held-out-observation" not in json.dumps(store.events(owner, run))
+            state = c.get("/runs/" + run).json()
+            assert (
+                state["error"] == "required_check_failed"
+                and state["checks"][0]["status"] == "missing"
+            )
+            store.put_workspace(owner, sid, SEED, 0)
+            assert c.post(endpoint, headers=header, json=data).json()["id"] == run
+            different = {**data, "required_checks": [{**check, "expected_stdout": "changed"}]}
+            assert c.post(endpoint, headers=header, json=different).status_code == 409
+
+
+@pytest.mark.parametrize("last", ["fail", "edit"])
+def test_latest_real_outcome_cannot_be_bypassed(db, last):
+    from polyagent_runtime.workspace import Check
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, sid = db
+    check = Check(argv=["python", "maths.py"], expected_stdout="5\n")
+    store.put_workspace(owner, sid, {"maths.py": "print(2+3)"}, 0)
+    run = store.enqueue(
+        owner,
+        sid,
+        "latest",
+        "test",
+        "agent",
+        workspace=True,
+        max_tool_calls=2,
+        required_checks=[check],
+    )
+    job = store.claim("controller", 60, "agent")
+    command = proposal("run_command", {"argv": check.argv})
+    job = grant(db, run, job["generation"], command)
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    store.execute_workspace(run, job["generation"], job["approved"], executor)
+    assert store.get_run(owner, run)["checks"][0]["status"] == "passed"
+    if last == "edit":
+        patch = proposal(
+            "workspace_patch", {"changes": [change("replace", "maths.py", "2+3", "2-3")]}
+        )
+        job = grant(db, run, job["generation"], patch)
+        store.execute_workspace(run, job["generation"], job["approved"], executor)
+        expected = "stale_revision"
+    else:
+
+        class Altered:
+            image = store.workspace_image
+
+            def run(self, tree, argv, *, before_start, check):
+                before_start("7" * 64, "host")()
+                return {
+                    "status": "timeout",
+                    "code": -9,
+                    "image": self.image,
+                    "input_sha256": job["approved"]["input_sha256"],
+                }
+
+        job = grant(db, run, job["generation"], proposal("run_command", {"argv": check.argv}))
+        store.execute_workspace(run, job["generation"], job["approved"], Altered())
+        expected = "timeout"
+    store.finish(run, job["generation"], "done", None)
+    state = store.get_run(owner, run)
+    assert state["checks"][0]["status"] == expected and state["error"] == "required_check_failed"
