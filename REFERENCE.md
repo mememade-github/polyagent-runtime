@@ -571,6 +571,10 @@ List steps in order. Supply the exact arguments and the observed value you expec
 | `read_document` | `path`, `version` | Document contents |
 | `workspace_read` | `path`, `offset` | Text in this page. The evaluator checks the file digest and next offset against the exported revision. |
 | `run_command` | `argv` | Exact nonempty standard output, including trailing newlines. Requires dispatch of the expected input, normal exit with code zero and untruncated streams. Use [independent workspace checks](#independent-workspace-checks) for hidden fixtures and artifact comparisons. |
+| `workspace_browser` | Exact [navigation and file arguments](#observe-local-pages) | Complete, nonempty accessibility text for the selected frame |
+| `workspace_interact` | Exact [control arguments](#interact-with-one-local-control) except `reference` | Complete, nonempty accessibility text after a matched action |
+
+For a browser pair, include `browser` and `browser_interactions` in the frozen request. Put the interaction immediately after its observation. The generated observation ID is unknown before collection. The evaluator resolves it from the preceding call and checks the actual reference, the approved control and the resulting job hash. It reconstructs the selected input from the exported files, verifies each screenshot's recorded digest and size, and checks the text projection without dispatching a browser. It requires complete accessibility text. Rebuild the browser image for the separate `aria_truncated` flag. A clipped diagnostic alone still allows comparison. For older receipts a combined truncation flag leaves the observation unverified. A stale target or unverified action fails even if the final accessibility text and answer match. The check does not read text from pixels, establish that a page reported the truth, or verify external transactions.
 
 For a rejection control, use `null` as both the last operation's output and the expected answer. Only an explicit rejection of that proposal can satisfy the control. An answer to a question cannot be rejected this way.
 

@@ -121,7 +121,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
         events[3][1]["input_sha256"] = "wrong"
     elif fault == "reordered":
         events[2], events[3] = events[3], events[2]
-    elif fault == "truncated":
+    elif fault in ("truncated", "diagnostic", "clipped"):
         events[4][1]["result"]["command"]["stdout_truncated"] = True
     elif fault == "changed":
         events[1][1]["call"]["name"] = "open_terminal"
@@ -203,3 +203,164 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
             "tools_matched": 1,
             "arguments_matched": 0,
         }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "receipt",
+        "reference",
+        "screen",
+        "hidden",
+        "diagnostic",
+        "clipped",
+        "truncated",
+        "old",
+        "dialog",
+        "changed",
+        "mismatch",
+    ],
+)
+def test_browser_postcondition_and_reference(fault):
+    import base64
+    from copy import deepcopy
+
+    files = {"site.html": "<button id='go' type='button'>Go</button>"}
+    req = {
+        "workspace_image": "sha256:" + "a" * 64,
+        "mode": "agent",
+        "browser": True,
+        "browser_interactions": True,
+        "input_revision": 1,
+        "input_digest": ev._digest(files),
+        "max_tool_calls": 2,
+        "prompt": "check",
+    }
+    nav = {
+        "files": ["site.html"],
+        "tabs": ["site.html"],
+        "tab": 0,
+        "frame": "",
+        "visit": "",
+        "back": False,
+    }
+    act = {"target": "go", "verb": "click", "expected": "Saved", "confirm": "", "value": ""}
+    steps = [
+        ev.Step(tool="workspace_browser", args=nav, output="Ready"),
+        ev.Step(tool="workspace_interact", args=act, output="Saved"),
+    ]
+    ev.Task(request=req, steps=steps, answer="yes").validate_plan()
+    rows = []
+    previous = None
+    for index, step in enumerate(steps, 1):
+        args = step.args if index == 1 else {**step.args, "reference": "call1"}
+        job = nav if index == 1 else ev.ws.interaction(*previous, args)
+        digest = sha256(ev.payload(files, None, browser=job)).hexdigest()
+        call = {
+            "id": "call" + str(index),
+            "args": args,
+            "name": step.tool,
+            "version": 1,
+            "policy": ev.ws.POLICY,
+            "image": req["workspace_image"],
+            "workspace_sha256": req["input_digest"],
+            "input_sha256": digest,
+        }
+        if index == 2:
+            call["browser"] = job
+        meta = {"id": "proposal" + str(index), "digest": "digest" + str(index)}
+        detail = {
+            "version": "160.0.8195.19",
+            "tabs": nav["tabs"],
+            "frames": nav["tabs"],
+            "aria": step.output,
+            "requests": [],
+            "messages": [],
+            "blocked": 0,
+            "truncated": False,
+            "controls": [{"id": "go", "bounds": [1, 2, 3, 4], "type": "button"}],
+            "document": "a" * 64,
+            "jpeg": base64.b64encode(b"\xff\xd8\xff" + b"fixture" + b"\xff\xd9").decode(),
+        }
+        if index == 2:
+            detail.update(effect="matched", dialog="none")
+        command = ev.ws.browser_receipt(
+            {
+                "status": "observed",
+                "input_sha256": digest,
+                "image": call["image"],
+                "observation": detail,
+            },
+            job,
+            call["id"],
+        )
+        visible = {k: v for k, v in command.items() if k != "screen"}
+        if index == 1:
+            previous = call, command
+        operation = {
+            "step": index,
+            "approval_id": meta["id"],
+            "digest": meta["digest"],
+            "call_id": call["id"],
+        }
+        result = {
+            "version": 1,
+            "command": command,
+            "content": json.dumps({"version": 1, "command": visible}),
+        }
+        for kind, record in [
+            (
+                "approval.requested",
+                {
+                    **meta,
+                    "step": index,
+                    "call": call,
+                    "effect": "browse" if index == 1 else "interact",
+                },
+            ),
+            ("approval.granted", meta),
+            ("tool.started", {**operation, "input_sha256": digest}),
+            ("tool.completed", {**operation, "result": result}),
+        ]:
+            rows.append({"kind": kind, "data": deepcopy(record)})
+    action = rows[4]["data"]["call"]
+    end = rows[-1]["data"]["result"]
+    if fault == "receipt":
+        rows[-1]["data"]["digest"] = "other"
+    if fault == "reference":
+        action["args"]["reference"] = "other"
+    if fault == "screen":
+        end["command"]["screen_sha256"] = "1" * 64
+    if fault == "hidden":
+        end["content"] = json.dumps({"command": end["command"], "version": 1})
+    if fault in ("truncated", "diagnostic", "clipped"):
+        end["command"]["observation"]["truncated"] = True
+    if fault in ("diagnostic", "clipped"):
+        end["command"]["observation"]["aria_truncated"] = fault == "clipped"
+    if fault == "old":
+        action["browser"]["action"]["document"] = "2" * 64
+    if fault == "dialog":
+        end["command"]["observation"]["dialog"] = "dismissed"
+    if fault == "changed":
+        end["command"]["observation"]["effect"] = "unverified"
+    if fault == "mismatch":
+        steps[1].output = "Other"
+    if fault in ("changed", "truncated", "dialog", "clipped", "diagnostic"):
+        end["content"] = json.dumps(
+            {"version": 1, "command": {k: v for k, v in end["command"].items() if k != "screen"}}
+        )
+
+    def compare():
+        ev._require(ev._choices(rows, steps)["arguments_matched"] == 2)
+        stream = iter(rows)
+        seen = set()
+        before = ev._step(stream, 1, steps[0], req, files, seen, "run.succeeded", None)
+        ev._step(stream, 2, steps[1], req, files, seen, "run.succeeded", before)
+        assert next(stream, None) is None
+
+    if fault in ("ok", "diagnostic"):
+        compare()
+    else:
+        with pytest.raises(ValueError):
+            compare()

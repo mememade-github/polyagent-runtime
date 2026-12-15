@@ -191,6 +191,7 @@ class Observation(Arguments):
     requests: list[str] = Field(max_length=8)
     blocked: int = Field(ge=0, lt=2**31)
     truncated: bool
+    aria_truncated: bool | None = None
     jpeg: str = Field(max_length=87384)
 
 
@@ -208,7 +209,8 @@ def browser_receipt(command, args, call_id):
         if args["visit"] and not args["back"]:
             tabs[args["tab"]] = args["visit"]
         if (
-            page.tabs != tabs
+            (page.aria_truncated and not page.truncated)
+            or page.tabs != tabs
             or page.frames[0] != tabs[args["tab"]]
             or any(name not in args["files"] or not name.endswith(".html") for name in page.frames)
             or (args["frame"] and page.frames[1:].count(args["frame"]) != 1)

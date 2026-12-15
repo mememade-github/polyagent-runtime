@@ -22,7 +22,14 @@ from .storage import MAX_TOOL_CALLS, QUESTION_POLICY, Question, _digest
 
 
 class Step(ws.Arguments):
-    tool: Literal["ask_user", "read_document", "workspace_read", "run_command"]
+    tool: Literal[
+        "ask_user",
+        "read_document",
+        "workspace_read",
+        "run_command",
+        "workspace_browser",
+        "workspace_interact",
+    ]
     args: dict
     output: str | None
 
@@ -44,7 +51,21 @@ class Task(ws.Arguments):
             elif step.tool == "read_document":
                 Read.model_validate(step.args)
             else:
-                ws.TOOLS[step.tool].model_validate(step.args)
+                if step.tool in ("workspace_browser", "workspace_interact"):
+                    _require(
+                        self.request.get("browser") is True and self.request["mode"] == "agent"
+                    )
+                    _require(step.output is None or bool(step.output.strip()))
+                if step.tool == "workspace_interact":
+                    _require(
+                        i > 0
+                        and self.steps[i - 1].tool == "workspace_browser"
+                        and self.request.get("browser_interactions") is True
+                        and "reference" not in step.args
+                    )
+                    ws.Interact.model_validate({**step.args, "reference": "previous"})
+                else:
+                    ws.TOOLS[step.tool].model_validate(step.args)
                 _require("workspace_image" in self.request)
             if step.output is None:
                 _require(i == len(self.steps) - 1)
@@ -104,7 +125,7 @@ def _choices(events, steps):
         if event["kind"] in ("approval.requested", "input.requested")
     ]
     names = arguments = 0
-    for call, step in zip(proposals, steps):
+    for index, (call, step) in enumerate(zip(proposals, steps)):
         if step.tool == call["name"]:
             names += 1
             if step.tool == "ask_user":
@@ -116,7 +137,10 @@ def _choices(events, steps):
                     if step.tool == "read_document"
                     else call["args"]
                 )
-                arguments += _digest(actual) == _digest(step.args)
+                expected = step.args
+                if step.tool == "workspace_interact":
+                    expected = {**expected, "reference": proposals[index - 1]["id"]}
+                arguments += _digest(actual) == _digest(expected)
     return {
         "expected": len(steps),
         "proposed": len(proposals),
@@ -125,7 +149,28 @@ def _choices(events, steps):
     }
 
 
-def _step(stream, index, step, request, files, seen, terminal):
+def _browser_output(call, result, step, navigation, previous):
+    command = result["command"]
+    _require(command["image"] == call["image"] and command["input_sha256"] == call["input_sha256"])
+    _require(command["status"] == "observed" and "jpeg" not in command["observation"])
+    raw = {**command, "observation": {**command["observation"], "jpeg": command["screen"]}}
+    rebuilt = ws.browser_receipt(raw, navigation, call["id"])
+    _require(_digest(rebuilt) == _digest(command))
+    visible = {key: value for key, value in command.items() if key != "screen"}
+    content = json.loads(result["content"], object_pairs_hook=unique_fields)
+    _require(_digest(content) == _digest({"version": call["version"], "command": visible}))
+    obs = command["observation"]
+    # Legacy receipts do not distinguish a clipped diagnostic from a clipped snapshot.
+    _require(not obs.get("aria_truncated", obs["truncated"]) and obs["aria"] == step.output)
+    if step.tool == "workspace_interact":
+        _require(
+            obs.get("effect") == "matched"
+            and step.args["expected"] not in previous[1]["observation"]["aria"]
+            and step.args["expected"] in obs["aria"]
+        )
+
+
+def _step(stream, index, step, request, files, seen, terminal, previous):
     question = step.tool == "ask_user"
     proposal = _take(stream, "input.requested" if question else "approval.requested")
     call = proposal["call"]
@@ -141,13 +186,27 @@ def _step(stream, index, step, request, files, seen, terminal):
     else:
         _require(
             call["policy"] == ws.POLICY
-            and proposal["effect"] == ("execute" if step.tool == "run_command" else "read")
+            and proposal["effect"]
+            == {
+                "run_command": "execute",
+                "workspace_browser": "browse",
+                "workspace_interact": "interact",
+            }.get(step.tool, "read")
             and call["image"] == request["workspace_image"]
             and call["version"] == request["input_revision"]
             and call["workspace_sha256"] == request["input_digest"]
         )
         if step.tool == "run_command":
             digest = sha256(payload(files, step.args["argv"])).hexdigest()
+            _require(call["input_sha256"] == digest)
+        elif step.tool in ("workspace_browser", "workspace_interact"):
+            navigation = step.args
+            if step.tool == "workspace_interact":
+                _require(previous and previous[0]["name"] == "workspace_browser")
+                navigation = ws.interaction(previous[0], previous[1], call["args"])
+                _require(_digest(navigation) == _digest(call["browser"]))
+            selected = ws.browser_files(files, navigation)
+            digest = sha256(payload(selected, None, browser=navigation)).hexdigest()
             _require(call["input_sha256"] == digest)
     rejected = step.output is None
     decision = _take(
@@ -174,7 +233,7 @@ def _step(stream, index, step, request, files, seen, terminal):
         )
         return data
 
-    if step.tool == "run_command":
+    if step.tool in ("run_command", "workspace_browser", "workspace_interact"):
         _require(receipt("tool.started")["input_sha256"] == digest)
     result = receipt("tool.completed")["result"]
     if background:
@@ -195,6 +254,9 @@ def _step(stream, index, step, request, files, seen, terminal):
             and command["input_sha256"] == digest
             and ws.assess(sha256(step.output.encode()).hexdigest(), command) == "passed"
         )
+    elif step.tool in ("workspace_browser", "workspace_interact"):
+        _browser_output(call, result, step, navigation, previous)
+        return call, result["command"]
     elif step.tool == "workspace_read":
         observed = ws.observe(files, step.tool, step.args)
         _require(
@@ -263,8 +325,11 @@ def _compare(client, port, token, row, task):
     stream = (event for event in events[1:end_index] if event["kind"] != "run.claimed")
     seen = set()
     try:
+        previous = None
         for index, step in enumerate(task.steps, 1):
-            _step(stream, index, step, task.request, files, seen, terminal["kind"])
+            previous = _step(
+                stream, index, step, task.request, files, seen, terminal["kind"], previous
+            )
         _require(next(stream, None) is None)
         _require(task.answer is not None or terminal["kind"] == "approval.rejected")
     except (StopIteration, ValueError):

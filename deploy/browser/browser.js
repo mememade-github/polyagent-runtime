@@ -223,6 +223,7 @@ async function observe(browser, {files, browser: request}) {
   return {
     version: browser.version(), controls, document, effect, dialog, tabs: expected, frames, aria: aria.slice(0, 2000),
     messages, requests, blocked, truncated: truncated || aria.length > 2000,
+    aria_truncated: aria.length > 2000,
     jpeg: screen.toString('base64')
   }
 }
