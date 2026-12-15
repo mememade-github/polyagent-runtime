@@ -67,6 +67,7 @@ def _classes(rules, actor, path):
 
 def _dependencies(db, rules, event_id, labels, proposed):
     """Follow only selected summaries, sent history and completed document reads."""
+    unavailable = authorization.unavailable(db, rules)
     pending = [event_id]
     visited = set()
     sources = set()
@@ -102,7 +103,10 @@ def _dependencies(db, rules, event_id, labels, proposed):
             if call["name"] == "read_document":
                 row = _latest(db, call["path"])
                 _require(
-                    row and row["version"] == call["version"] and not row["retired"],
+                    call["path"] not in unavailable
+                    and row
+                    and row["version"] == call["version"]
+                    and not row["retired"],
                     "memory_changed",
                 )
                 sources.update(row["sources"])
@@ -119,9 +123,15 @@ def _dependencies(db, rules, event_id, labels, proposed):
         for item in request.get("memory_index", {}).get("items", []):
             row = _latest(db, item["path"])
             _require(
-                row and row["version"] == item["version"] and not row["retired"], "memory_changed"
+                item["path"] not in unavailable
+                and row
+                and row["version"] == item["version"]
+                and not row["retired"],
+                "memory_changed",
             )
-            if item["path"].rsplit("/", 1)[1] in mentioned:
+            if item["path"].rsplit("/", 1)[1] in mentioned or (
+                "number" in item and f"[[{item['number']}|" in run["answer"] + "\n" + proposed
+            ):
                 sources.update(row["sources"])
                 labels.update(row["handling"])
     _require(
@@ -287,8 +297,12 @@ def _load(db, caller, run_id, change_id):
 def origin(store, caller, path):
     with store._transaction("api", caller.owner, snapshot=True) as db:
         _path(path)
+        _require(
+            path not in authorization.unavailable(db, authorization.current(db)[1]), "not_found"
+        )
         row = db.execute(
             """SELECT m.version,m.author,m.source_id,m.change_id,m.handling,m.content,
+                      floor(extract(epoch FROM m.created_at)*1000)::bigint AS created_ms,
                       c.run_id,c.session_id,c.proposal->'source_seq' AS source_seq,d.reviewer
                FROM memories m LEFT JOIN memory_changes c ON c.id=m.change_id
                  LEFT JOIN memory_decisions d ON d.change_id=m.change_id

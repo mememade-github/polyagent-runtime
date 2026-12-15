@@ -76,7 +76,25 @@ class Class(Record):
     tools: list[Name]
 
 
+class Source(Record):
+    valid_from_ms: int = Field(default=0, ge=0)
+    valid_until_ms: int | None = Field(default=None, gt=0)
+    links: list[str] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def valid_window(self):
+        if self.valid_until_ms is not None and self.valid_until_ms <= self.valid_from_ms:
+            raise ValueError("invalid_source_window")
+        return self
+
+    def active(self, now):
+        return self.valid_from_ms <= now and (
+            self.valid_until_ms is None or now < self.valid_until_ms
+        )
+
+
 class Rules(Record):
+    catalog: dict[str, Source] = Field(default_factory=dict, exclude_if=lambda value: not value)
     frames: dict[Literal["image", "screen", "audio", "caption"], Name] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
@@ -120,6 +138,13 @@ class Rules(Record):
             raise ValueError("duplicate_channel")
         if not self.document_projects.keys() <= self.documents.keys():
             raise ValueError("unregistered_document")
+        for path, source in self.catalog.items():
+            if path not in self.documents or any(
+                link not in self.documents
+                or self.document_projects.get(link) != self.document_projects.get(path)
+                for link in source.links
+            ):
+                raise ValueError("invalid_catalog")
         projects = set(self.document_projects.values())
         for s in self.subjects:
             if len(projects.intersection(s.access)) > 1:
@@ -220,6 +245,15 @@ def current(db):
         "SELECT version,body FROM model_policies ORDER BY version DESC LIMIT 1"
     ).fetchone()
     return (row["version"], Rules.model_validate(row["body"])) if row else (0, None)
+
+
+def unavailable(db, rules):
+    if not rules or not rules.catalog:
+        return set()
+    now = db.execute("SELECT floor(extract(epoch FROM clock_timestamp())*1000) AS ms").fetchone()[
+        "ms"
+    ]
+    return {name for name, entry in rules.catalog.items() if not entry.active(now)}
 
 
 def provenance(db, rules, session):

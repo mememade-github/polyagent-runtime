@@ -413,6 +413,16 @@ def create_app(
     def decide_memory(run_id: UUID, change_id: str, body: memory.Review, caller: Caller):
         memory.decide(store, caller, str(run_id), change_id, body)
 
+    @app.post("/memories/search")
+    def search_memory(body: MemoryPage, caller: Caller):
+        if not body.search:
+            raise HTTPException(422, "invalid_request")
+        return store.memory_index(caller.owner, caller.id, body)
+
+    @app.get("/runs/{run_id}/citations")
+    def citations(run_id: UUID, caller: Caller):
+        return store.citations(caller.owner, str(run_id))
+
     @app.get("/memories")
     def index(
         caller: Caller, project: str | None = None, after: str | None = None, limit: int = 16

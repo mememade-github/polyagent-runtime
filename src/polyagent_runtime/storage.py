@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import access, artifacts, authorization, collection, desktop, uploads
+from . import access, artifacts, authorization, collection, desktop, retrieval, uploads
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -35,6 +35,7 @@ QUESTION_POLICY = "user-input-v1"
 
 
 class MemoryPage(authorization.Record):
+    search: retrieval.Search | None = Field(default=None, exclude_if=lambda value: value is None)
     project: authorization.Name | None = None
     after: str | None = Field(default=None, pattern=r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$")
     limit: int = Field(default=16, ge=1, le=32)
@@ -185,6 +186,7 @@ def _sent_history(db, run, messages):
 def _stale_history(db, session):
     # Later answers can repeat an indexed version or an approved read even
     # after the original successful turn falls out of the context window.
+    unavailable = authorization.unavailable(db, authorization.current(db)[1])
     return db.execute(
         """WITH refs AS (
                SELECT p.run_id,p.data->'call' AS doc
@@ -200,19 +202,20 @@ def _stale_history(db, session):
                 WHERE s.id=%s AND q.kind='run.queued' AND q.data ? 'memory_index'
            )
            SELECT 1 FROM refs r JOIN events a ON a.run_id=r.run_id AND a.kind='run.succeeded'
-            WHERE (r.doc->>'version')::bigint IS DISTINCT FROM
+            WHERE r.doc->>'path'=ANY(%s) OR (r.doc->>'version')::bigint IS DISTINCT FROM
                   (SELECT max(m.version) FROM memories m WHERE m.path=r.doc->>'path')
            UNION ALL
            SELECT 1 FROM sessions s JOIN events e ON s.id=e.session_id
                 JOIN memory_decisions d ON d.withdrawn=e.id
              WHERE s.id=%s AND e.seq>s.history_after
             LIMIT 1""",
-        (session, session, session),
+        (session, session, list(unavailable), session),
     ).fetchone()
 
 
 def _check_summaries(db, request):
     """Follow only reviews selected for delivery, including their own inputs."""
+    unavailable = authorization.unavailable(db, authorization.current(db)[1])
     pending = [request]
     visited = set()
     while pending:
@@ -238,7 +241,11 @@ def _check_summaries(db, request):
             )
             for call, _, _ in _completed(db, row):
                 if call["name"] == "read_document":
-                    _require(_latest_version(db, call["path"]) == call["version"], "memory_changed")
+                    _require(
+                        call["path"] not in unavailable
+                        and _latest_version(db, call["path"]) == call["version"],
+                        "memory_changed",
+                    )
             pending.append(row["data"])
 
 
@@ -250,7 +257,13 @@ def _memory_page(db, rules, owner, recipient, page):
     if page.project:
         needed.add(page.project)
     _require(rules.eligible(subject, needed), "policy_access")
-    allowed = [
+    if page.search:
+        _require(page.after is None)
+        needed.update(rules.classify(page.search.text))
+        _require(rules.eligible(subject, needed), "policy_access")
+    unavailable = authorization.unavailable(db, rules)
+    documents = {}
+    eligible = {
         path
         for path in rules.documents
         if rules.document_projects.get(path) == page.project
@@ -258,7 +271,8 @@ def _memory_page(db, rules, owner, recipient, page):
         and not ws.SECRET.search(path)
         and path > (page.after or "")
         and rules.eligible(subject, needed | rules.document_labels(path) | rules.classify(path))
-    ]
+    }
+    allowed = sorted(eligible - unavailable)
     items = []
     labels = set(needed)
     if allowed:
@@ -282,10 +296,24 @@ def _memory_page(db, rules, owner, recipient, page):
                 )
                 if not rules.eligible(subject, needed | effective):
                     continue
+                if page.search:
+                    if row["content"]:
+                        documents[path] = row
+                        labels.update(effective)
+                    continue
                 if len(items) == page.limit:
+                    _require(
+                        authorization.unavailable(db, rules) & eligible == unavailable & eligible,
+                        "memory_changed",
+                    )
                     return {"items": items, "next": items[-1]["path"]}, labels
                 items.append({"path": path, "version": row["version"]})
                 labels.update(effective)
+    if page.search:
+        items = retrieval.rank(documents, page.search, rules.catalog, page.limit)
+    _require(
+        authorization.unavailable(db, rules) & eligible == unavailable & eligible, "memory_changed"
+    )
     return {"items": items, "next": None}, labels
 
 
@@ -442,6 +470,7 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         # Resolve both principals against the registered path before
         # inspecting a particular revision or its retained classifications.
         check_access()
+        _require(call["path"] not in authorization.unavailable(db, rules), "memory_changed")
         results.update(_memory_labels(db, call["path"], call["version"]))
     check_access()
     return {
@@ -1410,17 +1439,46 @@ class Store:
             return row["version"]
 
     def memory_index(self, owner, actor, page: MemoryPage):
-        with self._transaction("api", owner, snapshot=True) as db:
+        with self._transaction("api", owner) as db:
+            _memory_lock(db, owner)
             _, rules = authorization.current(db)
             result, _ = _memory_page(db, rules, owner, actor, page)
             _require(access.permitted(db, content=result), "policy_access")
             return result
+
+    def citations(self, owner, run_id):
+        with self._transaction("api", owner) as db:
+            _memory_lock(db, owner)
+            run = db.execute("SELECT * FROM runs WHERE id=%s", (run_id,)).fetchone()
+            _require(run, "not_found")
+            request = _event(db, run, "run.queued")
+            answer = _event(db, run, "run.succeeded")
+            _require(answer and request.get("memory", {}).get("search"), "not_found")
+            stored = request["memory_index"]
+            version, rules = authorization.current(db)
+            _require(version == stored["policy"], "policy_changed")
+            page, labels = _memory_page(
+                db, rules, owner, request["recipient"], MemoryPage.model_validate(request["memory"])
+            )
+            _require(stored == {"policy": version, **page}, "memory_changed")
+            _require(access.permitted(db, extra=labels, content=answer), "policy_access")
+            receipts = {
+                (call["path"], call["version"]): receipt["result"]
+                for call, receipt, _ in _completed(db, run)
+                if call["name"] == "read_document"
+            }
+            result = retrieval.citations(answer["result"], page["items"], receipts)
+            unavailable = authorization.unavailable(db, rules)
+            _require(not any(i["path"] in unavailable for i in page["items"]), "memory_changed")
+            _require(access.permitted(db, content=result), "policy_access")
+            return {"citations": result}
 
     def read_memory(self, owner: Owner, path: str) -> dict:
         with self._transaction("api", owner) as db:
             result = _document(db, path, body=True)
             _, rules = authorization.current(db)
             if rules:
+                _require(path not in authorization.unavailable(db, rules), "not_found")
                 labels = _memory_labels(db, path, result["version"]) | rules.classify(
                     result["content"]
                 )
@@ -2914,8 +2972,10 @@ class Store:
             _require(not _stale_history(db, run["session_id"]), "memory_changed")
             # A replacement preserves an active run's original receipt. An
             # explicit retirement or withdrawal fences even a replay.
+            unavailable = authorization.unavailable(db, rules)
             for call, _, _ in _completed(db, run):
                 if call["name"] == "read_document":
+                    _require(call["path"] not in unavailable, "memory_changed")
                     _require(
                         not db.execute(
                             """SELECT 1 FROM memories m WHERE m.path=%s AND
@@ -2938,7 +2998,7 @@ class Store:
                 if "memory_index" in request:
                     stored = request["memory_index"]
                     _require(stored["policy"] == version, "policy_changed")
-                    current, _ = _memory_page(
+                    current, current_labels = _memory_page(
                         db,
                         rules,
                         (run["tenant_id"], run["user_id"]),
@@ -2946,6 +3006,9 @@ class Store:
                         MemoryPage.model_validate(request["memory"]),
                     )
                     _require(stored == {"policy": version, **current}, "memory_changed")
+                    # A new classification can affect the ranking corpus
+                    # without changing the top hits themselves.
+                    authorization.remember(db, run["session_id"], current_labels)
                 subject, labels, origins, permissions = authorization.context(
                     db, rules, run, actor, [request, messages]
                 )
