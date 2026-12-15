@@ -383,9 +383,29 @@ def test_cancel_during_real_guest_cleans_up(db, monkeypatch):
             time.sleep(0.1)
         time.sleep(2)
         assert not future.done()
-        store.cancel(owner, run)
-        with pytest.raises(StorageError, match="conflict"):
-            future.result(timeout=12)
+        client = Principal(tenant=owner[0], user=owner[1], id="user", token=token_urlsafe())
+        headers = {"Authorization": "Bearer " + client.token.get_secret_value()}
+        app = create_app(store, [client], object(), mode="agent", embedded_worker=False)
+        url = "/runs/" + run
+        with TestClient(app, headers=headers) as api:
+            pending = api.get("/jobs").json()["items"][0]
+            assert pending["tool"] == "run_command" and pending["state"] == "dispatched"
+            with ThreadPoolExecutor(max_workers=2) as send:
+                replies = list(send.map(lambda _: api.post(url + "/cancel"), range(2)))
+            assert 202 in {r.status_code for r in replies}
+            for reply in replies:
+                assert reply.status_code in (202, 204)
+                if reply.status_code == 202:
+                    assert reply.headers["Location"] == url + "/jobs"
+            with pytest.raises(StorageError, match="conflict"):
+                future.result(timeout=12)
+            assert not api.get("/jobs").json()["items"]
+            closed = api.get(url + "/jobs").json()["items"][0]
+            assert closed["state"] == "released" and closed["outcome"] is None
+            assert closed["released_at"] and closed["call_id"] == pending["call_id"]
+            assert api.post(url + "/cancel").status_code == 204
+            assert api.get(url + "/jobs").json()["items"] == [closed]
+            assert [e["kind"] for e in store.events(owner, run)].count("run.cancelled") == 1
     assert not docker("ps", "-aq", "--filter", "id=" + containers[0])
     assert store.get_run(owner, run)["status"] == "cancelled"
     assert [e["kind"] for e in store.events(owner, run) if e["kind"].startswith("tool.")] == [
@@ -644,7 +664,9 @@ def test_cancelled_guest_blocks_new_workspace_until_confirmed(db):
 
     with pytest.raises(ConnectionError):
         store.execute_workspace(run, job["generation"], job["approved"], Lost())
-    store.cancel(owner, run)
+    assert store.cancel(owner, run)
+    assert store.cancel(owner, run)
+    assert store.jobs(owner)["items"][0]["state"] == "stopping"
     other = Lost()
     other.daemon_id = lambda: "different"
     assert not store.reap_guest(other)

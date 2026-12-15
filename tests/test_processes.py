@@ -569,6 +569,8 @@ print('total',v+int(input()))
                 until(found, kind, 20)
 
             wait_event("terminal.output", "start")
+            assert c.get(base + "/jobs", headers=headers(2)).json()["items"] == []
+            assert c.get(url + "/jobs", headers=headers(2)).status_code == 404
             page = journal()
             ready_event = next(e for e in page if e["kind"] == "terminal.ready")
             generation = ready_event["generation"]
@@ -593,6 +595,18 @@ print('total',v+int(input()))
             wait_event("terminal.ack", resize["id"])
             marker = journal()[-1]["seq"]
         with httpx.Client(headers=headers(0), trust_env=False) as c:
+            # A fresh client need not remember the run or the process identifier.
+            listing = c.get(base + "/jobs").raise_for_status().json()["items"]
+            assert len(listing) == 1
+            current = listing[0]
+            assert current["session_id"] == sid and current["run_id"] == run
+            assert current["state"] == "terminal_ready" and current["revision"] == 1
+            assert current["terminal"] == ready_event["data"]
+            assert current["tool"] == "open_terminal" and current["start_seq"] < marker
+            assert current["released_at"] is None and current["outcome"] is None
+            assert "container_id" not in current and "daemon_id" not in current
+            url = base + "/runs/" + current["run_id"]
+            generation, call = current["generation"], current["call_id"]
             write = {
                 "generation": generation,
                 "call_id": call,
@@ -611,6 +625,10 @@ print('total',v+int(input()))
             assert "start" not in output and "columns=101, lines=47" in output
             assert send({**write, "id": uuid4().hex, "text": "5\n"}) == 202
             assert result(worker) == "processed"
+            assert c.get(base + "/jobs").json()["items"] == []
+            closed = c.get(url + "/jobs").json()["items"][0]
+            assert closed["call_id"] == call and closed["released_at"]
+            assert closed["state"] == "released" and closed["outcome"] == "exited"
             assert send({**write, "id": uuid4().hex}) == 409
             events = journal()
             for name in ("terminal.input", "terminal.dispatch", "terminal.ack"):

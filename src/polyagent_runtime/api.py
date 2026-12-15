@@ -283,6 +283,14 @@ def create_app(
         )
         return Response(body, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
+    @app.get("/jobs")
+    def jobs(caller: Caller, after: UUID | None = None, limit: int = 50):
+        return store.jobs(caller.owner, after=str(after) if after else None, limit=limit)
+
+    @app.get("/runs/{run_id}/jobs")
+    def run_jobs(run_id: UUID, caller: Caller):
+        return store.jobs(caller.owner, run_id=str(run_id))
+
     @app.post("/runs/{run_id}/terminal", status_code=202)
     def control(run_id: UUID, body: Control, caller: Caller):
         if not caller.approve:
@@ -290,9 +298,11 @@ def create_app(
         store.terminal_input(caller.owner, str(run_id), body, caller.id)
         return {"id": body.id}
 
-    @app.post("/runs/{run_id}/cancel", status_code=204)
+    @app.post("/runs/{run_id}/cancel", status_code=204, responses={202: {}})
     def cancel(run_id: UUID, caller: Caller):
-        store.cancel(caller.owner, str(run_id))
+        if store.cancel(caller.owner, str(run_id)):
+            return Response(status_code=202, headers={"Location": f"/runs/{run_id}/jobs"})
+        return Response(status_code=204)
 
     @app.post("/approvals/{approval_id}/decision", status_code=204)
     def decide(approval_id: UUID, body: Decision, caller: Caller):

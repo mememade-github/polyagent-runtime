@@ -809,12 +809,70 @@ class Store:
                 messages.append({"role": "assistant", "content": pair["result"]})
             return messages
 
-    def cancel(self, owner: Owner, run_id: str) -> None:
+    def jobs(self, owner, *, run_id=None, after=None, limit=50):
+        """Discover allocated guests or inspect all command dispositions for a run."""
+        _require(type(limit) is int and 1 <= limit <= 100)
+        with self._transaction("api", owner) as db:
+            if run_id is not None:
+                _require(
+                    db.execute("SELECT 1 FROM runs WHERE id=%s", (run_id,)).fetchone(), "not_found"
+                )
+            # One allocated guest per session. A run has at most MAX_TOOL_CALLS
+            # commands. Never expose the host container or daemon identifiers.
+            where = (
+                "g.released_at IS NULL AND g.session_id>%s ORDER BY g.session_id LIMIT %s"
+                if run_id is None
+                else "g.run_id=%s ORDER BY s.seq"
+            )
+            rows = db.execute(
+                sql.SQL("""SELECT g.run_id,g.session_id,g.call_id,s.generation,
+                          r.status AS run_status,s.created_at AS dispatched_at,g.released_at,
+                          s.seq AS start_seq,q.data->'call'->>'name' AS tool,
+                          (q.data->'call'->>'version')::bigint AS revision,
+                          t.data AS terminal,
+                          c.data->'result'->'command'->>'status' AS outcome,
+                          CASE WHEN g.released_at IS NOT NULL THEN 'released'
+                               WHEN r.status<>'running' OR s.generation<>r.generation
+                                   OR r.lease_until<=statement_timestamp()
+                                   OR r.deadline<=statement_timestamp() THEN 'stopping'
+                               WHEN t.id IS NOT NULL THEN 'terminal_ready'
+                               ELSE 'dispatched'
+                          END AS state
+                   FROM guests g JOIN runs r ON r.id=g.run_id
+                   JOIN events s ON s.run_id=g.run_id AND s.kind='tool.started'
+                       AND s.data->>'call_id'=g.call_id
+                   JOIN events q ON q.run_id=g.run_id AND q.kind='approval.requested'
+                       AND q.data->>'id'=s.data->>'approval_id'
+                   LEFT JOIN events t ON t.run_id=g.run_id AND t.kind='terminal.ready'
+                       AND t.data->>'call_id'=g.call_id AND t.generation=s.generation
+                   LEFT JOIN events c ON c.run_id=g.run_id AND c.kind='tool.completed'
+                       AND c.data->>'call_id'=g.call_id
+                   WHERE """)
+                + sql.SQL(where),
+                (after or "", limit + 1) if run_id is None else (run_id,),
+            ).fetchall()
+            if run_id is not None:
+                return {"items": rows}
+            return {
+                "items": rows[:limit],
+                "next": rows[limit - 1]["session_id"] if len(rows) > limit else None,
+            }
+
+    def cancel(self, owner: Owner, run_id: str) -> bool:
+        """Fence further work and return whether guest cleanup remains unconfirmed."""
         with self._transaction("api", owner) as db:
             run = _run(db, run_id)
-            _require(run["status"] in ("queued", "running", "awaiting_approval"), "conflict")
-            _release(db, run, "cancelled")
-            self._append(db, {**run, "worker": None}, "run.cancelled", {})
+            if run["status"] == "cancelled":
+                _require(_event(db, run, "run.cancelled") is not None, "conflict")
+            else:
+                _require(run["status"] in ("queued", "running", "awaiting_approval"), "conflict")
+                _release(db, run, "cancelled")
+                self._append(db, {**run, "worker": None}, "run.cancelled", {})
+            return bool(
+                db.execute(
+                    "SELECT 1 FROM guests WHERE run_id=%s AND released_at IS NULL", (run_id,)
+                ).fetchone()
+            )
 
     def expire_one(self, worker: str, mode: str) -> bool:
         """Sweep one waiting run. Never compete for ownership of a granted job."""

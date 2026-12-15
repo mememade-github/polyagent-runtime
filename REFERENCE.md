@@ -117,7 +117,9 @@ runtime_request "$base/runs/$rid/events"
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `POST /runs/{id}/terminal` | Accepts one [interactive control](#interactive-terminals) for a live call, with an approval-enabled owner credential. |
-| `POST /runs/{id}/cancel` | Invalidates pending work. Returns 204. |
+| `GET /jobs` | Lists the owner's [allocated workspace commands](#command-discovery-and-cancellation) in all sessions. |
+| `GET /runs/{id}/jobs` | Lists the run's dispatched workspace commands, including those already released. |
+| `POST /runs/{id}/cancel` | Invalidates pending work. Returns 202 with the jobs URL in `Location` while guest release is pending, otherwise 204. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
 ### Results inbox
@@ -259,6 +261,19 @@ Use synthetic inputs on a dedicated test installation. Provision and qualify the
 4. Read the events and inspect the published version, command status, input hash, exit code and streams. The model gets a shortened copy of long streams. A final answer alone establishes no specific edit or test outcome. A non-null `unconfirmed_command` identifies a dispatch without a receipt. Check the worker and launcher before deciding on any fresh run. See [recovery](ARCHITECTURE.md#workspace-operations).
 
 The HTTP body limit is 100,000 bytes. A snapshot holds up to 128 text files. The serialized guest job including arguments must fit in 262,144 bytes. Use relative ASCII paths with letters, digits, underscores, hyphens and non-leading dots in each component. Links and hidden paths are unavailable. The serialized workspace tool arguments are limited to 4,096 characters after JSON encoding. `workspace_list` lists five files or literal line matches per page. `workspace_read` returns up to 2,048 characters from a zero-based offset. `workspace_patch` takes up to 16 ordered creates, unique text replacements, moves or deletes. It rejects ambiguous matches, collisions and changes to the [protected names](src/polyagent_runtime/workspace.py). `run_command` takes one argument vector, for example `["python","-m","unittest","-v"]`.
+
+### Command discovery and cancellation
+
+To recover a lost run ID, call `GET /jobs`. Follow a non-null `next` session ID with `?after={next}`. Pages contain up to 50 items by default. Set `limit` from 1 to 100 and start each new scan from the beginning. Each row identifies the session, run, call, generation, tool, workspace revision and starting event sequence. Fetch `GET /runs/{id}/events` for output. To include the dispatch itself, pass `start_seq - 1` as the last seen sequence.
+
+| State | What the record establishes |
+| --- | --- |
+| `dispatched` | The worker registered a guest and recorded the dispatch. The program may still be starting. |
+| `terminal_ready` | The worker observed a terminal in this generation. Use the call ID and generation together. Every [control](#interactive-terminals) still needs a live grant. |
+| `stopping` | The run, lease or deadline no longer permits this dispatch. Cleanup remains unconfirmed. |
+| `released` | The worker recorded guest release. Read `released_at` and the separate `outcome` in the run's jobs view. A null outcome means there is no committed result yet. |
+
+After a 202 cancellation, poll the URL in `Location` until the slot is released. Retrying an explicit cancellation does not create another event. A 204 response says only that the run is cancelled and no guest remains registered as allocated. Monitor unresolved commands and outstanding model requests independently. Disconnecting a client leaves the worker in charge of the original call until completion, cancellation or expiry. Listing a command cannot revive a lost worker.
 
 ### Interactive terminals
 
