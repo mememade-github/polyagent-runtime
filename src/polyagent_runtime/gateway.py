@@ -381,6 +381,11 @@ class Gateway:
         self._key = api_key
         self._transport = transport
 
+    @property
+    def destination(self):
+        """Non-secret routing configuration. Credentials stay with the gateway."""
+        return {"url": str(self._url), "model": self.model}
+
     def _request(self, path: str, body: bytes | None = None, *, auth: bool = True) -> str:
         headers = {"Authorization": f"Bearer {self._key}"} if auth else {}
         if body is not None:

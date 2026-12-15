@@ -1166,6 +1166,7 @@ class Store:
         mode: str,
         *,
         recipient: str | None = None,
+        workstation: dict | None = None,
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
         planning: bool = False,
@@ -1186,6 +1187,9 @@ class Store:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
         opening = session_id is None
+        if workstation is not None:
+            _require(opening and workspace and mode == "agent")
+            request["workstation"] = workstation
         if opening:
             _require(recipient and task is None and workspace == (initial_files is not None))
             _require(git_source is None or workspace)
@@ -1932,6 +1936,7 @@ class Store:
                 "generation": run["generation"],
                 "approved": approved and approved["call"],
                 "deferred": _event(db, run, "answer.deferred"),
+                "destination": request.get("workstation", {}).get("destination"),
                 "workspace_image": run["workspace_image"],
                 "planning": request.get("planning", False),
                 "task": request.get("task"),

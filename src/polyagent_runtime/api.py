@@ -21,9 +21,10 @@ from .git_snapshot import GitSource
 from .harness import Read
 from .planning import Assignment, PlanControl, PlanRevision
 from .runner import Worker
-from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store
+from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store, _digest
 from .submissions import Receiver, Submissions
 from .workspace import Check, Control, Preview
+from .workstation import Selection
 
 
 def unique_fields(pairs):
@@ -40,6 +41,18 @@ class RequestRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def checked(request: Request):
+            if (
+                getattr(request.app.state, "workstation", None)
+                and request.method != "GET"
+                and self.path
+                not in {
+                    "/workstation/runs",
+                    "/approvals/{approval_id}/decision",
+                    "/runs/{run_id}/cancel",
+                    "/runs/{run_id}/receipt",
+                }
+            ):
+                raise HTTPException(403, "workstation_only")
             for name in ("content-type", "idempotency-key", "last-event-id", "content-length"):
                 if len(request.headers.getlist(name)) > 1:
                     raise HTTPException(422, "duplicate_header")
@@ -170,6 +183,7 @@ def create_app(
     embedded_worker: bool = True,
     tracing=None,
     receivers: tuple[Receiver, ...] = (),
+    workstation: str | None = None,
 ) -> FastAPI:
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
@@ -186,6 +200,16 @@ def create_app(
         or any(not (key.isascii() and key.isprintable()) or " " in key for key in credentials)
     ):
         raise ValueError("Invalid or duplicate runtime credential")
+    if workstation is not None and (
+        not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", workstation)
+        or not store.workspace_image
+        or len({p.owner for p in principals}) != 1
+        or {p.approve for p in principals} != {False, True}
+        or any(p.preview_only or p.artifact_only for p in principals)
+        or store.devices
+        or receivers
+    ):
+        raise ValueError("Workstation requires a single owner, KVM and separate roles")
     submissions = Submissions(store, receivers, principals)
     if store and store.devices:
         if embedded_worker or mode != "agent":
@@ -234,6 +258,7 @@ def create_app(
     )
 
     app.router.route_class = RequestRoute
+    app.state.workstation = workstation
 
     def identify(request: Request) -> Principal:
         values = request.headers.getlist("authorization")
@@ -335,6 +360,54 @@ def create_app(
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
     ):
         return {"id": enqueue(str(session_id), body, caller, idempotency_key)}
+
+    @app.get("/workstation")
+    def profile(caller: Caller):
+        if not workstation:
+            raise HTTPException(404, "not_found")
+        return {
+            "name": workstation,
+            "owner": list(caller.owner),
+            "caller": caller.id,
+            "approve": caller.approve,
+            "destination": gateway.destination,
+            "image": store.workspace_image,
+        }
+
+    @app.post("/workstation/runs", status_code=202)
+    def local_submission(
+        body: Selection,
+        caller: Caller,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ):
+        target = profile(caller)
+        if caller.approve:
+            raise HTTPException(403, "requester_required")
+        if body.target != _digest(target):
+            raise HTTPException(409, "target_changed")
+        try:
+            body.check()
+        except ValueError:
+            raise HTTPException(422, "invalid_selection") from None
+        context = {
+            **target,
+            "binding": body.binding,
+            "labels": body.labels,
+            "classification": body.classification,
+        }
+        run_id = store.enqueue(
+            caller.owner,
+            None,
+            idempotency_key,
+            body.prompt,
+            mode,
+            recipient=caller.id,
+            workspace=True,
+            initial_files=body.files,
+            workstation=context,
+            max_tool_calls=body.max_tool_calls,
+        )
+        return {"id": run_id, "session_id": store.get_run(caller.owner, run_id)["session_id"]}
 
     @app.post("/runs", status_code=202)
     def submit(
@@ -616,6 +689,8 @@ def create_app(
     def decide(approval_id: UUID, body: Decision, caller: Caller):
         if not caller.approve:
             raise HTTPException(403, "approval_forbidden")
+        if workstation and body.background:
+            raise HTTPException(403, "foreground_only")
         store.decide(
             caller.owner,
             str(approval_id),

@@ -101,6 +101,8 @@ class Worker:
                 self.store.execute_workspace(run, generation, job["approved"], self.executor)
                 self.store.return_command(run, generation)
                 return True
+            if job.get("destination") and self.gateway.destination != job["destination"]:
+                raise StorageError("destination_changed")
             with span(
                 "invoke_agent",
                 **{

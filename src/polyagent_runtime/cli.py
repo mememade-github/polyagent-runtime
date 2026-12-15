@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 from pathlib import Path
 from threading import Event
 from uuid import UUID
@@ -32,6 +33,7 @@ from .storage import StorageError, Store
 from .submissions import Receiver
 from .telemetry import configure_tracing
 from .workspace import WorkspaceError
+from .workstation import Folder, operate
 
 
 def required(name: str) -> str:
@@ -142,7 +144,62 @@ def main():
     serving.add_argument("--host", default="127.0.0.1")
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
+    serving.add_argument("--workstation", metavar="NAME")
+    station = commands.add_parser(
+        "station-run",
+        help="Read the prompt from stdin and review a selection for a single-user runtime",
+    )
+    station.add_argument("--key", required=True)
+    station.add_argument("--classification", choices=["synthetic", "station"], required=True)
+    station.add_argument("--max-tool-calls", type=int, default=1)
+    source = station.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", action="append", default=[])
+    source.add_argument("--session-only", action="store_true")
+    save = commands.add_parser(
+        "station-save", help="Save one successful file under a new approved text name"
+    )
+    save.add_argument("run_id", type=UUID)
+    save.add_argument("source")
+    save.add_argument("output")
+    decide = commands.add_parser(
+        "station-decide", help="Decide one proposal from run-status by ID and digest"
+    )
+    decide.add_argument("approval", type=UUID)
+    decide.add_argument("digest")
+    decision = decide.add_mutually_exclusive_group(required=True)
+    decision.add_argument("--allow", action="store_true")
+    decision.add_argument("--deny", action="store_true")
+    for command in (station, save, decide):
+        command.add_argument("--port", type=int, default=8787)
+        if command is not decide:
+            command.add_argument("--approve")
     args = parser.parse_args()
+    if args.action == "serve" and args.workstation is not None and args.host != "127.0.0.1":
+        raise SystemExit("Workstations require IPv4 loopback")
+    if args.action.startswith("station-"):
+        try:
+            folder = None
+            if args.action == "station-save" or (args.action == "station-run" and args.file):
+                folder = Folder.model_validate(
+                    json.loads(required("RUNTIME_FOLDER_POLICY"), object_pairs_hook=unique_fields)
+                )
+            prompt = sys.stdin.read(4097) if args.action == "station-run" else None
+            operate(args, required("RUNTIME_CLIENT_TOKEN"), folder, prompt)
+        except httpx.HTTPStatusError as exc:
+            raise SystemExit(f"Station request returned HTTP {exc.response.status_code}.") from None
+        except (
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            RecursionError,
+            httpx.HTTPError,
+        ):
+            raise SystemExit(
+                "Station action unconfirmed. Check policy, inputs and outcome before retrying."
+            ) from None
+        return
 
     if args.action == "run-status":
         try:
@@ -393,6 +450,7 @@ def main():
                 principals,
                 gateway,
                 mode=mode,
+                workstation=args.workstation,
                 embedded_worker=not args.external_worker,
                 tracing=tracing,
                 receivers=tuple(

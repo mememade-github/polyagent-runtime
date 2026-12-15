@@ -139,6 +139,33 @@ runtime_request "$base/runs/$rid/events"
 | `POST /approvals/{id}/revise` | [Propose corrected arguments](#correct-a-pending-proposal) to a pending agent request. |
 | `POST /approvals/{id}/decision` | Takes a boolean and the exact digest. Returns 204 after recording the decision. |
 
+### Single-user workstation
+
+Use a trusted Linux controller with a dedicated, initially empty local database and a working [KVM executor](#disposable-kvm-executor). Run the API as `serve --workstation pc --external-worker` and the separate agent worker as `work`. Use separate database roles and keep the controller, its ports and file policy private. Configure exactly one tenant and user with separate requester and approver credentials. Use the same pinned image, keyed gateway URL and model alias on both services. Disable receivers and desktop devices. The workstation accepts only IPv4 loopback. Check the gateway's real upstream and its data policy before use.
+
+The local CLI alone reads `RUNTIME_FOLDER_POLICY`. Set it to a private JSON value such as the following. Keep selected folders under exclusive control during review and execution. Use an absolute directory without links or parent traversal.
+
+```json
+{"root":"/home/owner/example","files":{"maths.py":"synthetic","test_maths.py":"synthetic","notes.txt":"private"},"outputs":["result.txt"]}
+```
+
+The file and prompt labels are owner declarations. Use `synthetic` for generated examples and `station` for material approved for this workstation and its entire model route. All selected content and command output could reach that route. A `private` or unlisted file cannot be selected. Do not put keys in the input, even under an allowed name. Pattern checks do not recognize all credentials. A trusted local caller with the requester token can contact the API directly and declare content, so protect that token from untrusted clients.
+
+1. Set `RUNTIME_CLIENT_TOKEN` to the requester credential. Read the prompt from standard input. Review the exact text, file contents, hashes, labels, root, target and binding. Repeat the command with the same input and `--approve "$DIGEST"` to open an isolated session. Reusing the same key and input recovers the two IDs. Keep the original files unchanged until you receive them. To start without any files use `--session-only` in place of every `--file` option. This starts a new empty workspace and ignores the folder policy.
+2. Read `run-status "$RUN_ID"`. For every pending operation inspect the actual arguments, image, revision and intended effects. Under the separate approver credential, decide one operation with its current approval ID and digest. Use `--deny` to refuse. Only foreground decisions are available. Untrusted code runs in disposable guests. No local checkout is mounted.
+3. To save a successful file, return to the requester credential and review `station-save`. Check the file against the run workspace. Repeat with that review's `--approve "$DIGEST"`. Only a new, explicitly listed top-level text name can be created. Inspect a partial or existing result before recovery. An interruption can leave a partial file. The CLI never replaces or executes it.
+
+```sh
+printf '%s' 'Test, repair and retest the addition function.' |
+  polyagent-runtime station-run --key "$KEY" --classification synthetic \
+    --file maths.py --file test_maths.py --max-tool-calls 3
+polyagent-runtime run-status "$RUN_ID"
+polyagent-runtime station-decide "$APPROVAL_ID" "$CALL_DIGEST" --allow
+polyagent-runtime station-save "$RUN_ID" maths.py result.txt
+```
+
+The profile at `GET /workstation` identifies the current owner, caller, machine name, gateway and image. `POST /workstation/runs` carries the prompt, selection, labels, binding, target digest, tool limit and an `Idempotency-Key` header. A changed selection, caller or target requires a fresh review. A new request uses a fresh key. Only submit to a trusted local API. A URL and alias alone cannot detect a change behind the gateway.
+
 ### Submit once from the CLI or API
 
 Migrate before upgrading the API and workers. Prepare a private UTF-8 JSON file with the configured mode and the usual first run request. The entire HTTP body must fit in 100,000 bytes. For a workspace, include its selected snapshot as `initial` with `if_version` set to zero. It can include the output of [prepare-git](#import-selected-git-files). A named plan assignment needs an existing session.
