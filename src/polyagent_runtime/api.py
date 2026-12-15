@@ -98,6 +98,17 @@ class Document(Input):
     if_version: int = Field(ge=0)
 
 
+class BranchPoint(Input):
+    event_id: str
+    cursor: int = Field(gt=0, lt=2**63)
+    kind: str
+    generation: int = Field(ge=0)
+    version: int = Field(ge=0)
+    digest: str
+    image: str
+    unconfirmed_call: str | None
+
+
 class Pause(Input):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
@@ -283,6 +294,25 @@ def create_app(
     @app.get("/runs/{run_id}/workspace")
     def run_workspace(run_id: UUID, caller: Caller):
         return store.run_workspace(caller.owner, str(run_id))
+
+    @app.get("/runs/{run_id}/branch-points")
+    def branch_points(run_id: UUID, caller: Caller, after: int = 0, limit: int = 20):
+        return store.branch_points(caller.owner, str(run_id), after, limit)
+
+    @app.post("/runs/{run_id}/branches", status_code=201)
+    def branch(
+        run_id: UUID,
+        body: BranchPoint,
+        caller: Caller,
+        idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
+    ):
+        return store.branch(
+            caller.owner, str(run_id), idempotency_key, body.model_dump(), caller.id
+        )
+
+    @app.get("/sessions/{session_id}/origin")
+    def origin(session_id: UUID, caller: Caller):
+        return store.branch_origin(caller.owner, str(session_id))
 
     @app.get("/runs/{run_id}/events")
     def events(

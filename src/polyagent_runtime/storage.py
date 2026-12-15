@@ -207,7 +207,7 @@ def _receipt(db, run, approval):
 def _completed(db, run, *, excluding=None):
     """Validate the chain before using a receipt for either context or task evidence."""
     rows = db.execute(
-        """SELECT q.data AS proposal, g.data AS grant_data, t.data AS receipt
+        """SELECT q.data AS proposal, g.data AS grant_data, t.data AS receipt, t.seq
            FROM events q JOIN approvals a ON a.id=q.data->>'id' AND a.run_id=q.run_id
              AND a.digest=q.data->>'digest'
            JOIN events g ON g.run_id=q.run_id AND g.kind='approval.granted'
@@ -233,7 +233,7 @@ def _completed(db, run, *, excluding=None):
             == _binding(run, call),
             "conflict",
         )
-        completed.append((call, receipt))
+        completed.append((call, receipt, row["seq"]))
     return completed
 
 
@@ -242,13 +242,13 @@ def _previous(db, run, approval):
         return []
     rows = _completed(db, run, excluding=approval["id"])
     _require(len(rows) == approval["step"] - 1, "conflict")
-    return [(call, receipt["result"]["content"]) for call, receipt in rows]
+    return [(call, receipt["result"]["content"]) for call, receipt, _ in rows]
 
 
 def _read_evidence(db, run):
     required = _event(db, run, "run.queued").get("required_reads", [])
     completed = []
-    for call, receipt in _completed(db, run):
+    for call, receipt, _ in _completed(db, run):
         if call["name"] == "read_document":
             completed.append(
                 {
@@ -263,10 +263,18 @@ def _read_evidence(db, run):
     return {"completed": completed, "required": required, "missing": missing}
 
 
-def _workspace_chain(db, run, request):
+def _workspace_chain(db, run, request, *, revisions=None):
     version, digest = request["input_revision"], request["input_digest"]
     observed = {}
-    for call, receipt in _completed(db, run):
+    completed = _completed(db, run)
+    if revisions is not None:
+        # An orphan receipt must never become a branch point.
+        logged = db.execute(
+            "SELECT seq FROM events WHERE run_id=%s AND kind='tool.completed' ORDER BY seq",
+            (run["id"],),
+        ).fetchall()
+        _require([row["seq"] for row in logged] == [seq for _, _, seq in completed], "conflict")
+    for call, receipt, seq in completed:
         if call["name"] == "read_document":
             continue
         _require(
@@ -283,6 +291,8 @@ def _workspace_chain(db, run, request):
                 "conflict",
             )
             version, digest = published["version"], published["digest"]
+            if revisions is not None:
+                revisions.append((seq, version, digest))
         if call["name"] == "run_command":
             command = receipt["result"]["command"]
             _require(
@@ -383,6 +393,16 @@ def _capacity(db, run, *, additional=1):
     return used["requests"] + additional
 
 
+def _outstanding(db, run_id):
+    row = db.execute(
+        """SELECT s.data FROM events s WHERE s.run_id=%s AND s.kind='tool.started'
+             AND NOT EXISTS (SELECT 1 FROM events t WHERE t.run_id=s.run_id
+                 AND t.kind='tool.completed' AND t.data->>'call_id'=s.data->>'call_id')""",
+        (run_id,),
+    ).fetchone()
+    return row and row["data"]
+
+
 def _pause(db, run):
     return db.execute(
         "SELECT * FROM pauses WHERE run_id=%s AND resumed_at IS NULL", (run["id"],)
@@ -471,6 +491,8 @@ class Store:
                               WHEN 'polyagent_api' THEN has_table_privilege('sessions','INSERT')
                                   AND has_table_privilege(to_regclass('delivery_receipts'),'SELECT')
                                   AND has_table_privilege(to_regclass('delivery_receipts'),'INSERT')
+                                  AND has_table_privilege(to_regclass('workspace_branches'),'SELECT')
+                                  AND has_table_privilege(to_regclass('workspace_branches'),'INSERT')
                                   AND has_table_privilege('runs','INSERT')
                                   AND has_table_privilege('memories','INSERT')
                               WHEN 'polyagent_worker' THEN has_table_privilege('approvals','INSERT')
@@ -532,6 +554,117 @@ class Store:
                 not busy and _snapshot(db, session_id, body=False)["version"] == version, "conflict"
             )
             return _publish(db, owner, session_id, tree, version, source)
+
+    def _branch_points(self, db, run, after, limit):
+        """Offer only committed workspace boundaries, never a pending command."""
+        _require(self.workspace_image, "workspace_disabled")
+        request = _event(db, run, "run.queued")
+        _require(run["workspace_image"] and "input_revision" in request, "not_found")
+        _require(
+            _digest(request) == run["request_digest"]
+            and request["workspace_image"] == run["workspace_image"],
+            "conflict",
+        )
+        revisions = [(0, request["input_revision"], request["input_digest"])]
+        _workspace_chain(db, run, request, revisions=revisions)
+        outstanding = _outstanding(db, run["id"])
+        rows = db.execute(
+            """SELECT id,seq,kind,generation FROM events WHERE run_id=%s
+                AND kind IN ('run.queued','tool.completed','run.paused','run.succeeded',
+                             'run.failed','run.cancelled','approval.rejected','approval.expired')
+                AND seq>%s ORDER BY seq LIMIT %s""",
+            (run["id"], after, limit),
+        ).fetchall()
+        points = []
+        for row in rows:
+            _, version, digest = next(item for item in reversed(revisions) if item[0] <= row["seq"])
+            points.append(
+                {
+                    "event_id": row["id"],
+                    "cursor": row["seq"],
+                    "kind": row["kind"],
+                    "generation": row["generation"],
+                    "version": version,
+                    "digest": digest,
+                    "image": run["workspace_image"],
+                    "unconfirmed_call": outstanding and outstanding["call_id"],
+                }
+            )
+        return points
+
+    def branch_points(self, owner, run_id, after=0, limit=20):
+        _require(
+            type(after) is int and 0 <= after < 2**63 and type(limit) is int and 1 <= limit <= 32
+        )
+        with self._observe_run(owner, run_id) as (db, run):
+            return self._branch_points(db, run, after, limit)
+
+    def branch_origin(self, owner, session_id):
+        with self._transaction("api", owner) as db:
+            origin = db.execute(
+                """SELECT session_id, source_run, source_session, actor, checkpoint
+                   FROM workspace_branches WHERE session_id=%s""",
+                (session_id,),
+            ).fetchone()
+            _require(origin, "not_found")
+            return origin
+
+    def branch(self, owner, run_id, key, point, by):
+        _require(_text(key) and len(key) <= 128)
+        with self._transaction("api", owner) as db:
+            run = _run(db, run_id)
+            old = db.execute(
+                """SELECT session_id, source_run, source_session, actor, checkpoint
+                   FROM workspace_branches WHERE source_run=%s AND request_key=%s""",
+                (run_id, key),
+            ).fetchone()
+            if old:
+                _require(old["actor"] == by and old["checkpoint"] == point, "conflict")
+                return old
+            _require(
+                self.workspace_image and run["workspace_image"] == self.workspace_image, "conflict"
+            )
+            _require(self._branch_points(db, run, point["cursor"] - 1, 1) == [point], "conflict")
+            source = _snapshot(db, run["session_id"], point["version"])
+            _require(source["digest"] == point["digest"], "conflict")
+            _require(
+                not db.execute(
+                    "SELECT 1 FROM guests WHERE run_id=%s AND released_at IS NULL", (run_id,)
+                ).fetchone(),
+                "guest_cleanup_pending",
+            )
+            session = db.execute(
+                "INSERT INTO sessions(tenant_id,user_id) VALUES (%s,%s) RETURNING id", owner
+            ).fetchone()["id"]
+            try:
+                ws.validate(source["files"])
+                provenance = (
+                    GitSource.model_validate(source["git_source"])
+                    if source.get("git_source")
+                    else None
+                )
+                if provenance:
+                    provenance.check(source["files"])
+            except (ws.WorkspaceError, SnapshotError, ValidationError):
+                raise StorageError("conflict") from None
+            _publish(db, owner, session, source["files"], 0, provenance)
+            return db.execute(
+                """INSERT INTO workspace_branches
+                    (session_id,tenant_id,user_id,source_session,source_run,source_event,
+                    request_key,actor,checkpoint)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    RETURNING session_id, source_run, source_session, actor, checkpoint""",
+                (
+                    session,
+                    *owner,
+                    run["session_id"],
+                    run_id,
+                    point["event_id"],
+                    key,
+                    by,
+                    Jsonb(point),
+                ),
+            ).fetchone()
 
     def put_memory(self, owner: Owner, path: str, content: str, version: int) -> int:
         _path(path)
@@ -733,12 +866,7 @@ class Store:
             ).fetchone()
             success = _event(db, run, "run.succeeded")
             failure = _event(db, run, "run.failed")
-            outstanding = db.execute(
-                """SELECT s.data FROM events s WHERE s.run_id=%s AND s.kind='tool.started'
-                     AND NOT EXISTS (SELECT 1 FROM events t WHERE t.run_id=s.run_id
-                         AND t.kind='tool.completed' AND t.data->>'call_id'=s.data->>'call_id')""",
-                (run_id,),
-            ).fetchone()
+            outstanding = _outstanding(db, run_id)
             pause = None
             status = run["status"]
             if status in ("queued", "running", "awaiting_approval") and (row := _pause(db, run)):
@@ -758,7 +886,7 @@ class Store:
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
                 "checks": _checks(db, run),
-                "unconfirmed_command": outstanding and outstanding["data"],
+                "unconfirmed_command": outstanding,
                 "guest_allocated": bool(
                     db.execute(
                         "SELECT 1 FROM guests WHERE run_id=%s AND released_at IS NULL", (run_id,)
@@ -904,13 +1032,7 @@ class Store:
     def _confirm_pause(self, db, run, pause):
         # The worker can finish an in-flight operation, but cannot manufacture
         # an observation if it died between dispatch and receipt.
-        outstanding = db.execute(
-            """SELECT 1 FROM events s WHERE s.run_id=%s AND s.kind='tool.started'
-                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=s.run_id
-                  AND e.kind='tool.completed' AND e.data->>'call_id'=s.data->>'call_id')""",
-            (run["id"],),
-        ).fetchone()
-        if outstanding:
+        if _outstanding(db, run["id"]):
             _require(run["status"] == "running", "conflict")
             self._stop(db, run, "command_unresolved", {"usage": None})
             return

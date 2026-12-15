@@ -151,6 +151,26 @@ CREATE TABLE IF NOT EXISTS workspace_revisions (
 
 ALTER TABLE workspace_revisions ADD COLUMN IF NOT EXISTS git_source jsonb;
 
+-- One explicit branch creates one independently editable session. Retain
+-- the source event even after the source or branch has newer revisions.
+CREATE TABLE IF NOT EXISTS workspace_branches (
+    session_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    source_session text NOT NULL,
+    source_run text NOT NULL,
+    source_event text NOT NULL REFERENCES events(id),
+    request_key text NOT NULL,
+    actor text NOT NULL,
+    checkpoint jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (source_run, request_key),
+    CHECK (source_session <> session_id),
+    FOREIGN KEY (session_id,tenant_id,user_id) REFERENCES sessions(id,tenant_id,user_id),
+    FOREIGN KEY (source_run,source_session,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
 -- Register the inspected container before boot. A replacement worker can
 -- reconcile a lost launcher only on the original Docker daemon.
 CREATE TABLE IF NOT EXISTS guests (
@@ -335,7 +355,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -432,7 +452,7 @@ GRANT SELECT ON previews TO polyagent_api, polyagent_worker;
 GRANT INSERT ON previews TO polyagent_approver;
 GRANT UPDATE(request_id,requested_at,revoked_at,body) ON previews TO polyagent_api;
 GRANT UPDATE(dispatched,answered,status,body) ON previews TO polyagent_worker;
-GRANT SELECT, INSERT ON delivery_receipts TO polyagent_api;
+GRANT SELECT, INSERT ON delivery_receipts, workspace_branches TO polyagent_api;
 GRANT UPDATE(status, worker, lease_until) ON runs TO polyagent_api, polyagent_worker;
 GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(generation, approval_until, deadline) ON runs TO polyagent_worker;

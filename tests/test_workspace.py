@@ -240,6 +240,16 @@ def test_interrupted_command_is_never_resent(db, pause):
     assert [e["kind"] for e in store.events(owner, run) if e["kind"].startswith("tool.")] == [
         "tool.started"
     ]
+    points = store.branch_points(owner, run)
+    assert [p["kind"] for p in points] == ["run.queued", "run.failed"]
+    assert all(p["unconfirmed_call"] == job["approved"]["id"] for p in points)
+    with pytest.raises(StorageError, match="conflict"):
+        store.branch(owner, run, "clone", {**points[0], "unconfirmed_call": None}, "cli")
+    fork = store.branch(owner, run, "clone", points[0], "cli")
+    assert store.branch_origin(owner, fork["session_id"])["checkpoint"] == points[0]
+    assert store.get_run(owner, run)["error"] == "command_unresolved"
+    assert not store.claim("replacement", 60, "agent")
+    assert launches == [COMMAND["argv"]]
 
 
 def test_approved_edit_test_repair_and_retest(db):
@@ -702,6 +712,9 @@ def test_cancelled_guest_blocks_new_workspace_until_confirmed(db):
     assert store.cancel(owner, run)
     assert store.cancel(owner, run)
     assert store.jobs(owner)["items"][0]["state"] == "stopping"
+    checkpoint = store.branch_points(owner, run)[-1]
+    with pytest.raises(StorageError, match="guest_cleanup_pending"):
+        store.branch(owner, run, "recover", checkpoint, "cli")
     other = Lost()
     other.daemon_id = lambda: "different"
     assert not store.reap_guest(other)
@@ -711,6 +724,7 @@ def test_cancelled_guest_blocks_new_workspace_until_confirmed(db):
     assert store.reap_guest(Lost())
     state = store.get_run(owner, run)
     assert not state["guest_allocated"] and state["status"] == "cancelled"
+    assert store.branch(owner, run, "recover", checkpoint, "cli")["checkpoint"] == checkpoint
     assert store.enqueue(owner, sid, "later", "test", "agent", workspace=True)
 
 
@@ -1179,6 +1193,8 @@ def test_import_git_revision_then_inspect_and_compare(db, tmp_path):
                     == 204
                 )
             assert step()["status"] == "succeeded"
+            fork = store.branch(owner, run, "import", store.branch_points(owner, run)[-1], "author")
+            assert store.workspace(owner, fork["session_id"]) == state
             syms, search = [
                 e["data"]["result"]
                 for e in store.events(owner, run)
@@ -1604,3 +1620,121 @@ def test_pause_blocks_accepted_input_before_pipe_write(db, monkeypatch):
         finally:
             if not worker.done():
                 store.cancel(owner, run)
+
+
+def test_branch_from_receipt_keeps_original_history_and_requires_new_approval(db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, owner, sid = db
+    run, g = setup_run(db, {"a.py": "print(1)"}, step_limit=2)
+    executor = Executor(store.workspace_image, 991)
+    for before, after in (("1", "2"), ("2", "3")):
+        change_call = proposal(
+            "workspace_patch", {"changes": [change("replace", "a.py", before, after)]}
+        )
+        job = grant(db, run, g, change_call)
+        g = job["generation"]
+        store.execute_workspace(run, g, job["approved"], executor)
+    store.finish(run, g, "third version", 0)
+    before = store.events(owner, run)
+    store.put_workspace(owner, sid, {"a.py": "print(4)"}, 3)
+    reviewer = Principal(id="operator", tenant=owner[0], user=owner[1], token=token_urlsafe())
+    stranger = Principal(id="operator", tenant=owner[0], user="another", token=token_urlsafe())
+    key = uuid4().hex
+    endpoint = "/runs/" + run
+    with FakeInference(
+        KEY, replies=[scripted("workspace_read", {"path": "a.py", "offset": 0})]
+    ) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [reviewer, stranger], gateway, mode="agent", embedded_worker=False)
+
+        def headers(p):
+            return {"Authorization": "Bearer " + p.token.get_secret_value(), "Idempotency-Key": key}
+
+        with TestClient(app, headers=headers(reviewer)) as api:
+            listing = endpoint + "/branch-points"
+            assert api.get(listing, headers=headers(stranger)).status_code == 404
+            first = api.get(listing, params={"limit": 2}).raise_for_status().json()
+            assert [p["version"] for p in first] == [1, 2]
+            point = first[1]
+            tail = api.get(listing, params={"after": point["cursor"]}).raise_for_status().json()
+            assert [p["version"] for p in tail] == [3, 3]
+            assert point["kind"] == "tool.completed"
+            assert point["event_id"] == next(
+                e["id"] for e in before if e["kind"] == "tool.completed"
+            )
+
+            def branch(point, who=reviewer):
+                return api.post(endpoint + "/branches", json=point, headers=headers(who))
+
+            assert branch(point, stranger).status_code == 404
+            for bad in (
+                {"version": 3},
+                {"cursor": point["cursor"] + 1},
+                {"generation": g + 1},
+                {"digest": "0" * 64},
+                {"event_id": first[0]["event_id"]},
+            ):
+                assert branch({**point, **bad}).status_code == 409
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pair = [pool.submit(branch, point) for _ in range(2)]
+                outputs = [future.result().raise_for_status().json() for future in pair]
+            assert outputs[0] == outputs[1]
+            origin = outputs[0]
+            fresh = origin["session_id"]
+            assert fresh != sid and origin["checkpoint"] == point and origin["source_run"] == run
+            assert branch(tail[0]).status_code == 409
+            new_path = f"/sessions/{fresh}"
+            assert api.get(new_path + "/origin", headers=headers(stranger)).status_code == 404
+            assert api.get(new_path + "/origin").json() == origin
+            snapshot = api.get(new_path + "/workspace").json()
+            assert snapshot == {
+                "files": {"a.py": "print(2)"},
+                "version": 1,
+                "digest": point["digest"],
+            }
+            assert not store.claim("early", 60, "agent")
+            assert store.history(owner, fresh, "agent", executor.image) == []
+            start = api.post(
+                new_path + "/runs", json={"workspace": True, "prompt": "read the source"}
+            )
+            new_run = start.raise_for_status().json()["id"]
+            assert Worker(store, gateway, "agent", executor=executor).once()
+            state = store.get_run(owner, new_run)
+            assert state["status"] == "awaiting_approval" and state["approval"]["step"] == 1
+            assert state["approval"]["call"]["workspace_sha256"] == point["digest"]
+            assert not any(e["kind"] == "tool.completed" for e in store.events(owner, new_run))
+            assert "third version" not in str(fake.requests)
+            store.cancel(owner, new_run)
+            store.put_workspace(owner, fresh, {"a.py": "print(5)"}, 1)
+            assert branch(point).json() == origin and store.workspace(owner, fresh)["version"] == 2
+    assert store.workspace(owner, sid)["files"] == {"a.py": "print(4)"}
+    assert store.events(owner, run) == before
+
+
+def test_branch_paused_without_sharing_review_or_rolling_back_the_source(db):
+    store, owner, sid = db
+    run, g = setup_run(db)
+    store.request_approval(run, g, proposal("run_command", COMMAND), 60)
+    tag = uuid4().hex
+    assert store.pause(owner, run, tag, "client") == "paused"
+    state = store.get_run(owner, run)
+    point = store.branch_points(owner, run)[-1]
+    assert (
+        point["kind"] == "run.paused" and point["cursor"] == state["pause"]["checkpoint"]["cursor"]
+    )
+    with pytest.raises(StorageError, match="conflict"):
+        Store(store.dsn, workspace_image=OTHER).branch(owner, run, "copy", point, "client")
+    origin = store.branch(owner, run, "copy", point, "client")
+    with pytest.raises(StorageError, match="conflict"):
+        store.branch(owner, run, "copy", point, "different")
+    assert store.get_run(owner, run) == state
+    assert store.workspace(owner, origin["session_id"]) == store.workspace(owner, sid)
+    store.resume(owner, run, tag, "client")
+    assert store.get_run(owner, run)["status"] == "awaiting_approval"
+    assert store.branch(owner, run, "copy", point, "client") == origin
+    with store._transaction("worker", owner) as conn:
+        row = conn.execute("SELECT * FROM runs WHERE id=%s FOR UPDATE", (run,)).fetchone()
+        store._append(conn, row, "tool.completed", {"approval_id": "orphan", "call_id": "orphan"})
+    with pytest.raises(StorageError, match="conflict"):
+        store.branch_points(owner, run)

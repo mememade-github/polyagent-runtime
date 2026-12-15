@@ -278,9 +278,18 @@ Use synthetic inputs on a dedicated test installation. Provision and qualify the
 
 The HTTP body limit is 100,000 bytes. A snapshot holds up to 128 text files. The serialized guest job including arguments must fit in 262,144 bytes. Use relative ASCII paths with letters, digits, underscores, hyphens and non-leading dots in each component. Links and hidden paths are unavailable. The serialized workspace tool arguments are limited to 4,096 characters after JSON encoding. `workspace_list` lists five files or literal line matches per page. `workspace_read` returns up to 2,048 characters from a zero-based offset. `workspace_patch` takes up to 16 ordered creates, unique text replacements, moves or deletes. It rejects ambiguous matches, collisions and changes to the [protected names](src/polyagent_runtime/workspace.py). `run_command` takes one argument vector, for example `["python","-m","unittest","-v"]`.
 
+### Start from an earlier workspace
+
+Run the [migration](#persistent-database). To continue the same run with its remaining allowance, use [resume](#pause-and-resume). To start new work with earlier files, use the source owner's ordinary credential.
+
+1. Read `GET /runs/{id}/branch-points`. The run must have a pinned workspace input. Follow the last `cursor` with `?after={cursor}` until the array is empty. A page holds 20 entries by default. Set `limit` from 1 to 32.
+2. Select the queued input, a completed tool, a confirmed pause or a terminal event. Inspect the version and digest against the source session's workspace and the event ID against its journal. Even an earlier point reports the source run's **current** `unconfirmed_call`. Check it before starting similar work. Wait for guest release. Pause the source first if it must stay still.
+3. Send the entire selected object as JSON to `POST /runs/{id}/branches` with a fresh `Idempotency-Key`. The service must still use the pinned image. If the point no longer matches, read it again and review the change. Retry a lost response with the same key, source run, credential and body. This recovers the original `session_id` even if the new files have changed since then.
+4. Inspect `GET /sessions/{session_id}/origin` and the new session's workspace at version 1. Only the selected files and their optional Git attribution carry over. The new session has no transcript, process, approval or check results. Owner-scoped memory remains accessible under its ordinary rules. Submit a separate run with its own limits, required checks and decisions. Inspect the original run for later changes and outstanding effects.
+
 ### Command discovery and cancellation
 
-To recover a lost run ID, call `GET /jobs`. Follow a non-null `next` session ID with `?after={next}`. Pages contain up to 50 items by default. Set `limit` from 1 to 100 and start each new scan from the beginning. Each row identifies the session, run, call, generation, tool, workspace revision and starting event sequence. Fetch `GET /runs/{id}/events` for output. To include the dispatch itself, pass `start_seq - 1` as the last seen sequence.
+To recover a lost run ID, call `GET /jobs`. Follow a non-null `next` session ID with `?after={next}`. Pages contain up to 50 items by default. Set `limit` from 1 to 100 and start each new scan from the beginning. Each row identifies the session, run, call, generation, tool, workspace revision and starting event sequence. The job field `run_status` gives the underlying queue state. Check `GET /runs/{id}` for `pausing` or `paused`. Fetch `GET /runs/{id}/events` for output. To include the dispatch itself, pass `start_seq - 1` as the last seen sequence.
 
 | State | What the record establishes |
 | --- | --- |
