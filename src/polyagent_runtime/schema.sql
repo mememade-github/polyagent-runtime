@@ -522,6 +522,44 @@ CREATE TABLE IF NOT EXISTS memories (
     PRIMARY KEY (tenant_id, user_id, path, version)
 );
 
+-- NULL distinguishes a historical attempt without recorded context.
+ALTER TABLE model_attempts ADD COLUMN IF NOT EXISTS history_ids text[];
+
+-- Revisions and reviews are immutable. A retirement is another revision.
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS retired boolean NOT NULL DEFAULT false;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS author text;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS change_id text;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS sources text[] NOT NULL DEFAULT '{}';
+
+CREATE TABLE IF NOT EXISTS memory_changes (
+    id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    event_id text NOT NULL REFERENCES events(id),
+    author text NOT NULL,
+    policy bigint NOT NULL,
+    handling text[] NOT NULL,
+    proposal jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(id,tenant_id,user_id),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS memory_decisions (
+    change_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    reviewer text NOT NULL,
+    accepted boolean NOT NULL,
+    withdrawn text REFERENCES events(id),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(tenant_id,user_id,withdrawn),
+    FOREIGN KEY(change_id,tenant_id,user_id) REFERENCES memory_changes(id,tenant_id,user_id)
+);
+
 CREATE TABLE IF NOT EXISTS result_shares (
     run_id text NOT NULL,
     session_id text NOT NULL,
@@ -617,7 +655,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -762,7 +800,10 @@ GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revis
     TO polyagent_approver;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS handling text[] NOT NULL DEFAULT '{}';
-GRANT SELECT(path, version, tenant_id, user_id, handling) ON memories TO polyagent_approver;
+GRANT SELECT,INSERT ON memory_changes TO polyagent_api;
+GRANT SELECT ON memory_decisions TO polyagent_api,polyagent_worker;
+GRANT INSERT ON memory_decisions TO polyagent_approver;
+GRANT SELECT(path, version, tenant_id, user_id, handling, retired) ON memories TO polyagent_approver;
 
 -- Both writes and the state transition must be visible at commit. This also
 -- covers a direct role inserting one event and omitting the other two writes.

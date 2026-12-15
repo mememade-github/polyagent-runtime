@@ -145,6 +145,43 @@ def _memory_lock(db, owner, *, write=False):
     )
 
 
+def _history_pairs(db, session_id, mode, workspace_image, after):
+    return db.execute(
+        """SELECT s.id,q.data->>'prompt' AS prompt, s.data->>'result' AS result
+                   FROM events q JOIN events s USING(run_id)
+                   WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
+                     AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
+                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop')
+                     AND q.data #> '{channel,speech}' IS NULL
+                     AND q.data #> '{channel,frame}' IS NULL
+                     AND s.kind='run.succeeded' AND s.seq>%s
+                   ORDER BY s.seq DESC LIMIT 3""",
+        (session_id, mode, workspace_image, after),
+    ).fetchall()
+
+
+def _sent_history(db, run, messages):
+    # The harness drops oldest pairs first. Tool proposals have tool_calls,
+    # whereas completed turns have a plain assistant message.
+    answers = [
+        m["content"] for m in messages if m["role"] == "assistant" and not m.get("tool_calls")
+    ]
+    if not answers:
+        return []
+    after = db.execute(
+        "SELECT history_after FROM sessions WHERE id=%s", (run["session_id"],)
+    ).fetchone()["history_after"]
+    pairs = list(
+        reversed(
+            _history_pairs(db, run["session_id"], run["mode"], run["workspace_image"], after)[
+                : len(answers)
+            ]
+        )
+    )
+    _require([p["result"] for p in pairs] == answers, "memory_changed")
+    return [p["id"] for p in pairs]
+
+
 def _stale_history(db, session):
     # Later answers can repeat an indexed version or an approved read even
     # after the original successful turn falls out of the context window.
@@ -165,8 +202,12 @@ def _stale_history(db, session):
            SELECT 1 FROM refs r JOIN events a ON a.run_id=r.run_id AND a.kind='run.succeeded'
             WHERE (r.doc->>'version')::bigint IS DISTINCT FROM
                   (SELECT max(m.version) FROM memories m WHERE m.path=r.doc->>'path')
+           UNION ALL
+           SELECT 1 FROM sessions s JOIN events e ON s.id=e.session_id
+                JOIN memory_decisions d ON d.withdrawn=e.id
+             WHERE s.id=%s AND e.seq>s.history_after
             LIMIT 1""",
-        (session, session),
+        (session, session, session),
     ).fetchone()
 
 
@@ -187,11 +228,17 @@ def _check_summaries(db, request):
                 (source,),
             ).fetchone()
             _require(row, "conflict")
+            _require(
+                not db.execute(
+                    """SELECT 1 FROM events e JOIN memory_decisions d ON d.withdrawn=e.id
+                   WHERE e.run_id=%s""",
+                    (source,),
+                ).fetchone(),
+                "memory_changed",
+            )
             for call, _, _ in _completed(db, row):
                 if call["name"] == "read_document":
-                    _require(
-                        _document(db, call["path"])["version"] == call["version"], "memory_changed"
-                    )
+                    _require(_latest_version(db, call["path"]) == call["version"], "memory_changed")
             pending.append(row["data"])
 
 
@@ -219,12 +266,14 @@ def _memory_page(db, rules, owner, recipient, page):
         with db.cursor(name="memory_index") as cursor:
             cursor.itersize = page.limit + 1
             cursor.execute(
-                """SELECT DISTINCT ON (path COLLATE "C") path,version,content,handling
+                """SELECT DISTINCT ON (path COLLATE "C") path,version,content,handling,retired
                        FROM memories WHERE path=ANY(%s)
                        ORDER BY path COLLATE "C",version DESC""",
                 (allowed,),
             )
             for row in cursor:
+                if row["retired"]:
+                    continue
                 path = row["path"]
                 effective = (
                     rules.document_labels(path)
@@ -247,16 +296,22 @@ def _memory_labels(db, path, version):
     return set(row["handling"]) if row else set()
 
 
+def _latest_version(db, path):
+    return db.execute(
+        "SELECT max(version) AS version FROM memories WHERE path=%s", (path,)
+    ).fetchone()["version"]
+
+
 def _document(db, path, *, body=False):
     _path(path)
     columns = sql.SQL("version, content" if body else "version")
     row = db.execute(
-        sql.SQL("SELECT {} FROM memories WHERE path=%s ORDER BY version DESC LIMIT 1").format(
-            columns
-        ),
+        sql.SQL(
+            "SELECT {},retired FROM memories WHERE path=%s ORDER BY version DESC LIMIT 1"
+        ).format(columns),
         (path,),
     ).fetchone()
-    _require(row, "not_found")
+    _require(row and not row.pop("retired"), "not_found")
     return row
 
 
@@ -1032,10 +1087,14 @@ class Store:
             with self._transaction(role) as db:
                 db.execute("SELECT version,body FROM model_policies LIMIT 0")
                 db.execute(
-                    "SELECT s.seq, s.opening, s.history_after, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version,m.handling "
+                    "SELECT s.seq, s.opening, s.history_after, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version,m.handling,m.retired "
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
+                if role != "approver":
+                    db.execute("SELECT withdrawn FROM memory_decisions LIMIT 0")
+                    db.execute("SELECT history_ids FROM model_attempts LIMIT 0")
                 if role == "api":
+                    db.execute("SELECT proposal FROM memory_changes LIMIT 0")
                     db.execute("SELECT session_id, cursor, receipt FROM station_transfers LIMIT 0")
                     db.execute(
                         "SELECT scope,digest,expires_at,revoked_at FROM result_shares LIMIT 0"
@@ -1319,11 +1378,20 @@ class Store:
                     "policy_access",
                 )
             _memory_lock(db, owner, write=True)
+            # The upload endpoint may not supersede a reviewed change, even
+            # if the latest revision is a retirement.
+            _require(
+                not db.execute(
+                    "SELECT 1 FROM memories WHERE path=%s AND version=%s AND change_id IS NOT NULL",
+                    (path, version),
+                ).fetchone(),
+                "conflict",
+            )
             # Keep the expected version check after acquiring the lock.
             row = db.execute(
                 """INSERT INTO memories
-                       (tenant_id, user_id, path, content, content_hash, policy_version, handling, version)
-                   SELECT %s,%s,%s,%s,%s,%s,%s::text[],coalesce(max(version),0)+1
+                       (tenant_id, user_id, path, content, content_hash, policy_version, handling, author, version)
+                   SELECT %s,%s,%s,%s,%s,%s,%s::text[],%s,coalesce(max(version),0)+1
                    FROM memories WHERE path=%s HAVING coalesce(max(version),0)=%s
                    ON CONFLICT DO NOTHING RETURNING version""",
                 (
@@ -1333,6 +1401,7 @@ class Store:
                     sha256(content.encode()).hexdigest(),
                     self.policy,
                     sorted(labels),
+                    access.active.get().actor if access.active.get() else None,
                     path,
                     version,
                 ),
@@ -2378,18 +2447,7 @@ class Store:
             _require(session, "not_found")
             if _stale_history(db, session_id):
                 return []
-            pairs = db.execute(
-                """SELECT q.data->>'prompt' AS prompt, s.data->>'result' AS result
-                   FROM events q JOIN events s USING(run_id)
-                   WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
-                     AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
-                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop')
-                     AND q.data #> '{channel,speech}' IS NULL
-                     AND q.data #> '{channel,frame}' IS NULL
-                     AND s.kind='run.succeeded' AND s.seq>%s
-                   ORDER BY s.seq DESC LIMIT 3""",
-                (session_id, mode, workspace_image, session["history_after"]),
-            ).fetchall()
+            pairs = _history_pairs(db, session_id, mode, workspace_image, session["history_after"])
             messages = []
             for pair in reversed(pairs):
                 messages.append({"role": "user", "content": pair["prompt"]})
@@ -2805,15 +2863,15 @@ class Store:
         with self._leased(run_id, generation, boundary=True) as (db, run):
             return self._reserve(db, run)
 
-    def _reserve(self, db, run):
+    def _reserve(self, db, run, history_ids=None):
         run_id, generation = run["id"], run["generation"]
         ordinal = _capacity(db, run)
         if run["followup"]:
             db.execute("UPDATE runs SET followup=false WHERE id=%s", (run_id,))
         db.execute(
             """INSERT INTO model_attempts
-               (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved)
-               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+               (run_id, session_id, tenant_id, user_id, generation, ordinal, reserved,history_ids)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 run_id,
                 run["session_id"],
@@ -2822,6 +2880,7 @@ class Store:
                 generation,
                 ordinal,
                 REQUEST_TOKENS,
+                history_ids,
             ),
         )
         return ordinal
@@ -2853,6 +2912,20 @@ class Store:
             version, rules = authorization.current(db)
             _memory_lock(db, (run["tenant_id"], run["user_id"]))
             _require(not _stale_history(db, run["session_id"]), "memory_changed")
+            # A replacement preserves an active run's original receipt. An
+            # explicit retirement or withdrawal fences even a replay.
+            for call, _, _ in _completed(db, run):
+                if call["name"] == "read_document":
+                    _require(
+                        not db.execute(
+                            """SELECT 1 FROM memories m WHERE m.path=%s AND
+                             ((m.version>%s AND m.retired) OR
+                              (m.version=%s AND EXISTS(SELECT FROM memory_decisions d
+                                                       WHERE d.withdrawn=ANY(m.sources))))""",
+                            (call["path"], call["version"], call["version"]),
+                        ).fetchone(),
+                        "memory_changed",
+                    )
             if run["plan_id"]:
                 _check_summaries(db, _event(db, run, "run.queued"))
             reason = None
@@ -2954,7 +3027,7 @@ class Store:
                 )
                 names = permitted
             if not reason:
-                ordinal = self._reserve(db, run)
+                ordinal = self._reserve(db, run, _sent_history(db, run, messages))
                 self._dispatch(db, run, ordinal)
                 return ordinal, version, names, visual
         raise StorageError(reason)
@@ -3633,7 +3706,7 @@ class Store:
                 # Never fetch a newer revision into the worker, even to reject it.
                 result = db.execute(
                     """SELECT content, version FROM memories
-                       WHERE path=%s AND version=%s
+                       WHERE path=%s AND version=%s AND NOT retired
                          AND version=(SELECT max(version) FROM memories WHERE path=%s)
                          AND clock_timestamp() < (SELECT expires_at FROM approvals WHERE id=%s)""",
                     (call["path"], call["version"], call["path"], approved["id"]),

@@ -17,7 +17,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
-from . import access, channels, sharing
+from . import access, channels, memory, sharing
 from .artifacts import Grant
 from .authorization import Channel
 from .gateway import Gateway, GatewayError
@@ -401,6 +401,18 @@ def create_app(
             caller.owner, str(session_id), body.files, body.if_version, body.git_source
         )
 
+    @app.post("/runs/{run_id}/memory-changes", status_code=201)
+    def propose_memory(run_id: UUID, body: memory.Change, caller: Caller):
+        return memory.propose(store, caller, str(run_id), body)
+
+    @app.get("/runs/{run_id}/memory-changes/{change_id}")
+    def inspect_memory(run_id: UUID, change_id: str, caller: Caller):
+        return memory.inspect(store, caller, str(run_id), change_id)
+
+    @app.post("/runs/{run_id}/memory-changes/{change_id}/review", status_code=204)
+    def decide_memory(run_id: UUID, change_id: str, body: memory.Review, caller: Caller):
+        memory.decide(store, caller, str(run_id), change_id, body)
+
     @app.get("/memories")
     def index(
         caller: Caller, project: str | None = None, after: str | None = None, limit: int = 16
@@ -417,6 +429,10 @@ def create_app(
             caller.owner, "/memories/" + filename, doc.content, doc.if_version
         )
         return {"version": version}
+
+    @app.get("/memories/{filename}/origin")
+    def memory_origin(filename: str, caller: Caller):
+        return memory.origin(store, caller, "/memories/" + filename)
 
     @app.get("/memories/{filename}")
     def get(filename: str, caller: Caller):

@@ -147,6 +147,26 @@ Upgrade the API and workers together after migration. An index needs an installe
 2. For a regular agent request include `"memory":{"project":"red","limit":8}` next to `prompt`. Use `"memory":{}` for a personal page. Omit the field to send no index. The same options are available for a read-only plan. Assigned tasks use the prescribed reads. Channel, desktop and transfer requests do not accept the index.
 3. Check the recorded page under `memory_index` in the queued event. The index supplies hints. A body still requires its own approved read. A caller can request a separately referenced document outside the page under the same access checks. An idempotent replay returns the pinned submission. After `policy_changed` or `memory_changed`, refresh the page before requesting new work.
 
+### Review a memory change
+
+Migrate first and upgrade the API and worker together. Install a policy and register every path, including rename destinations. Use the credential that submitted the run and a separate credential with approval rights for this owner. Both need access to the source, the affected documents and the proposed content. A direct upload is a trusted user action. After the first reviewed change to a path, use this review procedure for every further change there.
+
+1. Read `GET /runs/{run_id}/events`. Take the JSON field `id` of the `run.succeeded` event. The stream cursor is a sequence number. Use a fresh run if the stored answer predates recording of the history sent to the model.
+2. Send `POST /runs/{run_id}/memory-changes` with the source event and one operation. For example, `{"event_id":"<event UUID>","operation":"create","path":"/memories/note.txt","if_version":0}` proposes the entire answer. The response contains the candidate ID and proposal. A proposal alone has no effect on current reads.
+3. The reviewer opens `GET /runs/{run_id}/memory-changes/{change_id}`. Compare the author, source sequence, previous author, versions, contents and affected paths. Send `{"approve":true,"digest":"<change_id>"}` to `POST /runs/{run_id}/memory-changes/{change_id}/review`. Use false to reject. The same reviewer can repeat a recorded decision. A conflict requires inspection of current state. After a policy change, propose again under the new policy.
+4. Check the live content and `GET /memories/{filename}/origin`. A reviewed revision refers back to its source run, event, sequence, author, reviewer and proposal. A direct upload has a generated source ID and no run. Retired names stay reserved. Keep the proposal ID to inspect a retirement or rejection.
+
+| Operation | Input besides the event and operation | Visible result on approval |
+|---|---|---|
+| `create` | A new path and `if_version` 0 | First version |
+| `replace` | A live path and its exact `if_version` | Entire next version |
+| `insert` | Same fields plus `offset` from zero through the length in Unicode code points | Text inserted before the given position |
+| `rename` | A live path, its version and a new `target` in the same project | Old path retired and new path created together |
+| `retire` | A live path and its version | Path absent from reads and the index |
+| `withdraw` | No other fields | Retirement of all current documents derived from that answer, including tracked copies. Later proposals from that source are blocked. |
+
+For create, replace and insert, supply `text` to propose an explicit alternative to the answer. The result must have 1–8,192 characters and pass the secret scan. A withdrawal is atomic. If any affected document is inaccessible or the set changes during review, resolve access or regenerate the proposal before deciding. A document that mixes sources is retired as a unit. Preserve any independent material separately after review. Check for filenames cited only indirectly, as the index reference check recognizes exact filenames. No earlier version becomes current. Access controls still apply to the audit history. Inspect logs, handoffs, backups and external copies separately. Stop ongoing work separately to address any transmission already admitted.
+
 ### Correct a document used in a conversation
 
 Migrate the database before upgrading the API and workers together. Use the current version for a replacement. Start a new request with a fresh idempotency key and name the corrected version. The affected session no longer supplies earlier turns automatically. Other sessions that read the same version also start fresh. The private event log remains available under its existing access checks.
