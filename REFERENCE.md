@@ -633,6 +633,47 @@ For a paired bare receiver use `reverse-git` with the `publish-git` digest inste
 
 After a lost response, run the first command again without approval. An existing reservation makes the command query the receiver. If no reservation exists, it can only show a proposal. Inspect a moved or unknown result without resubmitting. Verify the parent, restored tree and current branch using a separate authorized checkout. Use actual Git objects to check file contents and modes. Check related reviews and downstream effects separately. A published inverse preserves history. It cannot retrieve copies, remove exposed secrets, cancel CI runs or undo a deployment.
 
+### Deploy a stateless function
+
+Use an isolated single-operator Linux control host and synthetic data. This target serves one Python entry point per activation on loopback. Each invocation runs in a fresh offline KVM guest with a single argument and returns bounded text. The lifetime of an activation is independent of the runtime worker and the HTTP process. The target allows one launch at a time, including probes. Do not use it for background jobs, mutable application data or requests containing secrets.
+
+1. Prepare a dedicated empty PostgreSQL database, a trusted control account and the [KVM launcher](#disposable-kvm-executor). Set `RUNTIME_RELEASE_DATABASE_URL` to that database. Never share it with a tenant, agent or application. Protect the database, backups and accounts like the source checkout. They hold source, examples and approvals. Use a direct connection with session affinity. Pin `RUNTIME_KVM_IMAGE` to the image ID from the run, and set `RUNTIME_KVM_GID`. The target records the daemon, image, group, port, protocol and caller fingerprint.
+2. Generate a unique random key of at least 32 bytes encoded as unpadded base64url. Supply it through `RUNTIME_RELEASE_KEY` only at initialization, at service startup and to the one authorized client. Use a fresh target for another audience. Never pass model, runtime or Git credentials to the serving process. Initialize once. Start the service separately under supervision.
+
+```bash
+polyagent-runtime init-release calculations --port 9092
+polyagent-runtime serve-release
+```
+
+3. On the control host bring a successful, current Git-backed run through [local approval](#commit-a-reviewed-workspace-locally). Keep the same target database and launcher settings. Supply `RUNTIME_REVIEW_TOKEN` to the deploying process to read the run. Keep the specification outside the checkout. Choose only the final files needed by the function. Include the entry point itself. Provide 1–8 distinct example inputs with exact expected standard output. Each guest receives the input string as `sys.argv[1]`. A successful run alone does not authorize activation.
+
+```json
+{"entry":"plus.py","include":["plus.py","maths.py"],"checks":[{"value":"4","expected_stdout":"7\n"}]}
+```
+
+4. Review the complete selected source, run, Git tree, commit, target identity, audience, current generation, entry point, image and examples. The new decision authorizes the listed probes and enables repeated invocation by this client with other inputs. Check that the client may learn any part of the package. Do not use this for sensitive code. Recheck the proposal on each change.
+
+```bash
+polyagent-runtime deploy-run "$CHECKOUT" "$RUN_ID" "$SPEC" --port 8787
+polyagent-runtime deploy-run "$CHECKOUT" "$RUN_ID" "$SPEC" --port 8787 --approve "$DEPLOY_DIGEST"
+polyagent-runtime release-receipt "$DEPLOY_DIGEST"
+```
+
+Save the digest before execution. After a lost response, use the receipt command. An operation remains unconfirmed if a probe was interrupted before the final decision. Do not resubmit an uncertain operation. A wrong answer leaves the previous version active. An activated record is historical. Compare its operation with the current active identifier. Activation establishes which program the target selected. Verify reachability separately.
+
+5. From the authorized client send `POST /invoke/{generation}` to the target port with a bearer credential and JSON such as `{"value":"8"}`. Use the actual current generation. Check the operation and output against a fresh example. A 401 means authorization failed. A 409 can indicate a stale generation, an occupied launcher, an invalid result or a failed execution. Do not automatically repeat an uncertain invocation. Treat output as untrusted text. Each invocation has access to the selected source and the one input. The launcher checks the image, input digest, exit status and output bounds. Screening cannot identify all secrets.
+
+6. Review any previously activated package before bringing it back. Use the same procedure to inspect the current generation and obtain a **new** approval. Rollback reruns the original checks and selects the older program under a new generation. It restores neither external data nor schemas. To stop, separately inspect and approve the stop operation.
+
+```bash
+polyagent-runtime rollback-release "$OLD_DEPLOY_DIGEST"
+polyagent-runtime rollback-release "$OLD_DEPLOY_DIGEST" --approve "$ROLLBACK_DIGEST"
+polyagent-runtime stop-release
+polyagent-runtime stop-release --approve "$STOP_DIGEST"
+```
+
+A stop retires the route even when the daemon is unavailable. Inspect the recorded guest separately. If the server dies during execution, the next authorized launcher acquires the target lock and reconciles the recorded guest on its original daemon before executing. Preserve the record if the daemon is inaccessible. Do not treat an inactive route as evidence that a guest was destroyed. Keep calls disabled after restoring a database until all later stops and other decisions have been reconciled.
+
 ### Required command outputs
 
 Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.

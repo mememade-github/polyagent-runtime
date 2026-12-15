@@ -160,6 +160,14 @@ The [private Gitea path](REFERENCE.md#publish-and-request-review-on-private-gite
 
 A [publication reversal](REFERENCE.md#reverse-a-published-tree) reserves one inverse commit per publication in the owner's private refs. A paired receiver verifies the base, original receipt and work branch before updating the branch and adding a receipt in one transaction. Gitea receives only a direct child with an explicit expected tip. It relies on the operator's single-writer policy for the base. Observing the inverse confirms current Git state only.
 
+## Private function target
+
+The [operator](REFERENCE.md#deploy-a-stateless-function) selects source from a verified terminal revision. Each selected file must match the local approved commit. The deployment digest covers the exact source, immutable launcher image, target profile, active operation and generation, entry point and examples. Only the selected package is deployed. The runtime API provides no deployment credential or invocation key.
+
+A dedicated PostgreSQL database holds the target, operations and guest record. Local control processes and the HTTP supervisor trust that database and the same launcher host. A session advisory lock serializes calls and probes. The operator records an intent before testing a candidate. The adapter checks the actual output outside the guest. A conditional transaction selects the tested revision and advances the generation together. A stale approval cannot replace an intervening selection. The target accepts one fixed Python invocation protocol. Guest files and memory are discarded after each request.
+
+Stopping advances the generation independently of the launch lock. A launch checks authority at registration, during polling and before releasing output. Revocation cannot recall output already released or undo work already dispatched. A later holder of the lock reclaims a recorded abandoned guest. A crash between container creation and registration can leave an unstarted container requiring operator reconciliation. There is no automatic cross-host failover or guarantee of exactly-once client invocation.
+
 ## Dedicated display execution
 
 A [display run](REFERENCE.md#dedicated-display) has its own tool set and no workspace. Its queue entry pins a digest of the complete registration. The requester selects an alias. The app supervisor generates a fresh device identity. The trusted device binds to one session and run on the first approved observation. Every input cites the previous receipt. The approval digest includes the current screen, history, transition and device scope. A change of focus invalidates the instance. The device checks the target, registration, held inputs, serial and screen under an X server grab before dispatch. A failed postcondition leaves the device blocked. The worker sees screen hashes and the model receives only registered labels and a reference.

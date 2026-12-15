@@ -340,7 +340,7 @@ def _apply(proposal, approval):
     return {**proposal, "commit": commit, "reconciled": present}
 
 
-def resolve(args, token):
+def read_handoff(args, token):
     response = httpx.get(
         f"http://127.0.0.1:{args.port}/runs/{UUID(args.run_id)}/git-handoff",
         headers={"Authorization": "Bearer " + token},
@@ -352,6 +352,11 @@ def resolve(args, token):
         raise SnapshotError("workspace_advanced")
     run = response.raise_for_status().json()
     _check(run["run_id"] == args.run_id, "wrong_run")
+    return run
+
+
+def resolve(args, token):
+    run = read_handoff(args, token)
     return plan(args.repository, run, run["initial"])
 
 

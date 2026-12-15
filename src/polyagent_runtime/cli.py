@@ -23,6 +23,7 @@ from .git_snapshot import SnapshotError, prepare
 from .grading import grade
 from .handoff import handoff, resolve
 from .publication import publish_git, status
+from .release import Site, application, package
 from .restoration import restore
 from .reversal import reverse
 from .runner import Worker
@@ -99,6 +100,21 @@ def main():
         receipt = commands.add_parser(action, help="Look up a Git operation without resubmitting")
         receipt.add_argument("repository")
         receipt.add_argument("operation")
+    init = commands.add_parser("init-release", help="Initialize one empty private release database")
+    init.add_argument("name")
+    init.add_argument("--port", required=True, type=int)
+    commands.add_parser("serve-release", help="Serve the active private function on loopback")
+    for action in ("deploy-run", "rollback-release", "stop-release"):
+        decision = commands.add_parser(action)
+        decision.add_argument("--approve")
+        if action == "deploy-run":
+            decision.add_argument("repository")
+            decision.add_argument("run_id")
+            decision.add_argument("spec")
+            decision.add_argument("--port", type=int, default=8787)
+        if action == "rollback-release":
+            decision.add_argument("previous")
+    commands.add_parser("release-receipt").add_argument("operation")
     verify = commands.add_parser(
         "grade", help="Review or grade a terminal revision on the control host"
     )
@@ -117,6 +133,59 @@ def main():
     serving.add_argument("--port", type=int, default=8787)
     serving.add_argument("--external-worker", action="store_true")
     args = parser.parse_args()
+
+    if args.action in (
+        "init-release",
+        "serve-release",
+        "deploy-run",
+        "rollback-release",
+        "stop-release",
+        "release-receipt",
+    ):
+        try:
+            site = Site(
+                required("RUNTIME_RELEASE_DATABASE_URL"),
+                Executor(required("RUNTIME_KVM_IMAGE"), int(required("RUNTIME_KVM_GID"))),
+            )
+            if args.action == "serve-release":
+                app, port = application(site, required("RUNTIME_RELEASE_KEY"))
+                uvicorn.run(app, host="127.0.0.1", port=port, access_log=False, proxy_headers=False)
+                return
+            if args.action == "init-release":
+                result = site.initialize(args.name, args.port, required("RUNTIME_RELEASE_KEY"))
+            elif args.action == "release-receipt":
+                result = site.receipt(args.operation)
+            else:
+                if args.action == "deploy-run":
+                    proposal = site.proposal(
+                        "deploy", bundle=package(args, required("RUNTIME_REVIEW_TOKEN"))
+                    )
+                elif args.action == "rollback-release":
+                    proposal = site.proposal("rollback", previous=args.previous)
+                else:
+                    proposal = site.proposal("stop")
+                result = proposal if args.approve is None else site.apply(proposal, args.approve)
+            print(json.dumps(result, sort_keys=True))
+            if result.get("state") in ("unconfirmed", "rejected") or (
+                result.get("state") == "activated" and result["operation"] != result["active"]
+            ):
+                raise SystemExit("Release is unconfirmed, rejected or no longer active.")
+        except SnapshotError as exc:
+            raise SystemExit(f"Release refused ({exc}). Inspect the release receipt.") from None
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            RecursionError,
+            OSError,
+            subprocess.SubprocessError,
+            psycopg.Error,
+            httpx.HTTPError,
+        ):
+            raise SystemExit(
+                "Release unavailable. Check the target and operation receipt."
+            ) from None
+        return
 
     if args.action == "evaluate":
         try:
