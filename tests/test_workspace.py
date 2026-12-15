@@ -2516,3 +2516,134 @@ def test_browser_prepares_an_exact_form_without_external_access():
         changed = {"form.html": files["form.html"].replace(before, after)}
         denied = ws.browser_receipt(executor.run(changed, None, browser=nav), nav, "third")
         assert "reference" not in denied and not denied["observation"]["controls"]
+
+
+def test_export_requires_a_separate_viewer_and_rechecks_storage(db, monkeypatch):
+    from base64 import b64encode
+    from hashlib import sha256
+
+    from polyagent_runtime import artifacts
+    from polyagent_runtime.workspace import Check
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE") or os.getenv("RUNTIME_TEST_KVM_PACKAGING") != "1":
+        pytest.skip("Requires a KVM launcher with the packaging wheel fixture")
+    store, owner, sid = db
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    lock = (
+        "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+        "  packaging-26.4-py3-none-any.whl\n"
+    )
+    program = """import sys
+data = bytes(range(65,91))
+open("result.txt","wb").write(data)
+print(data.decode())
+print(data.decode(), file=sys.stderr)
+"""
+    raw = bytes(range(65, 91))
+    digest = sha256(raw).hexdigest()
+    argv = ["python-export", "result.txt", "make.py"]
+    check = Check(argv=argv, expected_stdout=raw.decode() + "\n", expected_artifact_sha256=digest)
+    store.put_workspace(owner, sid, {"make.py": program, "wheels.lock": lock}, 0)
+    monkeypatch.setattr(artifacts, "OWNER_BYTES", len(raw))
+
+    def build(key, ok):
+        run = store.enqueue(
+            owner, sid, key, "export", "agent", workspace=True, required_checks=[check]
+        )
+        claim = store.claim("worker", 60, "agent")
+        job = grant(db, run, claim["generation"], proposal("run_command", {"argv": argv}))
+        result = store.execute_workspace(run, job["generation"], job["approved"], executor)
+        command = result["command"]
+        if ok:
+            ref = command["artifact"]
+            assert ref["sha256"] == digest and ref["format"] == "text/plain"
+            assert json.loads(result["content"])["command"]["artifact"] == ref
+            assert (
+                store.execute_workspace(run, job["generation"], job["approved"], executor) == result
+            )
+        else:
+            assert command["status"] == "artifact_error" and command["reason"] == "storage_limit"
+            assert (
+                "artifact" not in command
+                and "artifact" not in json.loads(result["content"])["command"]
+            )
+        store.finish(run, job["generation"], "done", None)
+        assert (store.get_run(owner, run)["status"] == "succeeded") == ok
+        events = store.events(owner, run)
+        assert len([e for e in events if e["kind"] == "tool.completed"]) == 1
+        assert raw.decode() not in str(events) and b64encode(raw).decode() not in str(events)
+        return command.get("artifact")
+
+    ref = build("one", True)
+    build("two", False)
+
+    def identity(key, user=owner[1], **roles):
+        return Principal(tenant=owner[0], user=user, id=key, token=token_urlsafe(), **roles)
+
+    approver = identity("decide", approve=True)
+    viewer = identity("view", artifact_only=True)
+    alternate = identity("other", artifact_only=True)
+    foreign = identity("view", "foreign", artifact_only=True)
+    user = identity("user")
+
+    def auth(p):
+        return {"Authorization": "Bearer " + p.token.get_secret_value()}
+
+    app = create_app(
+        store,
+        [approver, viewer, alternate, foreign, user],
+        object(),
+        mode="agent",
+        embedded_worker=False,
+    )
+    with TestClient(app, headers=auth(approver)) as c:
+        route = "/artifacts/" + ref["id"]
+        grant_url = route + "/grants"
+        body = {
+            "id": uuid4().hex,
+            "digest": digest,
+            "viewer": viewer.id,
+            "classification": "synthetic",
+            "seconds": 120,
+        }
+        assert c.get("/sessions/" + sid + "/workspace", headers=auth(viewer)).status_code == 403
+        assert c.post(grant_url, json=body, headers=auth(user)).status_code == 403
+        assert c.post(grant_url, json={**body, "classification": "unknown"}).status_code == 422
+        assert c.post(grant_url, json={**body, "digest": "0" * 64}).status_code == 409
+        assert c.post(grant_url, json={**body, "viewer": user.id}).status_code == 422
+        issued = c.post(grant_url, json=body).raise_for_status().json()
+        assert c.post(grant_url, json=body).json() == issued
+        assert c.post(grant_url, json={**body, "seconds": 300}).status_code == 409
+        path = issued["path"]
+        assert c.get(path).status_code == 403
+        for stranger in (alternate, foreign):
+            assert c.get(path, headers=auth(stranger)).status_code == 404
+        response = c.get(path, headers=auth(viewer))
+        assert response.content == raw
+        assert response.headers["X-Artifact-SHA256"] == digest
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.headers["Content-Disposition"] == 'attachment; filename="result.txt"'
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert c.delete(path).status_code == 204
+        assert c.get(path, headers=auth(viewer)).status_code == 404
+        assert c.post(grant_url, json=body).status_code == 409
+        live = c.post(grant_url, json={**body, "id": uuid4().hex}).json()["path"]
+        assert c.delete(route, headers=auth(viewer)).status_code == 403
+        assert c.delete(route).status_code == 204
+        assert c.get(live, headers=auth(viewer)).status_code == 404
+        assert c.post(grant_url, json=body).status_code == 404
+        latest = build("three", True)
+        assert latest["id"] != ref["id"]
+        path = c.post("/artifacts/" + latest["id"] + "/grants", json=body).json()["path"]
+        assert c.get(path, headers=auth(viewer)).content == raw
+        with psycopg.connect(store.dsn) as dbadmin:
+            dbadmin.execute(
+                "UPDATE polyagent.artifacts SET expires_at=clock_timestamp() WHERE id=%s",
+                (latest["id"],),
+            )
+        assert c.get(path, headers=auth(viewer)).status_code == 404
+        assert store.expire_one("worker", "agent")
+        with store._transaction("api", owner) as conn:
+            rows = conn.execute("SELECT body,retired_at,retired_by FROM artifacts").fetchall()
+            assert len(rows) == 2 and all(not r["body"] and r["retired_at"] for r in rows)
+            assert {r["retired_by"] for r in rows} == {None, approver.id}

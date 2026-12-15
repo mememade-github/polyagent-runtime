@@ -77,7 +77,8 @@ class Patch(Arguments):
 class Command(Arguments):
     """Run argv once in a fresh offline Linux VM with Python 3.11 and BusyBox.
     Use python-locked with wheels.lock for approved wheels, or python-build to hash build.out.
-    Files start at the approved revision. Changes inside the VM are discarded."""
+    Use python-export NAME SCRIPT with wheels.lock only for an authorized synthetic artifact.
+    NAME is a new flat .txt, .log, .png or .wav file up to 48 KiB. Other changes are discarded."""
 
     argv: list[str] = Field(min_length=1, max_length=64)
 
@@ -438,7 +439,7 @@ class Check(Command):
             raise WorkspaceError("sensitive_content")
         item = {"argv": self.argv, "stdout_sha256": sha256(data).hexdigest()}
         if self.expected_artifact_sha256 is not None:
-            if self.argv[0] != "python-build":
+            if self.argv[0] not in ("python-build", "python-export"):
                 raise WorkspaceError("invalid_check")
             item["artifact_sha256"] = self.expected_artifact_sha256
         return item
@@ -454,6 +455,8 @@ def assess(expected, command):
         return "output_withheld"
     if command.get("stdout_truncated") is not False or command.get("stderr_truncated") is not False:
         return "truncated"
+    if "export_stdout_sha256" in command:
+        return "passed" if command["export_stdout_sha256"] == expected else "wrong_output"
     if not isinstance(command.get("stdout"), str) or not command["stdout"]:
         return "empty_output"
     return "passed" if _hash(command["stdout"]) == expected else "wrong_output"

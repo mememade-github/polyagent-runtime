@@ -387,6 +387,65 @@ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
+-- Only an explicit export produces a stored body. The event holds the
+-- immutable reference. Removing a body must never remove its provenance.
+CREATE TABLE IF NOT EXISTS artifacts (
+    id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    event_id text NOT NULL UNIQUE REFERENCES events(id),
+    ref jsonb NOT NULL,
+    size integer NOT NULL CHECK (size BETWEEN 1 AND 49152),
+    body bytea,
+    expires_at timestamptz NOT NULL DEFAULT (clock_timestamp()+ interval '1 hour'),
+    retired_at timestamptz,
+    retired_by text CHECK (retired_by IS NULL OR retired_at IS NOT NULL),
+    CHECK (ref->>'id'=id AND (ref->>'bytes')::integer=size),
+    CHECK ((body IS NULL)=(retired_at IS NOT NULL)),
+    CHECK (octet_length(body)=size AND encode(sha256(body),'hex')=ref->>'sha256'),
+    UNIQUE (id,tenant_id,user_id),
+    FOREIGN KEY (run_id, session_id, tenant_id, user_id)
+        REFERENCES runs(id, session_id, tenant_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS artifact_expiry ON artifacts(expires_at) WHERE retired_at IS NULL;
+CREATE TABLE IF NOT EXISTS artifact_grants (
+    id text NOT NULL,
+    artifact_id text NOT NULL,
+    PRIMARY KEY(artifact_id,id),
+    classification text NOT NULL CHECK (classification='synthetic'),
+    seconds integer NOT NULL CHECK (seconds BETWEEN 1 AND 3600),
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    viewer text NOT NULL,
+    approved_by text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    expires_at timestamptz NOT NULL,
+    revoked_by text,
+    revoked_at timestamptz,
+    CHECK ((revoked_by IS NULL)=(revoked_at IS NULL)),
+    FOREIGN KEY (artifact_id,tenant_id,user_id) REFERENCES artifacts(id,tenant_id,user_id)
+);
+DO $$
+BEGIN
+    CREATE POLICY artifact_queue ON artifacts FOR SELECT TO polyagent_worker
+        USING (retired_at IS NULL AND expires_at<=statement_timestamp());
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE POLICY retire_once ON artifacts AS RESTRICTIVE FOR UPDATE
+        USING (retired_at IS NULL) WITH CHECK (retired_at IS NOT NULL AND body IS NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+    CREATE POLICY revoke_once ON artifact_grants AS RESTRICTIVE FOR UPDATE
+        USING (revoked_at IS NULL) WITH CHECK (revoked_at IS NOT NULL);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
 -- Separate from session events. Only the named reviewer can authorize a new
 -- effect after the originating run has ended. The API never queues a resend.
 CREATE TABLE IF NOT EXISTS submissions (
@@ -444,7 +503,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -555,6 +614,13 @@ GRANT SELECT ON previews TO polyagent_api, polyagent_worker;
 GRANT INSERT ON previews TO polyagent_approver;
 GRANT UPDATE(request_id,requested_at,revoked_at,body) ON previews TO polyagent_api;
 GRANT UPDATE(dispatched,answered,status,body) ON previews TO polyagent_worker;
+GRANT SELECT ON artifacts,artifact_grants TO polyagent_api;
+GRANT SELECT(id,tenant_id,user_id,run_id,session_id,event_id,ref,size,expires_at,retired_at)
+    ON artifacts TO polyagent_worker,polyagent_approver;
+GRANT INSERT ON artifacts TO polyagent_worker;
+GRANT UPDATE(retired_by) ON artifacts TO polyagent_approver;
+GRANT UPDATE(body,retired_at) ON artifacts TO polyagent_worker,polyagent_approver;
+GRANT SELECT,INSERT,UPDATE(revoked_by,revoked_at) ON artifact_grants TO polyagent_approver;
 GRANT SELECT, INSERT, UPDATE(status,decided_by,decided_at,receipt,settled_at) ON submissions
     TO polyagent_approver;
 GRANT SELECT, INSERT ON delivery_receipts, workspace_branches TO polyagent_api;

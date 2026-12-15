@@ -1,5 +1,6 @@
 """Inside the guest only. Execute one command in a disposable, unprivileged workspace."""
 
+import base64
 import json
 import os
 import re
@@ -45,19 +46,32 @@ def wheels(lock, source):
     return paths
 
 
-def artifact():
+def artifact(name="build.out", *, export=False):
     # A single flat output on the guest tmpfs. Never follow a link or wait on a pipe.
     try:
-        fd = os.open(WORK / "build.out", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(WORK / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 return None
-            data = handle.read((1 << 20) + 1)
-            after = os.fstat(fd)
-            if not 0 < len(data) <= 1 << 20 or before.st_mtime_ns != after.st_mtime_ns:
+            maximum = 48 * 1024 if export else 1 << 20
+            if not 0 < before.st_size <= maximum:
                 return None
-            return {"bytes": len(data), "sha256": sha256(data).hexdigest()}
+            data = handle.read(maximum + 1)
+            after = os.fstat(fd)
+            if (
+                len(data) != before.st_size
+                or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns
+                or after.st_nlink != 1
+                or not os.path.samestat(after, os.lstat(WORK / name))
+            ):
+                return None
+            item = {"bytes": len(data), "sha256": sha256(data).hexdigest()}
+            if export:
+                item["data"] = base64.b64encode(data).decode()
+            return item
     except OSError:
         return None
 
@@ -275,6 +289,15 @@ def execute(job, nonce):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         restrict()
         env = {"HOME": "/work", "PATH": "/usr/local/bin:/bin", "LANG": "C.UTF-8"}
+        export = argv[0] == "python-export"
+        name = "build.out"
+        if export:
+            if len(argv) < 3 or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,64}\.(txt|log|png|wav)", argv[1]
+            ):
+                return {"status": "artifact_error", "reason": "invalid_selection"}
+            name = argv[1]
+            argv = ["python-build", *argv[2:]]
         build = argv[0] == "python-build"
         details = {}
         if build or argv[0] == "python-locked":
@@ -283,7 +306,7 @@ def execute(job, nonce):
                 paths = wheels(lock, Path("/wheels"))
             except ValueError as exc:
                 return {"status": "dependency_error", "reason": str(exc)}
-            if build and (WORK / "build.out").exists():
+            if build and os.path.lexists(WORK / name):
                 return {"status": "artifact_error", "reason": "preexisting_output"}
             details["lock_sha256"] = sha256(lock.encode()).hexdigest()
             env["PYTHONPATH"] = os.pathsep.join(map(str, paths))
@@ -313,7 +336,7 @@ def execute(job, nonce):
             status = "timeout"
         result = {"status": status, "code": code, **details}
         if build and code == 0 and status == "exited":
-            observed = artifact()
+            observed = artifact(name, export=export)
             if observed is None:
                 result.update(status="artifact_error", reason="invalid_output")
             else:

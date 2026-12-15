@@ -15,6 +15,7 @@ from fastapi.routing import APIRoute
 from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from .artifacts import Grant
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
@@ -73,6 +74,7 @@ class Principal(Input):
     approve: bool = False
     revise: bool = False
     preview_only: bool = False
+    artifact_only: bool = False
     # A configured name for the credential, recorded with decisions. Never the token.
     id: str = Field(pattern=r"^[\w.-]{1,64}$")
 
@@ -163,7 +165,12 @@ def create_app(
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
         not credentials
-        or any((p.approve or p.revise) and p.preview_only for p in principals)
+        or any(
+            (p.approve or p.revise)
+            and (p.preview_only or p.artifact_only)
+            or (p.preview_only and p.artifact_only)
+            for p in principals
+        )
         or len(credentials) != len(principals)
         or len({(p.owner, p.id) for p in principals}) != len(principals)
         or any(p.id in credentials for p in principals)
@@ -212,6 +219,8 @@ def create_app(
 
     def authenticate(request: Request) -> Principal:
         principal = identify(request)
+        if principal.artifact_only:
+            raise HTTPException(403, "artifact_only")
         if principal.preview_only:
             raise HTTPException(403, "preview_only")
         return principal
@@ -417,6 +426,57 @@ def create_app(
     @app.post("/submissions/{identifier}/reconcile")
     def reconcile_submission(identifier: UUID, caller: Caller):
         return submissions.reconcile(caller, str(identifier))
+
+    @app.post("/artifacts/{artifact_id}/grants", status_code=201)
+    def grant_artifact(artifact_id: UUID, body: Grant, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        if not any(
+            p.owner == caller.owner and p.id == body.viewer and p.artifact_only for p in principals
+        ):
+            raise HTTPException(422, "invalid_viewer")
+        grant = store.grant_artifact(caller.owner, str(artifact_id), body, caller.id)
+        return {**grant, "path": f"/artifacts/{artifact_id}/grants/{grant['id']}"}
+
+    @app.delete("/artifacts/{artifact_id}/grants/{grant_id}", status_code=204)
+    def revoke_artifact(artifact_id: UUID, grant_id: UUID, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.revoke_artifact(caller.owner, str(artifact_id), grant_id.hex, caller.id)
+
+    @app.delete("/artifacts/{artifact_id}", status_code=204)
+    def retire_artifact(artifact_id: UUID, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.revoke_artifact(caller.owner, str(artifact_id), None, caller.id)
+
+    @app.get("/artifacts/{artifact_id}/grants/{grant_id}")
+    def read_artifact(artifact_id: UUID, grant_id: UUID, request: Request):
+        viewer = identify(request)
+        if not viewer.artifact_only:
+            raise HTTPException(403, "viewer_required")
+        if (
+            request.scope["query_string"]
+            or "range" in request.headers
+            or "transfer-encoding" in request.headers
+            or request.headers.get("content-length", "0") != "0"
+            or request.scope["raw_path"]
+            != f"/artifacts/{artifact_id}/grants/{grant_id.hex}".encode()
+            or "upgrade" in request.headers
+        ):
+            raise HTTPException(400, "invalid_request")
+        data, ref = store.read_artifact(viewer.owner, str(artifact_id), grant_id.hex, viewer.id)
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{ref["name"]}"',
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Referrer-Policy": "no-referrer",
+                "X-Artifact-SHA256": ref["sha256"],
+            },
+        )
 
     @app.get("/jobs")
     def jobs(caller: Caller, after: UUID | None = None, limit: int = 50):

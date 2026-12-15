@@ -238,6 +238,7 @@ class Executor:
             raise ExecutionError("executor_unavailable") from None
 
     def _launch(self, data, before_start, check, handle, control_guard, browser):
+        exporting = json.loads(data).get("argv", [""])[0] == "python-export"
         interactions = browser is not None and "action" in browser
         browser = browser is not None
         memory = 3072 if browser else 896
@@ -284,6 +285,8 @@ class Executor:
                 or cfg["Tmpfs"] != {"/tmp": tmpfs}
                 or browser
                 and spec["Config"]["Labels"].get("org.polyagent.browser") != "chromium-1259"
+                or exporting
+                and spec["Config"]["Labels"].get("org.polyagent.export") != "1"
                 or interactions
                 and spec["Config"]["Labels"].get("org.polyagent.controls") != "1"
                 or cfg["PidMode"]

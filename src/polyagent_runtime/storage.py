@@ -14,6 +14,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from . import artifacts
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -708,6 +709,9 @@ class Store:
                     db.execute("SELECT run_id, session_id, released_at FROM guests LIMIT 0")
                 elif role == "worker":
                     db.execute("SELECT * FROM guests LIMIT 0")
+                db.execute("SELECT id,expires_at,retired_at FROM artifacts LIMIT 0")
+                if role != "worker":
+                    db.execute("SELECT id,expires_at,revoked_at FROM artifact_grants LIMIT 0")
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.requested_step') IS NOT NULL
                           AND to_regclass('polyagent.input_resolution') IS NOT NULL
@@ -1684,7 +1688,7 @@ class Store:
             )
 
     def expire_one(self, worker: str, mode: str) -> bool:
-        """Sweep one expired review, paused run or queued background command."""
+        """Sweep one expired review, paused run, queued background command or export."""
         _require(_text(worker) and mode in MODES)
         with self._transaction("worker") as db:
             run = db.execute(
@@ -1699,7 +1703,19 @@ class Store:
                 (mode,),
             ).fetchone()
             if not run:
-                return False
+                due = db.execute("""SELECT id,tenant_id,user_id FROM artifacts
+                    WHERE retired_at IS NULL AND expires_at<=statement_timestamp()
+                    ORDER BY expires_at LIMIT 1""").fetchone()
+                if not due:
+                    return False
+                _scope(db, (due["tenant_id"], due["user_id"]))
+                # Queue visibility is read-only. Take the write lock after scoping the owner.
+                retired = db.execute(
+                    """UPDATE artifacts SET body=NULL,retired_at=clock_timestamp()
+                    WHERE id=%s AND retired_at IS NULL AND expires_at<=clock_timestamp()""",
+                    (due["id"],),
+                )
+                return retired.rowcount == 1
             _scope(db, (run["tenant_id"], run["user_id"]))
             if not _time_remaining(db, run) and (
                 run["status"] == "queued" or run["deadline"] <= run["approval_until"]
@@ -2013,6 +2029,14 @@ class Store:
                 files = ws.browser_files(tree["files"], navigation)
                 bound["input_sha256"] = sha256(payload(files, None, browser=navigation)).hexdigest()
             elif name in ("run_command", "open_terminal"):
+                if args["argv"][0] == "python-export":
+                    _require(
+                        name == "run_command"
+                        and len(args["argv"]) >= 3
+                        and artifacts.NAME.fullmatch(args["argv"][1])
+                        and args["argv"][1] not in tree["files"],
+                        "invalid_arguments",
+                    )
                 screen = (args["rows"], args["columns"]) if name == "open_terminal" else None
                 bound["input_sha256"] = sha256(
                     payload(tree["files"], args["argv"], screen=screen)
@@ -2474,6 +2498,90 @@ class Store:
         ).fetchone()
         _require(ready, "conflict")
         return ready["data"]
+
+    def _artifact(self, db, artifact_id):
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))", (artifact_id,))
+        return db.execute(
+            """SELECT a.ref,a.event_id,a.expires_at FROM artifacts a
+              JOIN runs r ON r.id=a.run_id JOIN events e ON e.id=a.event_id AND e.run_id=r.id
+              WHERE a.id=%s AND r.status='succeeded' AND e.kind='tool.completed'
+              AND e.data->'result'->'command'->'artifact'=a.ref
+              AND a.retired_at IS NULL AND a.expires_at>clock_timestamp()""",
+            (artifact_id,),
+        ).fetchone()
+
+    def grant_artifact(self, owner, artifact_id, grant, by):
+        with self._transaction("api", owner) as db:
+            row = self._artifact(db, artifact_id)
+            _require(row, "not_found")
+            _require(row["ref"]["sha256"] == grant.digest, "conflict")
+            db.execute("SET LOCAL ROLE polyagent_approver")
+            existing = db.execute(
+                """SELECT * FROM artifact_grants WHERE artifact_id=%s AND id=%s""",
+                (artifact_id, grant.id),
+            ).fetchone()
+            if existing:
+                _require(
+                    existing["approved_by"] == by
+                    and existing["viewer"] == grant.viewer
+                    and existing["seconds"] == grant.seconds
+                    and existing["revoked_at"] is None,
+                    "conflict",
+                )
+                return {"id": grant.id, "expires_at": existing["expires_at"]}
+            return db.execute(
+                """INSERT INTO artifact_grants
+                (tenant_id,user_id,artifact_id,id,viewer,approved_by,classification,seconds,expires_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,least(%s,clock_timestamp()+make_interval(secs=>%s)))
+                RETURNING id,expires_at""",
+                (
+                    *owner,
+                    artifact_id,
+                    grant.id,
+                    grant.viewer,
+                    by,
+                    grant.classification,
+                    grant.seconds,
+                    row["expires_at"],
+                    grant.seconds,
+                ),
+            ).fetchone()
+
+    def revoke_artifact(self, owner, artifact_id, grant_id, by):
+        with self._transaction("approver", owner) as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))", (artifact_id,))
+            if grant_id:
+                row = db.execute(
+                    """UPDATE artifact_grants SET revoked_by=%s, revoked_at=clock_timestamp()
+                    WHERE artifact_id=%s AND id=%s AND revoked_at IS NULL RETURNING id""",
+                    (by, artifact_id, grant_id),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    """UPDATE artifacts SET retired_by=%s,retired_at=clock_timestamp(),body=NULL
+                    WHERE id=%s AND retired_at IS NULL RETURNING id""",
+                    (by, artifact_id),
+                ).fetchone()
+            _require(row, "not_found")
+
+    def read_artifact(self, owner, artifact_id, grant_id, viewer):
+        with self._transaction("api", owner) as db:
+            row = self._artifact(db, artifact_id)
+            _require(row, "not_found")
+            result = db.execute(
+                """SELECT body FROM artifacts a JOIN artifact_grants g ON g.artifact_id=a.id
+                WHERE a.id=%s AND g.id=%s AND g.viewer=%s AND g.revoked_at IS NULL
+                AND a.retired_at IS NULL AND least(g.expires_at,a.expires_at)>clock_timestamp()""",
+                (artifact_id, grant_id, viewer),
+            ).fetchone()
+            _require(result, "not_found")
+            body = result["body"]
+            _require(
+                sha256(body).hexdigest() == row["ref"]["sha256"]
+                and len(body) == row["ref"]["bytes"],
+                "conflict",
+            )
+            return body, row["ref"]
 
     def grant_preview(self, owner, run_id, request: ws.Preview, by):
         item = {**request.model_dump(), "by": by}
@@ -2977,6 +3085,9 @@ class Store:
         if any(ws.SECRET.search(command.get(key, "")) for key in ("stdout", "stderr")):
             command = {k: v for k, v in command.items() if k not in ("stdout", "stderr")}
             command["output_withheld"] = True
+        body = None
+        if call["name"] == "run_command" and call["args"]["argv"][0] == "python-export":
+            body = artifacts.extract(call["args"]["argv"][1], command)
         result["command"] = command
         try:
             visible = result
@@ -3015,7 +3126,42 @@ class Store:
             )
             if interactive:
                 finish_terminal(db, run, command)
+            owner = (run["tenant_id"], run["user_id"])
+            if body:
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,3))", (_digest(owner),)
+                )
+                used = db.execute(
+                    """SELECT coalesce(sum(size),0) AS used FROM artifacts
+                    WHERE tenant_id=%s AND user_id=%s AND retired_at IS NULL""",
+                    owner,
+                ).fetchone()["used"]
+                if used + len(body) > artifacts.OWNER_BYTES:
+                    body = None
+                    command.pop("artifact")
+                    command.update(status="artifact_error", reason="storage_limit")
+                    result["content"] = ws.content(
+                        {"command": command, "version": result["version"]}
+                    )
             self._append(db, run, "tool.completed", {**operation, "result": result})
+            if body:
+                ref = command["artifact"]
+                db.execute(
+                    """INSERT INTO artifacts(id,tenant_id,user_id,session_id,run_id,event_id,ref,size,body)
+                    VALUES (%s,%s,%s,%s,%s,(SELECT id FROM events WHERE run_id=%s
+                        AND kind='tool.completed' AND data->>'call_id'=%s),%s,%s,%s)""",
+                    (
+                        ref["id"],
+                        *owner,
+                        run["session_id"],
+                        run_id,
+                        run_id,
+                        call["id"],
+                        Jsonb(ref),
+                        len(body),
+                        body,
+                    ),
+                )
         return result
 
     def return_command(self, run_id: str, generation: int) -> None:

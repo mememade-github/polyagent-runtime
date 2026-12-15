@@ -480,3 +480,29 @@ def test_browser_requires_an_extension_without_exposing_it_to_commands():
     files["p.html"] = "<p>Ambiguous</p>"
     rejected = extended.run(files, None, browser={**args, "files": list(files), "frame": "p.html"})
     assert rejected["status"] == "browser_error" and "observation" not in rejected
+
+
+def test_guest_export_selection_and_size(executor):
+    if os.getenv("RUNTIME_TEST_KVM_PACKAGING") != "1":
+        pytest.skip("Requires the packaging wheel fixture")
+    from polyagent_runtime.artifacts import MAX_BYTES, extract
+
+    tree = {
+        "wheels.lock": (
+            "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+            "  packaging-26.4-py3-none-any.whl\n"
+        )
+    }
+    for script in (
+        "import os;os.symlink('wheels.lock','r.txt')",
+        "import os;os.mkfifo('r.txt')",
+        "import os;os.link('wheels.lock','r.txt')",
+        "open('r.txt','wb').truncate(49153)",
+    ):
+        result = executor.run(tree, ["python-export", "r.txt", "-c", script])
+        assert result["status"] == "artifact_error" and "artifact" not in result
+    script = "open('r.txt','wb').write(b'a'*49152)"
+    maximum = executor.run(tree, ["python-export", "r.txt", "-c", script])
+    assert extract("r.txt", maximum) == b"a" * MAX_BYTES
+    existing = executor.run({**tree, "r.txt": "old"}, ["python-export", "r.txt", "-c", script])
+    assert existing["reason"] == "preexisting_output" and "code" not in existing
