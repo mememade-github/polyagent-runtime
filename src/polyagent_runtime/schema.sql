@@ -688,7 +688,8 @@ GRANT SELECT, INSERT ON workspace_revisions TO polyagent_api, polyagent_worker;
 GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revisions
     TO polyagent_approver;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
-GRANT SELECT(path, version, tenant_id, user_id) ON memories TO polyagent_approver;
+ALTER TABLE memories ADD COLUMN IF NOT EXISTS handling text[] NOT NULL DEFAULT '{}';
+GRANT SELECT(path, version, tenant_id, user_id, handling) ON memories TO polyagent_approver;
 
 -- Both writes and the state transition must be visible at commit. This also
 -- covers a direct role inserting one event and omitting the other two writes.

@@ -37,6 +37,9 @@ class Subject(Record):
 
 
 class Class(Record):
+    delivery: list[Literal["share", "artifact", "preview", "form", "git", "transfer"]] = Field(
+        default_factory=list
+    )
     purposes: list[Name]
     targets: list[Name]
     tools: list[Name]

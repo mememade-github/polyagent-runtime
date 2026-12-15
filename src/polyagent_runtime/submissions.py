@@ -10,7 +10,7 @@ import httpx
 from psycopg.types.json import Jsonb
 from pydantic import Field
 
-from . import uploads
+from . import access, uploads
 from . import workspace as ws
 from .storage import _completed, _digest, _require, _run, _snapshot
 
@@ -243,10 +243,12 @@ class Submissions:
     def list(self, caller, run_id):
         _require(caller.approve, "role_mismatch")
         with self.store._transaction("approver", caller.owner) as db:
-            return db.execute(
+            rows = db.execute(
                 "SELECT * FROM submissions WHERE run_id=%s ORDER BY original NULLS FIRST, expires_at, id",
                 (run_id,),
             ).fetchall()
+            _require(access.permitted(db, content=rows), "policy_access")
+            return rows
 
     def propose(self, caller, run_id, original=None):
         route = self._route(caller)
@@ -295,6 +297,7 @@ class Submissions:
                 "original": original,
                 "profile": route.profile(),
             }
+            _require(access.permitted(db, content=intent), "policy_access")
             row = db.execute(
                 """INSERT INTO submissions
                 (id,run_id,session_id,tenant_id,user_id,recipient,original,intent,digest)
@@ -321,6 +324,7 @@ class Submissions:
             intent = row["intent"]
             _require(row["status"] == "pending" and row["digest"] == digest, "conflict")
             _require(route.profile() == intent["profile"], "recipient_mismatch")
+            _require(access.permitted(db, content=intent), "policy_access")
             if approve:
                 _require(caller.id == intent["approver"], "role_mismatch")
                 if not row["original"]:
@@ -359,6 +363,9 @@ class Submissions:
                         and sha256(raw).hexdigest() == intent["file_sha256"],
                         "conflict",
                     )
+                    _require(
+                        access.permitted(db, content=raw.decode(), workspace=True), "policy_access"
+                    )
                     upload = uploads.multipart(intent["filename"], raw, intent["boundary"])
                     _require(sha256(upload).hexdigest() == intent["body_sha256"], "conflict")
                     db.execute("SET LOCAL ROLE polyagent_approver")
@@ -379,13 +386,24 @@ class Submissions:
             row = _locked(db, identifier)
             _require(route.profile() == row["intent"]["profile"], "recipient_mismatch")
             _require(row["status"] in ("unknown", "applied", "declined"), "conflict")
+            _require(access.permitted(db, content=row), "policy_access")
         if row["status"] != "unknown":
             return row
         return self._finish(caller, route, row, send=False)
 
     def _finish(self, caller, route, row, *, send, upload=None):
-        receipt = _exchange(route, row, send=send, upload=upload)
+        # The earlier commitment survives a disconnect. Reauthorize at the
+        # exchange boundary and serialize the bounded send with policy changes.
         with self.store._transaction("approver", caller.owner) as db:
+            _require(
+                access.permitted(
+                    db,
+                    content=[row["intent"], upload.decode() if upload else ""],
+                    workspace=bool(upload),
+                ),
+                "policy_access",
+            )
+            receipt = _exchange(route, row, send=send, upload=upload)
             current = _locked(db, row["id"])
             if receipt is None:
                 return current

@@ -5,6 +5,7 @@ from typing import Literal
 from psycopg.types.json import Jsonb
 from pydantic import Field
 
+from . import access
 from . import workspace as ws
 from .git_snapshot import _paths
 from .storage import (
@@ -91,6 +92,9 @@ def _materialize(store, owner, run_id, scope):
                 ws.validate(result["files"])
             except ValueError:
                 raise StorageError("invalid_selection") from None
+        _require(
+            access.permitted(db, content=result, workspace=bool(scope["files"])), "policy_access"
+        )
         return result
 
 
@@ -103,6 +107,9 @@ def share(store, owner, run_id, by, request):
         return {"scope": scope, "view": view, "digest": digest}
     _require(request.approve == digest, "conflict")
     with store._transaction("approver", owner) as db:
+        _require(
+            access.permitted(db, content=view, workspace=bool(scope["files"])), "policy_access"
+        )
         db.execute(
             """INSERT INTO result_shares
             (run_id,session_id,tenant_id,user_id,id,scope,digest,approved_by,expires_at)
@@ -140,7 +147,7 @@ def revoke(store, owner, run_id, grant_id, by):
 def read(store, viewer, run_id, grant_id):
     owner = (viewer.tenant, viewer.review_owner)
 
-    def active():
+    def active(content=None):
         with store._transaction("api", owner) as db:
             row = db.execute(
                 """SELECT scope,digest,approved_by FROM result_shares
@@ -149,6 +156,10 @@ def read(store, viewer, run_id, grant_id):
                 (run_id, grant_id, viewer.user, viewer.id),
             ).fetchone()
             _require(row, "not_found")
+            _require(
+                access.permitted(db, content=content, workspace=bool(row["scope"]["files"])),
+                "policy_access",
+            )
             return row
 
     grant = active()
@@ -157,5 +168,5 @@ def read(store, viewer, run_id, grant_id):
     _require(
         grant["digest"] == _digest([list(owner), grant["approved_by"], scope, result]), "conflict"
     )
-    _require(active() == grant, "not_found")
+    _require(active(result) == grant, "not_found")
     return result

@@ -16,7 +16,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
-from . import sharing
+from . import access, sharing
 from .artifacts import Grant
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
@@ -79,7 +79,12 @@ class RequestRoute(APIRoute):
                         json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
                     except (ValueError, RecursionError):
                         raise HTTPException(422, "invalid_request") from None
-            response = await handle(request)
+            if self.path.startswith("/health/"):
+                response = await handle(request)
+            else:
+                caller = request.app.state.identify(request)
+                with access.bind(caller, request, self.path):
+                    response = await handle(request)
             response.headers["Cache-Control"] = "no-store"
             return response
 
@@ -297,6 +302,7 @@ def create_app(
             raise HTTPException(403, "preview_only")
         return principal
 
+    app.state.identify = identify
     Caller = Annotated[Principal, Depends(authenticate)]
 
     @app.exception_handler(RequestValidationError)
@@ -416,6 +422,8 @@ def create_app(
     def profile(caller: Caller):
         if not workstation:
             raise HTTPException(404, "not_found")
+        with store._transaction("api", caller.owner):
+            pass
         return {
             "name": workstation,
             "owner": list(caller.owner),

@@ -15,7 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import artifacts, authorization, collection, desktop, uploads
+from . import access, artifacts, authorization, collection, desktop, uploads
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
 from .git_snapshot import GitSource, SnapshotError
@@ -113,6 +113,13 @@ def _owns_lease(db, run, generation):
     _require(run["status"] == "running" and run["generation"] == generation, "conflict")
     valid = db.execute("SELECT clock_timestamp() < %s AS valid", (run["lease_until"],))
     _require(valid.fetchone()["valid"], "conflict")
+
+
+def _memory_labels(db, path, version):
+    row = db.execute(
+        "SELECT handling FROM memories WHERE path=%s AND version=%s", (path, version)
+    ).fetchone()
+    return set(row["handling"]) if row else set()
 
 
 def _document(db, path, *, body=False):
@@ -235,6 +242,7 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         label = rules.documents.get(call["path"])
         _require(label, "policy_source")
         results.add(label)
+        results.update(_memory_labels(db, call["path"], call["version"]))
     _require(rules.eligible(subject, labels | results), "policy_access")
     if reviewer:
         person = rules.subject((run["tenant_id"], run["user_id"]), reviewer)
@@ -763,13 +771,25 @@ class Store:
                 self._recheck_wait(db, pending)
 
     @contextmanager
-    def _transaction(self, role, owner=None):
+    def _transaction(self, role, owner=None, *, snapshot=False):
         with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+            if snapshot and access.active.get():
+                # A repeatable-read snapshot must start AFTER any queued policy
+                # writer. This unpooled connection releases the lock on close.
+                db.execute(
+                    "SELECT pg_catalog.pg_advisory_lock_shared(pg_catalog.hashtext('polyagent.policy'))"
+                )
+                db.commit()
             db.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier("polyagent_" + role)))
             db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
+            if snapshot:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             if owner is not None:
                 _scope(db, owner)
+                _require(access.permitted(db), "policy_access")
             yield db
+            if owner is not None and not snapshot:
+                _require(access.permitted(db), "policy_access")
 
     def check(self, *, worker: bool = False, api: bool = True) -> None:
         """Check the roles a command uses: the API's two, the worker's, or all three."""
@@ -778,7 +798,7 @@ class Store:
             with self._transaction(role) as db:
                 db.execute("SELECT version,body FROM model_policies LIMIT 0")
                 db.execute(
-                    "SELECT s.seq, s.opening, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version "
+                    "SELECT s.seq, s.opening, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version,m.handling "
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
                 if role == "api":
@@ -872,7 +892,9 @@ class Store:
         with self._transaction("api", owner) as db:
             row = db.execute("SELECT id FROM sessions WHERE id=%s", (session_id,)).fetchone()
             _require(row, "not_found")
-            return _snapshot(db, session_id, version)
+            result = _snapshot(db, session_id, version)
+            _require(access.permitted(db, content=result, workspace=True), "policy_access")
+            return result
 
     def workspace_diff(self, owner, session_id, base, target):
         _require(type(base) is int and type(target) is int and base > 0 and target > 0)
@@ -892,6 +914,17 @@ class Store:
             _require(row, "not_found")
             _check_session(db, session_id)
             _require(_snapshot(db, session_id, body=False)["version"] == version, "conflict")
+            _, rules = authorization.current(db)
+            if rules:
+                labels, sources = authorization.provenance(db, rules, session_id)
+                if actor := access.active.get():
+                    labels.add(rules.subject(actor.owner, actor.actor).initial)
+                authorization.remember(
+                    db,
+                    session_id,
+                    labels | {rules.workspace} | rules.classify(tree),
+                    sources | {"@workspace"},
+                )
             return _publish(db, owner, session_id, tree, version, source)
 
     def _branch_points(self, db, run, after, limit):
@@ -946,6 +979,7 @@ class Store:
                 (session_id,),
             ).fetchone()
             _require(origin, "not_found")
+            _require(access.permitted(db, sessions=[origin["source_session"]]), "policy_access")
             return origin
 
     def branch(self, owner, run_id, key, point, by):
@@ -958,6 +992,7 @@ class Store:
                 (run_id, key),
             ).fetchone()
             if old:
+                _require(access.permitted(db, sessions=[old["session_id"]]), "policy_access")
                 _require(old["actor"] == by and old["checkpoint"] == point, "conflict")
                 return old
             _require(
@@ -992,6 +1027,7 @@ class Store:
                     provenance.check(source["files"])
             except (ws.WorkspaceError, SnapshotError, ValidationError):
                 raise StorageError("conflict") from None
+            _require(access.permitted(db, content=source, workspace=True), "policy_access")
             authorization.inherit(db, run["session_id"], session)
             _publish(db, owner, session, source["files"], 0, provenance)
             return db.execute(
@@ -1018,11 +1054,34 @@ class Store:
         _require(isinstance(content, str) and len(content) <= 8192 and "\x00" not in content)
         _require(not ws.SECRET.search(content))
         with self._transaction("api", owner) as db:
+            _, rules = authorization.current(db)
+            labels = set()
+            if rules:
+                _require(path in rules.documents, "policy_source")
+                labels = {rules.documents[path]} | rules.classify(content)
+                actor = access.active.get()
+                if actor:
+                    labels.add(rules.subject(actor.owner, actor.actor).initial)
+                prior = db.execute(
+                    "SELECT content,handling FROM memories WHERE path=%s AND version=%s",
+                    (path, version),
+                ).fetchone()
+                # READ COMMITTED can see a concurrent insert in the next statement.
+                # Never replace a positive revision we did not inspect.
+                _require(not version or prior, "conflict")
+                _require(
+                    access.permitted(
+                        db,
+                        extra=labels | (set(prior["handling"]) if prior else set()),
+                        content=prior and prior["content"],
+                    ),
+                    "policy_access",
+                )
             # Concurrent writers can observe the same max; only one can insert its successor.
             row = db.execute(
                 """INSERT INTO memories
-                       (tenant_id, user_id, path, content, content_hash, policy_version, version)
-                   SELECT %s,%s,%s,%s,%s,%s,coalesce(max(version),0)+1
+                       (tenant_id, user_id, path, content, content_hash, policy_version, handling, version)
+                   SELECT %s,%s,%s,%s,%s,%s,%s::text[],coalesce(max(version),0)+1
                    FROM memories WHERE path=%s HAVING coalesce(max(version),0)=%s
                    ON CONFLICT DO NOTHING RETURNING version""",
                 (
@@ -1031,6 +1090,7 @@ class Store:
                     content,
                     sha256(content.encode()).hexdigest(),
                     self.policy,
+                    sorted(labels),
                     path,
                     version,
                 ),
@@ -1040,21 +1100,36 @@ class Store:
 
     def read_memory(self, owner: Owner, path: str) -> dict:
         with self._transaction("api", owner) as db:
-            return _document(db, path, body=True)
+            result = _document(db, path, body=True)
+            _, rules = authorization.current(db)
+            if rules:
+                labels = _memory_labels(db, path, result["version"]) | rules.classify(
+                    result["content"]
+                )
+                _require(access.permitted(db, extra=labels), "policy_access")
+            return result
 
     def _append(self, db, run, kind, data):
+        if kind in ("approval.requested", "input.requested") and "authority" in data:
+            authorization.remember(db, run["session_id"], set(data["authority"]["labels"]))
         if kind in (
             "tool.completed",
             "run.succeeded",
             "answer.deferred",
             "input.answered",
             "task.reviewed",
+            "plan.confirmed",
+            "terminal.input",
+            "terminal.cell",
+            "terminal.output",
         ):
             _, rules = authorization.current(db)
             if rules:
                 labels, origins = authorization.provenance(db, rules, run["session_id"])
                 labels.update(rules.classify(data))
-                if kind == "tool.completed":
+                if actor := access.active.get():
+                    labels.add(rules.subject(actor.owner, actor.actor).initial)
+                if kind in ("tool.completed", "terminal.output", "terminal.cell"):
                     proposal = _approval(db, run)
                     evidence = proposal.get("authority")
                     if evidence:
@@ -1109,7 +1184,9 @@ class Store:
 
     def tasks(self, owner, plan_id):
         with self._observe_run(owner, plan_id) as (db, run):
-            return _tasks(db, run["session_id"], plan_id)
+            result = _tasks(db, run["session_id"], plan_id)
+            _require(access.permitted(db, content=result), "policy_access")
+            return result
 
     def confirm_plan(self, owner, plan_id, revision: PlanRevision, by):
         """Serialize replacement and first assignment on the session."""
@@ -1131,6 +1208,7 @@ class Store:
                 (plan_id, revision.base),
             ).fetchone():
                 _require(previous["data"]["digest"] == digest, "conflict")
+                _require(access.permitted(db, content=previous["data"]), "policy_access")
                 return previous["data"]
             board = _tasks(db, run["session_id"], plan_id)
             _require(
@@ -1259,6 +1337,7 @@ class Store:
         *,
         recipient: str | None = None,
         arrival: dict | None = None,
+        arrival_sources: set[str] | None = None,
         workstation: dict | None = None,
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
@@ -1388,7 +1467,27 @@ class Store:
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
         with self._transaction("api", owner) as db:
+            if arrival is not None:
+                version, rules = authorization.current(db)
+                target = arrival.get("target", {})
+                _require(
+                    target.get("policy") == (_digest(rules.model_dump()) if rules else None)
+                    and target.get("version") == (version or None),
+                    "policy_changed",
+                )
+                if rules:
+                    inherited = set(arrival.get("handling", {}).get("labels", []))
+                    _require(
+                        inherited
+                        and inherited <= rules.classes.keys()
+                        and all("transfer" in rules.classes[label].delivery for label in inherited),
+                        "policy_access",
+                    )
             if task:
+                _, rules = authorization.current(db)
+                if rules:
+                    sender = rules.subject(owner, recipient)
+                    _require(sender and sender.approve, "policy_access")
                 _lock_members(db, task.plan_id)
             if opening:
                 lookup = (*owner, _digest([recipient, key]))
@@ -1413,10 +1512,11 @@ class Store:
             ).fetchone()
             _require(session, "not_found")
             existing = db.execute(
-                "SELECT id, request_digest FROM runs WHERE coalesce(parent_session,session_id)=%s AND request_key=%s",
+                "SELECT id, session_id, request_digest FROM runs WHERE coalesce(parent_session,session_id)=%s AND request_key=%s",
                 (session_id, key),
             ).fetchone()
             if existing:
+                _require(access.permitted(db, sessions=[existing["session_id"]]), "policy_access")
                 before = _event(db, existing, "run.queued")
                 # A retry cannot assign an old run to a new recipient.
                 if "recipient" not in before:
@@ -1513,6 +1613,8 @@ class Store:
             ).fetchone()
             _, rules = authorization.current(db)
             if rules:
+                if arrival is not None:
+                    authorization.remember(db, session_id, inherited, arrival_sources or set())
                 if parent:
                     authorization.inherit(db, parent, session_id)
                 for prior in request.get("prerequisites", {}).values():
@@ -1533,11 +1635,11 @@ class Store:
     def _observe_run(self, owner, run_id):
         # A row lock here would hide a queued run from SKIP LOCKED workers.
         # Read status, events and receipts from one owner-scoped snapshot.
-        with self._transaction("api") as db:
-            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            _scope(db, owner)
+        with self._transaction("api", owner, snapshot=True) as db:
             run = db.execute("SELECT * FROM runs WHERE id=%s", (run_id,)).fetchone()
             _require(run, "not_found")
+            # A run can be looked up after admission without its ID in the route.
+            _require(access.permitted(db, sessions=[run["session_id"]]), "policy_access")
             yield db, run
 
     def run_workspace(self, owner: Owner, run_id: str, *, git=False) -> dict:
@@ -1576,7 +1678,7 @@ class Store:
                         if call["name"] == "workspace_patch"
                     ],
                 }
-            return {
+            result = {
                 **selection,
                 "run_id": run_id,
                 "session_id": run["session_id"],
@@ -1587,6 +1689,8 @@ class Store:
                 "digest": digest,
                 "files": snapshot["files"],
             }
+            _require(access.permitted(db, content=result, workspace=True), "policy_access")
+            return result
 
     def transfer_status(self, owner, run_id):
         with self._observe_run(owner, run_id) as (db, run):
@@ -1623,7 +1727,7 @@ class Store:
                 question, approval = approval, None
                 if status == "awaiting_approval":
                     status = "awaiting_input"
-            return {
+            result = {
                 "id": run_id,
                 "session_id": run["session_id"],
                 "status": status,
@@ -1650,6 +1754,8 @@ class Store:
                 "approval": approval,
                 "question": question,
             }
+            _require(access.permitted(db, content=result), "policy_access")
+            return result
 
     def pending_delivery(self, owner, recipient, after=None, limit=50):
         """One page of terminal runs with no receipt from their destination."""
@@ -1664,6 +1770,10 @@ class Store:
                    ORDER BY r.id LIMIT %s""",
                 (recipient, after or "", limit + 1),
             ).fetchall()
+            _require(
+                access.permitted(db, sessions={r["session_id"] for r in rows[:limit]}),
+                "policy_access",
+            )
             return {
                 "items": rows[:limit],
                 "next": rows[limit - 1]["id"] if len(rows) > limit else None,
@@ -1706,12 +1816,14 @@ class Store:
     def events(self, owner: Owner, run_id: str, after: int = 0) -> list[dict]:
         _require(type(after) is int and 0 <= after < 2**63)
         with self._observe_run(owner, run_id) as (db, _):
-            return db.execute(
+            rows = db.execute(
                 """SELECT id, session_id, run_id, seq, kind, data, actor, generation,
                           policy_version, schema_version, created_at::text AS created_at
                    FROM events WHERE run_id=%s AND seq>%s ORDER BY seq""",
                 (run_id, after),
             ).fetchall()
+            _require(access.permitted(db, content=rows), "policy_access")
+            return rows
 
     def history(self, owner: Owner, session_id: str, mode: str, workspace_image=None) -> list[dict]:
         _require(mode in MODES)
@@ -1776,6 +1888,10 @@ class Store:
                 + sql.SQL(where),
                 (after or "", limit + 1) if run_id is None else (run_id,),
             ).fetchall()
+            _require(
+                access.permitted(db, sessions={r["session_id"] for r in rows[:limit]}),
+                "policy_access",
+            )
             if run_id is not None:
                 return {"items": rows}
             return {
@@ -2572,6 +2688,7 @@ class Store:
                     revision["by"] == by and _digest(_arguments(revision["call"])) == _digest(args),
                     "conflict",
                 )
+                _require(access.permitted(db, content=revision), "policy_access")
                 return revision
 
             _require(
@@ -2607,7 +2724,16 @@ class Store:
                     "conflict",
                 )
             _task_scope(db, run, _event(db, run, "run.queued"), call)
+            # An editor contributes content. Apply the editor's class before
+            # checking the recipient, tool and reviewer in this same transaction.
+            _, rules = authorization.current(db)
+            if rules:
+                editor = rules.subject(owner, by)
+                _require(editor and editor.approve, "policy_reviewer")
+                authorization.remember(db, run["session_id"], {editor.initial})
             authority = _tool_authority(db, run, call, prior=current, reviewer=by)
+            if authority:
+                authorization.remember(db, run["session_id"], set(authority["authority"]["labels"]))
             db.execute("SET LOCAL ROLE polyagent_approver")
             new = db.execute(
                 """INSERT INTO approvals(run_id,session_id,tenant_id,user_id,digest,expires_at)
@@ -2846,6 +2972,14 @@ class Store:
             ).fetchone()
             _require(not _expired(db, approved), "expired")
             _require(result, "conflict")
+            _, rules = authorization.current(db)
+            if rules:
+                authority = approved["authority"]
+                subject = rules.subject((run["tenant_id"], run["user_id"]), authority["subject"])
+                _require(
+                    rules.eligible(subject, set(authority["results"]) | rules.classify(result)),
+                    "policy_access",
+                )
             self._append(
                 db,
                 run,
@@ -3025,6 +3159,10 @@ class Store:
                 and len(body) == row["ref"]["bytes"],
                 "conflict",
             )
+            _require(
+                access.permitted(db, content=[row["ref"], body.decode("utf-8", "replace")]),
+                "policy_access",
+            )
             return body, row["ref"]
 
     def grant_preview(self, owner, run_id, request: ws.Preview, by):
@@ -3144,6 +3282,7 @@ class Store:
                         # authority and database clock again after acquiring the row.
                         current = self._preview(db, run, grant_id, viewer)
                         _require(current["recent"], "conflict")
+                        _require(access.permitted(db, content=page["body"]), "policy_access")
                         return page["body"]
                 _require(page["recent"], "conflict")
             time.sleep(0.075)
@@ -3192,6 +3331,7 @@ class Store:
                     status = "ready"
             elif page["status"] == "ok" and not ws.SECRET.search(page["text"]):
                 body = page["text"]
+                self._classify_terminal(db, run, body)
                 status = "ok"
         db.execute(
             """UPDATE previews SET answered=dispatched,status=%s,body=%s
@@ -3293,6 +3433,14 @@ class Store:
         _require(sent, "conflict")
         self._append(db, run, "terminal.ack", {**ack, "call_id": call_id})
 
+    def _classify_terminal(self, db, run, text):
+        _, rules = authorization.current(db)
+        if rules:
+            labels, origins = authorization.provenance(db, rules, run["session_id"])
+            labels.update(rules.classify(text))
+            labels.add(rules.results.get("open_terminal", rules.legacy))
+            authorization.remember(db, run["session_id"], labels, origins | {"open_terminal"})
+
     def _terminal_handler(self, run_id, generation, call):
         previous = ""
         pid = None
@@ -3332,6 +3480,9 @@ class Store:
                 withheld = bool(
                     frame.get("output_withheld") or ws.SECRET.search(output)
                 ) or not output.startswith(previous)
+                if not withheld:
+                    # A marker can straddle successive output frames.
+                    self._classify_terminal(db, run, output)
                 self._append(
                     db,
                     run,
@@ -3480,7 +3631,18 @@ class Store:
             # the same run lock used by cancellation and revocation through handoff.
             with self._leased(run_id, generation) as (db, run):
                 if control["action"] != "stop":
-                    _tool_authority(db, run, call, prior=approved)
+                    reviewer = None
+                    if control["action"] not in ("probe", "preview"):
+                        # The live stream can gain a restriction while input waits.
+                        source = db.execute(
+                            """SELECT data->>'by' AS actor FROM events WHERE run_id=%s
+                            AND generation=%s AND kind='terminal.input' AND data->>'call_id'=%s
+                            AND data->>'id'=%s""",
+                            (run_id, generation, call["id"], control["id"]),
+                        ).fetchone()
+                        _require(source and source["actor"], "conflict")
+                        reviewer = source["actor"]
+                    _tool_authority(db, run, call, prior=approved, reviewer=reviewer)
                 if control["action"] not in ("probe", "preview"):
                     allowed = control["action"] == "stop" or not _pause(db, run)
                     if not allowed:

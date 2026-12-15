@@ -9,6 +9,7 @@ import httpx
 from psycopg.types.json import Jsonb
 from pydantic import Field, SecretStr
 
+from . import authorization
 from . import workspace as ws
 from .git_snapshot import _paths
 from .storage import (
@@ -97,10 +98,17 @@ class Pair(Model):
         _require(hmac.compare_digest(envelope.signature, expected.signature), "role_mismatch")
         return envelope.body
 
+    def _source_ref(self, source):
+        return self.sign("origin", {"origin": source}).signature
+
     def target(self, store, gateway):
+        with store._transaction("api", (self.tenant, self.user)) as db:
+            version, rules = authorization.current(db)
+            policy = {"policy": _digest(rules.model_dump()), "version": version} if rules else {}
         return self.sign(
             "target",
             {
+                **policy,
                 "server": self.server,
                 "tenant": self.tenant,
                 "user": self.user,
@@ -199,6 +207,29 @@ class Pair(Model):
                 "prompt": offer.prompt,
                 "max_tool_calls": offer.max_tool_calls,
             }
+            version, rules = authorization.current(db)
+            _require(
+                target.get("policy") == (_digest(rules.model_dump()) if rules else None),
+                "policy_changed",
+            )
+            if rules:
+                labels, origins = authorization.provenance(db, rules, sid)
+                approver = rules.subject(caller.owner, caller.id)
+                recipient = rules.subject(caller.owner, self.receiver)
+                _require(approver and approver.approve and recipient, "policy_access")
+                labels.update({rules.workspace, approver.initial, recipient.initial})
+                labels.update(rules.classify([files, offer.prompt, history]))
+                _require(
+                    rules.eligible(approver, labels)
+                    and rules.eligible(recipient, labels)
+                    and all("transfer" in rules.classes[label].delivery for label in labels),
+                    "policy_access",
+                )
+                manifest["handling"] = {
+                    "version": version,
+                    "labels": sorted(labels),
+                    "origins": sorted(self._source_ref(source) for source in origins),
+                }
             operation = _digest(manifest)
             if prior:
                 _require(
@@ -243,6 +274,17 @@ class Pair(Model):
         )
         operation = _digest(manifest)
         key = "arrival-" + _digest([self.source, manifest["session"]])
+        with store._transaction("api", caller.owner) as db:
+            _, rules = authorization.current(db)
+            sources = set()
+            if rules:
+                known = {
+                    self._source_ref(name): name
+                    for name in ("@legacy", "@workspace", *rules.documents, *rules.results)
+                }
+                refs = manifest.get("handling", {}).get("origins")
+                _require(isinstance(refs, list) and set(refs) <= known.keys(), "policy_source")
+                sources = {known[ref] for ref in refs}
         rid = store.enqueue(
             caller.owner,
             None,
@@ -253,6 +295,7 @@ class Pair(Model):
             workspace=True,
             initial_files=files,
             arrival=manifest,
+            arrival_sources=sources,
             max_tool_calls=manifest["max_tool_calls"],
         )
         sid = store.get_run(caller.owner, rid)["session_id"]
