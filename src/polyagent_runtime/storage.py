@@ -487,6 +487,7 @@ class Store:
                           AND to_regclass('polyagent.review_outcome') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
+                          AND to_regclass('polyagent.cell_result') IS NOT NULL
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
                           AND (current_user='polyagent_approver' OR
                             has_column_privilege(to_regclass('pauses'),'confirmed_at','UPDATE'))
@@ -1836,19 +1837,21 @@ class Store:
         )
         _owns_lease(db, run, generation)
         ready = db.execute(
-            """SELECT 1 FROM events e JOIN guests g ON g.run_id=e.run_id
+            """SELECT e.data FROM events e JOIN guests g ON g.run_id=e.run_id
             AND g.call_id=e.data->>'call_id'
             WHERE e.kind='terminal.ready' AND e.run_id=%s AND e.generation=%s
             AND g.call_id=%s AND g.released_at IS NULL""",
             (run["id"], generation, call_id),
         ).fetchone()
         _require(ready, "conflict")
+        return ready["data"]
 
     def grant_preview(self, owner, run_id, request: ws.Preview, by):
         item = {**request.model_dump(), "by": by}
         with self._transaction("api", owner) as db:
             run = _run(db, run_id)
-            self._live_terminal(db, run, request.generation, request.call_id)
+            ready = self._live_terminal(db, run, request.generation, request.call_id)
+            _require("head" not in ready, "conflict")
             _require(not _pause(db, run), "conflict")
             previous = db.execute(
                 """SELECT data FROM events WHERE run_id=%s AND kind='preview.granted'
@@ -2021,6 +2024,53 @@ class Store:
             {"grant": row["grant_id"], "id": page["id"], "status": status},
         )
 
+    def _check_cell(self, db, run, request, ready):
+        if request.action == "stop":
+            return
+        previous = db.execute(
+            """SELECT i.data->>'id' AS id, r.data->>'head' AS head FROM events i
+               LEFT JOIN events r ON r.run_id=i.run_id AND r.kind='terminal.cell'
+                 AND r.data->>'id'=i.data->>'id'
+               WHERE i.run_id=%s AND i.generation=%s AND i.kind='terminal.input'
+                 AND i.data->>'call_id'=%s AND i.data->>'action'='cell'
+               ORDER BY i.seq DESC LIMIT 1""",
+            (run["id"], request.generation, request.call_id),
+        ).fetchone()
+        if request.action == "interrupt":
+            _require(
+                previous and previous["id"] == request.target and not previous["head"], "conflict"
+            )
+        else:
+            head = previous["head"] if previous else ready["head"]
+            _require(
+                head and request.parent == head and request.action in ("cell", "close"), "conflict"
+            )
+
+    def _record_cell(self, db, run, call_id, cell):
+        source = db.execute(
+            """SELECT i.data FROM events i JOIN events a ON a.run_id=i.run_id
+               AND a.kind='terminal.ack' AND a.data->>'id'=i.data->>'id'
+               AND a.data->>'status'='applied' AND a.data->>'call_id'=i.data->>'call_id'
+               WHERE i.run_id=%s AND i.generation=%s AND i.kind='terminal.input'
+               AND i.data->>'call_id'=%s AND i.data->>'action'='cell' AND i.data->>'id'=%s""",
+            (run["id"], run["generation"], call_id, cell["id"]),
+        ).fetchone()
+        _require(source, "conflict")
+        item = source["data"]
+        output = ws.cell_output(cell["payload"], item.get("file"))
+        self._append(
+            db,
+            run,
+            "terminal.cell",
+            {
+                "id": item["id"],
+                "call_id": call_id,
+                "input_sha256": _digest(item),
+                "head": _digest([item, output]),
+                "reply": output,
+            },
+        )
+
     def terminal_input(self, owner, run_id, request: ws.Control, by):
         try:
             item = {**request.message(), "by": by}
@@ -2036,7 +2086,11 @@ class Store:
             if current:
                 _require(current["data"] == item, "conflict")
                 return
-            self._live_terminal(db, run, request.generation, request.call_id)
+            ready = self._live_terminal(db, run, request.generation, request.call_id)
+            if "head" in ready:
+                self._check_cell(db, run, request, ready)
+            else:
+                _require(request.action not in ("cell", "close") and not request.target, "conflict")
             _require(request.action == "stop" or not _pause(db, run), "conflict")
             counts = db.execute(
                 """SELECT count(*) FILTER(WHERE kind='terminal.input') AS sent,
@@ -2067,6 +2121,8 @@ class Store:
             nonlocal previous, pid, withheld
             if "pid" not in frame:
                 return
+            cells = call["args"]["argv"] == ["python-cells"]
+            _require(frame.get("cells", False) is cells, "invalid_receipt")
             if pid is None:
                 pid = frame["pid"]
                 self._append(
@@ -2079,13 +2135,17 @@ class Store:
                         "cwd": "/work",
                         "rows": call["args"]["rows"],
                         "columns": call["args"]["columns"],
-                        "environment": "offline-pty-v1",
+                        "environment": "python-cells-v1" if cells else "offline-pty-v1",
+                        **({"head": _digest([run_id, generation, call])} if cells else {}),
                     },
                 )
             _require(frame["pid"] == pid, "conflict")
             if "preview" in frame:
                 self._preview_result(db, run, call["id"], frame["preview"])
             self._terminal_ack(db, run, call["id"], frame["ack"])
+            if "cell" in frame:
+                _require(cells, "invalid_receipt")
+                self._record_cell(db, run, call["id"], frame["cell"])
             output = frame.get("stdout", "")
             if not withheld and (output != previous or frame.get("output_withheld")):
                 withheld = bool(
@@ -2284,9 +2344,13 @@ class Store:
                 visible = {
                     **result,
                     "command": {
-                        k: v for k, v in command.items() if k not in ("stdout", "stderr", "ack")
+                        k: v
+                        for k, v in command.items()
+                        if k not in ("stdout", "stderr", "ack", "unconfirmed_cell")
                     },
                 }
+                if command.get("cells"):
+                    visible["command"]["cell_unconfirmed"] = bool(command["unconfirmed_cell"])
             result["content"] = ws.content(visible)
         except ws.WorkspaceError as exc:
             raise StorageError(str(exc)) from None

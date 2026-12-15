@@ -1,5 +1,6 @@
 """Strict operations on one session's text snapshot. Never resolve a path on the host."""
 
+import base64
 import json
 import re
 import tokenize
@@ -101,7 +102,10 @@ class Control(Arguments):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
     call_id: str = Field(min_length=1, max_length=64)
     generation: int = Field(ge=1, lt=2**63)
-    action: Literal["write", "resize", "interrupt", "stop"]
+    action: Literal["write", "resize", "interrupt", "stop", "cell", "close"]
+    parent: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    target: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    file: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}\.(txt|png)$")
     text: str | None = Field(default=None, min_length=1, max_length=512)
     rows: int | None = Field(default=None, ge=1, le=500)
     columns: int | None = Field(default=None, ge=1, le=500)
@@ -110,6 +114,14 @@ class Control(Arguments):
         body = self.model_dump(exclude_none=True)
         fields = set(body) - {"id", "call_id", "generation", "action"}
         required = {"write": {"text"}, "resize": {"rows", "columns"}}.get(self.action, set())
+        if self.action == "cell":
+            required = {"text", "parent"}
+            if self.file:
+                required.add("file")
+        elif self.action == "close":
+            required = {"parent"}
+        elif self.action == "interrupt" and self.target:
+            required = {"target"}
         if (
             fields != required
             or self.text
@@ -117,6 +129,53 @@ class Control(Arguments):
         ):
             raise WorkspaceError("invalid_control")
         return body
+
+
+class CellReply(Arguments):
+    status: Literal["returned", "error", "interrupted", "memory_error", "artifact_error"]
+    stdout: str = Field(max_length=1024)
+    stderr: str = Field(max_length=1024)
+    truncated: bool
+    error: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    data: str | None = Field(default=None, max_length=5464)
+
+
+def cell_output(encoded, file):
+    """The interpreter is untrusted. Never run its reply or open a host path."""
+    try:
+        if not isinstance(encoded, str) or len(encoded) > 27308:
+            raise ValueError()
+        packet = base64.b64decode(encoded, validate=True)
+        if len(packet) > 20 * 1024:
+            raise ValueError()
+        reply = CellReply.model_validate_json(packet)
+        if (reply.status == "error") != bool(reply.error):
+            raise ValueError()
+        if (reply.data is not None) != (file is not None and reply.status == "returned"):
+            raise ValueError()
+        result = reply.model_dump(exclude_none=True, exclude={"data"})
+        text = "\n".join((reply.stdout, reply.stderr, reply.error or ""))
+        if reply.data is not None:
+            raw = base64.b64decode(reply.data, validate=True)
+            if not 0 < len(raw) <= 4096:
+                raise ValueError()
+            if file.endswith(".png"):
+                if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError()
+                text += "\n" + raw.decode("utf-8", "replace").replace("\x00", "")
+            else:
+                text += "\n" + raw.decode("utf-8")
+            result["artifact"] = {
+                "name": file,
+                "base64": reply.data,
+                "bytes": len(raw),
+                "sha256": sha256(raw).hexdigest(),
+            }
+        if "\x00" in text or SECRET.search(text):
+            return {"status": "withheld"}
+        return result
+    except (ValueError, RecursionError):
+        return {"status": "invalid_reply"}
 
 
 class Check(Command):

@@ -74,12 +74,29 @@ def restrict():
         resource.setrlimit(kind, (limit, limit))
 
 
+def read_control(end):
+    import select
+    import time
+
+    # A controller can stall even partway through a record. Never wait
+    # beyond the command deadline or apply a late reply.
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        remaining = end - time.monotonic()
+        if remaining <= 0 or not select.select([0], [], [], remaining)[0]:
+            return None
+        chunk = os.read(0, 4096 - len(line))
+        if not chunk:
+            raise ValueError("Invalid terminal control")
+        line.extend(chunk)
+    return json.loads(line)
+
+
 def interact(cmd, nonce):
     """Give the child a PTY. The serial console stays with the guest supervisor."""
     import codecs
     import errno
     import fcntl
-    import select
     import termios
     import time
     import tty
@@ -148,20 +165,6 @@ def interact(cmd, nonce):
             "ack": ack,
         }
 
-    def read_control():
-        # A controller can stall even partway through a record. Never wait
-        # beyond the command deadline or apply a late reply.
-        line = bytearray()
-        while not line.endswith(b"\n"):
-            remaining = end - time.monotonic()
-            if remaining <= 0 or not select.select([0], [], [], remaining)[0]:
-                return None
-            chunk = os.read(0, 4096 - len(line))
-            if not chunk:
-                raise ValueError("Invalid terminal control")
-            line.extend(chunk)
-        return json.loads(line)
-
     while child.poll() is None:
         if time.monotonic() >= end:
             os.killpg(child.pid, signal.SIGKILL)
@@ -177,7 +180,7 @@ def interact(cmd, nonce):
             preview = None
         print(nonce, json.dumps({"terminal": frame}, ensure_ascii=True), flush=True)
         ack = None
-        control = read_control()
+        control = read_control(end)
         if time.monotonic() >= end:
             continue
         if control and control["action"] in ("probe", "preview"):
@@ -238,6 +241,10 @@ def execute(job, nonce):
             os.chown(parent, 10001, 10001)
     if "terminal" in job:
         restrict()
+        if job["terminal"]["argv"] == ["python-cells"]:
+            from _guest_compute import compute
+
+            return compute(nonce, read_control)
         return interact(job["terminal"], nonce)
     argv = job["argv"]
     if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):

@@ -34,6 +34,7 @@ for wheel in allowed:
 
 install("init", "init")
 install("guest.py", "guest.py")
+install("cells.py", "cells.py")
 install("/usr/bin/busybox", "bin/busybox")
 for name in ("sh", "cat", "ls", "env", "id", "sleep", "pwd", "uname", "grep", "find"):
     (guest / "bin" / name).symlink_to("busybox")
@@ -49,6 +50,7 @@ shutil.copytree(
     ),
 )
 install("preview.py", "usr/local/lib/python3.11/_guest_preview.py")
+install("compute.py", "usr/local/lib/python3.11/_guest_compute.py")
 dependencies = set()
 for exe in (Path("/usr/local/bin/python3.11"), *stdlib.glob("lib-dynload/*.so")):
     if not (guest / exe.relative_to("/")).is_file():

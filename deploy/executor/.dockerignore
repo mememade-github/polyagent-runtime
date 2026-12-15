@@ -1,5 +1,7 @@
 *
 !guest.py
+!cells.py
+!compute.py
 !preview.py
 !init
 !pack.py

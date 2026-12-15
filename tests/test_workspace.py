@@ -1857,3 +1857,206 @@ def test_revised_patch_excludes_original_call_from_execution_and_model_history(d
                 receipts[1]["approval_id"] == b["id"] and receipts[1]["call_id"] == b["call"]["id"]
             )
             assert store.branch_points(owner, run)[-1]["digest"] == b["call"]["next_sha256"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_python_cells_approval_history_interrupt_and_recovery(db, force):
+    import base64
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, sid = db
+    store.put_workspace(owner, sid, {"sample.txt": "new-guest"}, 0)
+    run = store.enqueue(owner, sid, "cells", "Start the interpreter", "agent", workspace=True)
+    root = f"/runs/{run}"
+    identity = Principal(
+        tenant=owner[0], user=owner[1], approve=True, id="operator", token=token_urlsafe()
+    )
+    reader = Principal(tenant=owner[0], user=owner[1], id="reader", token=token_urlsafe())
+    stranger = Principal(
+        tenant=owner[0], user="other", approve=True, id="other", token=token_urlsafe()
+    )
+    stranger_auth = {"Authorization": "Bearer " + stranger.token.get_secret_value()}
+    headers = {"Authorization": "Bearer " + identity.token.get_secret_value()}
+    operation = scripted("open_terminal", {"argv": ["python-cells"], "rows": 24, "columns": 80})
+    with FakeInference(KEY, replies=[operation, text("closed")]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        worker = Worker(
+            store,
+            gateway,
+            "agent",
+            executor=Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"])),
+        )
+
+        def client():
+            return TestClient(
+                create_app(
+                    store,
+                    [identity, reader, stranger],
+                    gateway,
+                    mode="agent",
+                    embedded_worker=False,
+                ),
+                headers=headers,
+            )
+
+        assert worker.once()
+        approval = store.get_run(owner, run)["approval"]
+        assert (
+            approval["effect"] == "interactive" and not store.get_run(owner, run)["guest_allocated"]
+        )
+        store.decide(owner, approval["id"], approval["digest"], True, "operator")
+        with ThreadPoolExecutor(max_workers=1) as pool, client() as api:
+            future = pool.submit(worker.once)
+
+            def until(kind, key=None):
+                end = time.monotonic() + 18
+                while True:
+                    for e in store.events(owner, run):
+                        if e["kind"] == kind and (not key or e["data"].get("id") == key):
+                            return e
+                    assert time.monotonic() < end and not future.done(), store.get_run(owner, run)
+                    time.sleep(0.08)
+
+            try:
+                ready = until("terminal.ready")
+                assert ready["data"]["environment"] == "python-cells-v1"
+                parent = initial = ready["data"]["head"]
+                session = {"generation": ready["generation"], "call_id": ready["data"]["call_id"]}
+
+                def control(action, **kw):
+                    return {**session, "id": uuid4().hex, "action": action, **kw}
+
+                def send(body, status=202):
+                    response = api.post(root + "/terminal", json=body)
+                    assert response.status_code == status, response.text
+
+                observed = []
+
+                def result(body):
+                    nonlocal parent
+                    record = until("terminal.cell", body["id"])
+                    parent = record["data"]["head"]
+                    observed.append(record["data"])
+                    return record["data"]["reply"]
+
+                def cell(source, **kw):
+                    body = control("cell", text=source, parent=parent, **kw)
+                    send(body)
+                    return result(body)
+
+                first = control(
+                    "cell", text="x=21;print(open('sample.txt').read())", parent=initial
+                )
+                assert (
+                    api.post(
+                        root + "/terminal",
+                        headers={"Authorization": "Bearer " + reader.token.get_secret_value()},
+                        json=first,
+                    ).status_code
+                    == 403
+                )
+                send({**first, "generation": ready["generation"] + 1}, 409)
+                send(control("write", text="x=90"), 409)
+                send({**first, "file": "../output.txt"}, 422)
+                with pytest.raises(StorageError, match="conflict"):
+                    store.grant_preview(
+                        owner,
+                        run,
+                        Preview(**session, id=uuid4().hex, viewer="viewer", port=8080, seconds=5),
+                        "operator",
+                    )
+                assert (
+                    api.post(root + "/terminal", headers=stranger_auth, json=first).status_code
+                    == 404
+                )
+                send(first)
+                send(first)
+                assert result(first)["stdout"] == "new-guest\n"
+                send({**first, "text": "x=99"}, 409)
+                send({**first, "id": uuid4().hex}, 409)
+                bound = cell(
+                    "import sys;print(chr(1)*1024,end='');sys.stderr.write(chr(1)*1024);open('max.txt','w').write('a'*4096)",
+                    file="max.txt",
+                )
+                assert (
+                    bound["stdout"] == bound["stderr"] == chr(1) * 1024 and not bound["truncated"]
+                )
+                assert base64.b64decode(bound["artifact"]["base64"]) == b"a" * 4096
+                assert api.get(root + "/events", headers=stranger_auth).status_code == 404
+                assert cell("print(x*2)")["stdout"] == "42\n"
+                assert cell("1 / 0")["error"] == "ZeroDivisionError"
+                assert cell("bytearray(150000000)")["status"] == "memory_error"
+                assert (
+                    cell("import threading; threading.Thread(target=print).start()")["status"]
+                    == "error"
+                )
+                assert cell("print('x'*3000)")["truncated"]
+                assert cell("print('pass'+'word'+'='+'abcde')") == {"status": "withheld"}
+                data = cell("open('result.txt','w').write(str(x))", file="result.txt")
+                assert base64.b64decode(data["artifact"]["base64"]) == b"21"
+                tiny_png = (
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                )
+                figure = cell(
+                    f"import base64;open('plot.png','wb').write(base64.b64decode('{tiny_png}'))",
+                    file="plot.png",
+                )
+                assert figure["artifact"]["base64"] == tiny_png
+                assert cell("open('bad.png','w').write('<html>')", file="bad.png") == {
+                    "status": "invalid_reply"
+                }
+                assert (
+                    cell("import os; os.symlink('result.txt','link.txt')", file="link.txt")[
+                        "status"
+                    ]
+                    == "artifact_error"
+                )
+                source = "import time, signal\n"
+                if force:
+                    source += "signal.signal(signal.SIGINT,signal.SIG_IGN)\n"
+                body = control("cell", parent=parent, text=source + "x+=1\ntime.sleep(25)")
+                send(body)
+                assert until("terminal.ack", body["id"])["data"]["status"] == "applied"
+                send(control("cell", parent=parent, text="print('raced')"), 409)
+                send(control("interrupt", target=first["id"]), 409)
+                interrupt = control("interrupt", target=body["id"])
+                send(interrupt)
+                until("terminal.ack", interrupt["id"])
+                if force:
+                    send(control("stop"))
+                else:
+                    assert result(body)["status"] == "interrupted"
+                    assert cell("print(x)")["stdout"] == "22\n"
+                    with client() as another:
+                        history = another.get(
+                            root + "/events", headers={"Last-Event-ID": str(ready["seq"])}
+                        ).text
+                        replay = [
+                            json.loads(line[6:])
+                            for line in history.splitlines()
+                            if line.startswith("data: ")
+                        ]
+                        assert [
+                            e["data"] for e in replay if e["kind"] == "terminal.cell"
+                        ] == observed
+                    send(control("close", parent=parent))
+                assert future.result(timeout=15)
+                status = store.get_run(owner, run)
+                assert not status["guest_allocated"] and status["status"] == "succeeded", status
+                events = store.events(owner, run)
+                command = next(
+                    e["data"]["result"]["command"] for e in events if e["kind"] == "tool.completed"
+                )
+                assert command["unconfirmed_cell"] == (body["id"] if force else None)
+                assert command["status"] == ("signalled" if force else "exited")
+                assert "result.txt" not in store.workspace(owner, sid)["files"]
+                sent = json.dumps(fake.requests[-1]["messages"])
+                assert body["id"] not in sent and "cell_unconfirmed" in sent
+                assert "sample.txt" not in sent and "new-guest" not in sent and "x=21" not in sent
+            finally:
+                if not future.done():
+                    store.cancel(owner, run)
