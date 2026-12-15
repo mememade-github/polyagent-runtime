@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from starlette.requests import ClientDisconnect
 
 from . import sharing
 from .artifacts import Grant
@@ -66,7 +67,12 @@ class RequestRoute(APIRoute):
                     raise HTTPException(400, "invalid_framing")
                 if len(length) > 6 or int(length) > 100_000:
                     raise HTTPException(413, "request_too_large")
-                data = await request.body()
+                try:
+                    data = await request.body()
+                except ClientDisconnect:
+                    raise HTTPException(400, "incomplete_request") from None
+                if len(data) != int(length):
+                    raise HTTPException(400, "incomplete_request")
                 if data:
                     try:
                         value = json.loads(data.decode(), object_pairs_hook=unique_fields)

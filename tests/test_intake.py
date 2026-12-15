@@ -1,5 +1,7 @@
 """One owner and requester scoped key reserves one initial session and run."""
 
+import asyncio
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -143,3 +145,47 @@ def test_failed_admission_rolls_back(database, monkeypatch):
         accepted = client.post("/runs", json=body, headers=headers)
         assert accepted.status_code == 202
         database.cancel(sender.owner, accepted.json()["id"])
+
+
+@pytest.mark.parametrize("end", ["http.disconnect", "http.request"])
+def test_body_interruption_before_admission(database, end):
+    caller = person(uuid4().hex)
+    body = json.dumps({"mode": "agent", "request": {"prompt": "complete JSON"}}).encode()
+    messages = iter([{"type": "http.request", "body": body, "more_body": True}, {"type": end}])
+    sent = []
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        sent.append(message)
+
+    headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body) + 10),
+        "Idempotency-Key": "first",
+        **auth(caller),
+    }
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/runs",
+        "raw_path": b"/runs",
+        "scheme": "http",
+        "http_version": "1.1",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+    }
+    app = application(database, [caller])
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 400 and json.loads(sent[1]["body"]) == {
+        "detail": "incomplete_request"
+    }
+    with database._transaction("api", caller.owner) as db:
+        assert not db.execute("SELECT id FROM sessions").fetchall()
+    headers.pop("Content-Length")
+    with TestClient(app) as client:
+        retry = client.post("/runs", headers=headers, content=body)
+        assert retry.status_code == 202
+        database.cancel(caller.owner, retry.json()["id"])
