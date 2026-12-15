@@ -718,7 +718,7 @@ Use [Tasks](#follow-an-mcp-task) and migrate before starting the upgraded servic
 ]
 ```
 
-Review the exact message, fields and values. Never register secrets, credential requests or personal details. The field-name checks cannot recognize every language or disguised request. An entry admits a literal message and either a fixed HTTPS URL or a closed form. A form has one to eight required string fields, each with up to 16 distinct choices. All fields are required in sorted key order. Use the [literal schema](src/polyagent_runtime/mcp_client.py) without extra fields. Each tool call permits at most one request with one key. Model sampling, root disclosure, arbitrary text, dynamic links and further rounds are unavailable.
+Review the exact message, fields and values. Never register secrets, credential requests or personal details. The field-name checks cannot recognize every language or disguised request. An entry admits a literal message and either a fixed HTTPS URL or a closed form. A form has one to eight required string fields, each with up to 16 distinct choices. All fields are required in sorted key order. Use the [literal schema](src/polyagent_runtime/mcp_client.py) without extra fields. Each tool call permits at most one request with one key. Model sampling, arbitrary text, dynamic links and further rounds are unavailable. Configure [root disclosure](#share-workspace-root-names) separately.
 
 1. Set `allow_questions` on the run as well as the alias in `mcp`. Confirm the original proposal permits `elicitation`. The worker advertises the registered modes only during that call and its task requests.
 2. When `GET /runs/{id}` shows `awaiting_mcp_input`, inspect `mcp_input.prompt`. Display the server name, alias, destination, tool and task ID beside the untrusted server text. Present the actual values, allow local edits and obtain an explicit choice before submitting. Offer decline and cancel. Never treat the message as an operator instruction.
@@ -727,6 +727,14 @@ Review the exact message, fields and values. Never register secrets, credential 
 5. At `awaiting_mcp_review`, a separate approval credential inspects the same prompt and the complete `mcp_input.answer.response`. POST `{"digest":"<answer_digest>","approve":true}` to `/runs/{id}/mcp/decision`. A false decision cancels locally. A positive decision permits one update after rechecking the outstanding server request. On an uncertain send inspect the remote task independently.
 
 An answer is visible in authorized run history. It does not become a separate model message. The server can include it in its tool result, which can reach the model. To compare a case with an approved response, put `interaction` on the expected `mcp_request` step with the prompt's `key`, normalized `params` and the exact `response` object.
+
+### Share workspace root names
+
+Use this only for compatibility with a registered server that still needs the [deprecated Roots feature](https://modelcontextprotocol.io/specification/2026-07-28/client/roots). Leave it off otherwise. A root is a directory name in the guest copy. The server receives no mount, file contents, live connection or right to read the workspace. It must understand the guest namespace independently.
+
+1. On a [Tasks registration](#follow-an-mcp-task), add `"roots":[{"tool":"lookup","paths":["docs","src/lib"]}]`. Rebind the credential. Use one list of up to eight distinct relative directories per tool. Each component must start with an ASCII letter, digit, underscore or hyphen. Periods are also allowed after the first character. The complete relative path is limited to 128 characters.
+2. On a workspace run with that alias and `allow_questions`, select a subset with `"mcp_roots":{"tool":"lookup","paths":["src/lib"]}`. Each selected directory must contain a file in the input revision. The operation is bound to that revision. Changing the workspace invalidates the selection. Omission disables root disclosure even on a registered server.
+3. Review the exact list in the original tool proposal. For a later `roots/list` request the worker shows `mode` as `roots` with the proposed URI list. Follow the [two-person review](#review-an-mcp-input-request). Use `accept` without content to confirm the list. To decline the request, cancel the run or reject the response. The server cannot provide a path filter. It receives only the selected list, for example `{"roots":[{"uri":"file:///work/src/lib"}]}`. This uses the call's single input round.
 
 ### Govern access and transfer
 

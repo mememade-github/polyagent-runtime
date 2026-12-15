@@ -556,6 +556,12 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
             version == call["version"] and selected.identity(alias) == call["identity"],
             "policy_changed",
         )
+        if call.get("roots"):
+            _require(
+                run["workspace_image"]
+                and call["workspace"] == _snapshot(db, run["session_id"], body=False),
+                "conflict",
+            )
         results.add(selected.result)
 
     def check_access():
@@ -1944,6 +1950,7 @@ class Store:
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
         mcp: str | None = None,
+        mcp_roots: mcp_client.Roots | None = None,
         partial_output: bool = False,
         memory: MemoryPage | None = None,
         checkpoint: continuity.Continuity | None = None,
@@ -2001,6 +2008,12 @@ class Store:
                 "policy_tool",
             )
             request["mcp"] = mcp
+        if mcp_roots is not None:
+            _require(
+                isinstance(mcp_roots, mcp_client.Roots) and mcp and workspace and allow_questions,
+                "policy_tool",
+            )
+            request["mcp_roots"] = mcp_roots.model_dump()
         if checkpoint is not None:
             _require(
                 mode == "agent"
@@ -2216,6 +2229,16 @@ class Store:
             if mcp:
                 version, rules = authorization.current(db)
                 _require(rules and mcp in rules.mcp and rules.mcp[mcp].entries, "policy_tool")
+                if mcp_roots:
+                    server = rules.mcp[mcp]
+                    _require(
+                        mcp_roots.listed(server)
+                        and any(
+                            entry.kind == "tools" and entry.name == mcp_roots.tool
+                            for entry in server.entries
+                        ),
+                        "policy_tool",
+                    )
                 request["mcp_policy"] = version
             if speech:
                 revision, rules = authorization.current(db)
@@ -2316,7 +2339,9 @@ class Store:
                         "digest": original["digest"],
                     }
             if workspace:
-                initial = _snapshot(db, session_id, body=False)
+                initial = _snapshot(db, session_id, body=bool(mcp_roots))
+                if mcp_roots:
+                    _require(mcp_roots.present(initial["files"]), "invalid_root")
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
                 revision, rules = authorization.current(db)
                 subject = rules and rules.subject(owner, recipient)
@@ -3875,6 +3900,15 @@ class Store:
                     "definition_sha256": entry["sha256"],
                     "arguments": parsed,
                 }
+                if args.kind == "tools" and request.get("mcp_roots", {}).get("tool") == args.name:
+                    roots = mcp_client.Roots.model_validate(request["mcp_roots"])
+                    call.update(
+                        roots=roots.uris(),
+                        workspace={
+                            "version": request["input_revision"],
+                            "digest": request["input_digest"],
+                        },
+                    )
                 effect = "remote_call" if args.kind == "tools" else "remote_read"
             elif call["name"] in desktop.TOOLS:
                 call = self._desktop_call(db, run, request, call)
@@ -4350,6 +4384,7 @@ class Store:
         entry = mcp_calls.select(client.review(), args)
         if call.get("elicitation"):
             client.input_tool = args.name
+        client.roots = bool(call.get("roots"))
         _require(
             entry["sha256"] == call["definition_sha256"]
             and args.arguments() == call["arguments"]
@@ -4400,7 +4435,9 @@ class Store:
                         update["status"] in ("input_required", "failed", "cancelled"),
                         "mcp_task_invalid",
                     )
-                if update["status"] == "input_required" and call.get("elicitation"):
+                if update["status"] == "input_required" and (
+                    call.get("elicitation") or call.get("roots")
+                ):
                     prompt = mcp_tasks.prompt(response["inputRequests"], client.server, call)
                     if session:
                         self._send_answer(
@@ -4533,7 +4570,8 @@ class Store:
             except psycopg.errors.UniqueViolation:
                 raise StorageError("mcp_duplicate_task") from None
             if update["status"] in ("failed", "cancelled") or (
-                update["status"] == "input_required" and not call.get("elicitation")
+                update["status"] == "input_required"
+                and not (call.get("elicitation") or call.get("roots"))
             ):
                 self._stop(db, run, "mcp_task_" + update["status"], {"usage": None})
                 return

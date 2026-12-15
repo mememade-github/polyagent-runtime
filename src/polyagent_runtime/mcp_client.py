@@ -88,7 +88,34 @@ class Interaction(Record):
         }
 
 
+class Roots(Record):
+    tool: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,256}$")
+    paths: list[str] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def local(self):
+        if len(set(self.paths)) != len(self.paths) or any(
+            len(p) > 128
+            or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", p)
+            for p in self.paths
+        ):
+            raise ValueError("invalid_root")
+        return self
+
+    def listed(self, server):
+        return any(
+            item.tool == self.tool and set(self.paths) <= set(item.paths) for item in server.roots
+        )
+
+    def present(self, files):
+        return all(any(name.startswith(path + "/") for name in files) for path in self.paths)
+
+    def uris(self):
+        return [{"uri": "file:///work/" + path} for path in self.paths]
+
+
 class Server(Record):
+    roots: list[Roots] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
     elicitation: list[Interaction] = Field(
         default_factory=list, max_length=8, exclude_if=lambda v: not v
     )
@@ -118,6 +145,8 @@ class Server(Record):
                 or (self.external and url.scheme != "https")
             ):
                 raise ValueError("invalid_mcp_address")
+        if self.roots and (not self.tasks or len({r.tool for r in self.roots}) != len(self.roots)):
+            raise ValueError("invalid_roots")
         for prompt in self.elicitation:
             if not self.tasks:
                 raise ValueError("tasks_required")
@@ -205,9 +234,12 @@ class Discovery:
         self._token = credential.token
         self.deadline = monotonic() + 12
         self.input_tool = None
+        self.roots = False
 
     def capabilities(self, method):
         caps = {"extensions": {TASKS: {}}} if self.server.tasks else {}
+        if self.roots and method in ("tools/call", "tasks/get", "tasks/update"):
+            caps["roots"] = {}
         if self.input_tool and method in ("tools/call", "tasks/get", "tasks/update"):
             modes = {
                 p.request()["mode"]: {}

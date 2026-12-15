@@ -24,6 +24,7 @@ from .continuity import Continuity
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
+from .mcp_client import Roots
 from .planning import Assignment, PlanControl, PlanRevision
 from .relocation import Offer, Pair, Signed
 from .runner import Worker
@@ -137,6 +138,7 @@ class Principal(Input):
 
 
 class Start(Input):
+    mcp_roots: Roots | None = None
     mcp: str | None = Field(default=None, pattern=r"^[\w.-]{1,64}$")
     continuity: Continuity | None = None
     partial_output: bool = False
@@ -587,6 +589,7 @@ def create_app(
             browser_upload=body.browser_upload,
             desktop_name=body.desktop,
             mcp=body.mcp,
+            mcp_roots=body.mcp_roots,
             allow_questions=body.allow_questions,
             required_checks=body.required_checks,
             limits=body.limits,

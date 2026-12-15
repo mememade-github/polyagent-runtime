@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import Field
 
-from . import mcp_calls, mcp_tasks
+from . import mcp_calls, mcp_client, mcp_tasks
 from . import workspace as ws
 from .api import unique_fields
 from .executor import ExecutionError, payload
@@ -237,6 +237,17 @@ def _response(stream, event, prompt, call, request, step, state):
         and item["taskId"] == state["taskId"]
         and state["status"] == "input_required"
     )
+    if item["params"]["mode"] == "roots":
+        selected = mcp_client.Roots.model_validate(request.get("mcp_roots"))
+        _require(
+            request.get("workspace_image")
+            and selected.tool == item["tool"]
+            and selected.uris() == item["params"]["roots"] == call["roots"]
+            and call["workspace"]
+            == {"version": request["input_revision"], "digest": request["input_digest"]}
+        )
+    else:
+        _require(call.get("elicitation"))
     answer = _take(stream, "mcp.answer")
     decision = _take(stream, "mcp.decision")
     response = answer["response"]
@@ -246,7 +257,8 @@ def _response(stream, event, prompt, call, request, step, state):
         and answer["by"] == request["recipient"] != decision["by"]
         and binding == answer["answer_digest"] == decision["digest"]
         and decision["approve"] is True
-        and response == mcp_tasks.response(item, response["action"], response.get("content"))
+        and response
+        == mcp_tasks.response(item, response.get("action", "accept"), response.get("content"))
         and step.interaction == {"key": item["key"], "params": item["params"], "response": response}
     )
     return {"call_id": call["id"], "answer_digest": binding}
@@ -363,7 +375,7 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             mcp_tasks.verify(state, prior)
             if state["status"] == "input_required":
                 _require(
-                    call.get("elicitation") is True
+                    (call.get("elicitation") is True or call.get("roots"))
                     and request.get("allow_questions")
                     and step.interaction
                 )

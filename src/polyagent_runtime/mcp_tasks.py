@@ -98,11 +98,15 @@ def progress(result, prior=None):
 
 def prompt(requests, server, call):
     """Admit one input round for the approved tool. Never forward server prose on a mismatch."""
-    _require(call.get("elicitation") and isinstance(requests, dict) and len(requests) == 1)
+    _require(isinstance(requests, dict) and len(requests) == 1)
     key, request = next(iter(requests.items()))
     _require(re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", key))
+    if request in ({"method": "roots/list"}, {"method": "roots/list", "params": {}}):
+        _require(call.get("roots"))
+        return {"key": key, "params": {"mode": "roots", "roots": call["roots"]}}
     _require(
-        isinstance(request, dict)
+        call.get("elicitation")
+        and isinstance(request, dict)
         and set(request) == {"method", "params"}
         and request["method"] == "elicitation/create"
     )
@@ -121,6 +125,9 @@ def prompt(requests, server, call):
 def response(prompt, action, content):
     _require(action in ("accept", "decline", "cancel"))
     params = prompt["params"]
+    if params["mode"] == "roots":
+        _require(content is None and action == "accept")
+        return {"roots": params["roots"]}
     if action != "accept" or params["mode"] == "url":
         _require(content is None)
         return {"action": action}

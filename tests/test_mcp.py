@@ -21,8 +21,9 @@ from test_authorization import (
 from polyagent_runtime import evaluation, mcp_calls
 from polyagent_runtime import mcp_client as mcp
 from polyagent_runtime.authorization import Rules
+from polyagent_runtime.executor import Executor
 from polyagent_runtime.runner import Worker
-from polyagent_runtime.storage import StorageError, Store
+from polyagent_runtime.storage import StorageError, Store, _publish
 
 
 @pytest.fixture
@@ -68,6 +69,8 @@ def peer(tmp_path, monkeypatch):
             capabilities = {"extensions": {mcp.TASKS: {}}} if p.server.get("tasks") else {}
             if getattr(p, "allow", False) and method in ("tools/call", "tasks/get", "tasks/update"):
                 capabilities["elicitation"] = {"form": {}, "url": {}}
+            if getattr(p, "roots", False) and method in ("tools/call", "tasks/get", "tasks/update"):
+                capabilities["roots"] = {}
             assert meta[mcp.PREFIX + "clientCapabilities"] == capabilities
             info = {"name": "sample", "version": "2" if p.failure == "version" else "1"}
             result = {"_meta": {mcp.PREFIX + "serverInfo": info}, "resultType": "complete"}
@@ -308,6 +311,13 @@ def connected(peer, instance, request):  # noqa: F811
                     "url": "https://127.0.0.1/confirm",
                 },
             ]
+        if request.param == "roots":
+            peer.answers = []
+            peer.server["roots"] = [{"tool": "lookup", "paths": ["docs", "src/lib"]}]
+            config["workspace"] = "default"
+            executor = Executor("sha256:" + "a" * 64, 991)
+            store = Store(store.dsn, workspace_image=executor.image)
+            worker = Worker(store, worker.gateway, "agent", executor=executor)
         peer.record["identity"] = mcp.Server.model_validate(peer.server).identity("project")
         peer.path.write_text(json.dumps({"project": peer.record}))
     config["classes"]["default"]["mcp"] = ["project"]
@@ -823,3 +833,103 @@ def test_reviewed_input_only(peer):
         with pytest.raises(ValueError):
             register({"tool": "lookup", "message": "Review this item", "url": url})
     assert not peer.events
+
+
+@pytest.mark.parametrize("connected", ["roots"], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    ["allow", "revoke", "unselected", "wrong_tool", "argument", "decline", "changed_revision"],
+)
+def test_mcp_roots(connected, case):
+    store, fake, worker, peer = connected
+    peer.roots = case != "unselected"
+    files = {
+        "docs/intro.txt": "untouched",
+        "src/lib/page.txt": "workspace-payload",
+        "private/unused.txt": "other",
+    }
+    selected = mcp.Roots(tool="lookup", paths=["src/lib"])
+
+    def enqueue(roots):
+        return store.enqueue(
+            OWNER,
+            None,
+            "start",
+            "directories",
+            "agent",
+            workspace=True,
+            initial_files=files,
+            recipient="sender",
+            mcp="project",
+            allow_questions=True,
+            mcp_roots=roots,
+        )
+
+    for invalid in ("../outside", "/tmp", "docs/../src", "src//lib", ".git", "src/lib/"):
+        with pytest.raises(ValueError):
+            mcp.Roots(tool="lookup", paths=[invalid])
+    with pytest.raises(StorageError, match="policy_tool"):
+        enqueue(mcp.Roots(tool="lookup", paths=["private"]))
+    with pytest.raises(StorageError, match="policy_tool"):
+        enqueue(mcp.Roots(tool="other", paths=["docs"]))
+    files.pop("src/lib/page.txt")
+    with pytest.raises(StorageError, match="invalid_root"):
+        enqueue(selected)
+    files["src/lib/page.txt"] = "workspace-payload"
+    assert not peer.events
+    run = enqueue(selected if peer.roots else None)
+    fake.replies = [call(), text("done", usage={"total_tokens": 5})]
+    assert worker.once()
+    proposal = store.get_run(OWNER, run)["approval"]
+    assert proposal
+    uris = [{"uri": "file:///work/src/lib"}]
+    assert proposal["call"].get("roots") == (uris if peer.roots else None)
+    decide(store, run)
+    assert worker.once()
+    pending = {"status": "input_required", "inputRequests": {"dirs": {"method": "roots/list"}}}
+    if case == "argument":
+        pending["inputRequests"]["dirs"]["params"] = {"path": "private"}
+    if case == "wrong_tool":
+        pending["inputRequests"]["dirs"]["method"] = "sampling/createMessage"
+    peer.updates = [pending, pending, completed()]
+    due(store, run)
+    assert worker.once()
+    view = store.get_run(OWNER, run)
+    if case in ("unselected", "argument", "wrong_tool"):
+        assert view["status"] == "failed" and not peer.answers and len(fake.requests) == 1
+        return
+    assert view["status"] == "awaiting_mcp_input"
+    prompt = view["mcp_input"]["prompt"]
+    assert prompt["params"] == {"mode": "roots", "roots": uris}
+    body = {"digest": prompt["prompt_digest"], "action": "accept"}
+    with pytest.raises(StorageError):
+        store.mcp_input(OWNER, run, "sender", {**body, "content": {"path": "private"}})
+    store.mcp_input(OWNER, run, "sender", body)
+    answer = store.get_run(OWNER, run)["mcp_input"]["answer"]
+    assert answer["response"] == {"roots": uris} and not peer.answers
+    store.mcp_input(
+        OWNER, run, "review", {"digest": answer["answer_digest"], "approve": case != "decline"}
+    )
+    if case == "revoke":
+        store.install_policy(rules(fake.url), 1)
+    if case == "changed_revision":
+        # Fault injection after review. A newer snapshot may use the same path.
+        with store._transaction("worker", OWNER) as db:
+            _publish(db, OWNER, view["session_id"], {**files, "src/lib/page.txt": "replaced"}, 1)
+    due(store, run)
+    assert worker.once()
+    if case != "allow":
+        assert store.get_run(OWNER, run)["status"] == (
+            "cancelled" if case == "decline" else "failed"
+        )
+        assert not peer.answers and len(fake.requests) == 1
+        return
+    assert peer.answers == [{"dirs": {"roots": uris}}] and len(peer.writes) == 1
+    due(store, run)
+    assert Worker(store, worker.gateway, "agent", executor=worker.executor).once()
+    assert store.get_run(OWNER, run)["status"] == "succeeded"
+    assert "file:///work/" not in str(fake.requests)
+    compare_history(
+        store.events(OWNER, run),
+        {"key": "dirs", "params": prompt["params"], "response": answer["response"]},
+    )
