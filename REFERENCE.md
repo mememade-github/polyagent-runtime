@@ -39,6 +39,15 @@ The command creates missing objects and can run again against the same schema. I
 | `serve --external-worker` | `polyagent_api`, `polyagent_approver` |
 | `work`, `once` | `polyagent_worker` |
 
+### Restoring a database dump
+
+Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc`. Record the application revision, database owner, service role memberships and backup time separately. A database dump omits cluster roles. Rehearse recovery on a separate, empty cluster of the same PostgreSQL version before relying on the backup.
+
+1. Provision the original owner and service logins. Create the three roles above with `NOLOGIN NOSUPERUSER NOBYPASSRLS` as defined in [schema.sql](src/polyagent_runtime/schema.sql). Restore the required memberships. Missing roles can prevent the row policies from loading.
+2. Restore into an empty database with `pg_restore --exit-on-error` using an account able to restore ownership and grants. Leave the application stopped if any step fails. Start from a fresh target for another attempt.
+3. Using the matching application revision and service logins, check readiness and compare run status, decisions, events, document versions and receipts with the backup point. In a disposable rehearsal use synthetic runs, including a rejected request and an unexpired pending approval. Resume the latter and check for one receipt and the expected document version.
+4. Account for work after the backup point before resuming workers. A restored database alone cannot establish what happened after that point.
+
 ### Identities and startup
 
 The local adapter reads a JSON array at startup. Each identity has a unique ASCII bearer token of 32–256 characters, a tenant, a user, a required `id` and an optional boolean `approve` flag. Use a distinct ID for each credential of the same tenant and user. The server rejects missing or duplicate IDs within that scope and IDs equal to configured tokens. Tenant, user and `id` take 1–64 letters, digits, underscores, dots or hyphens. An approval-enabled identity can decide requests in its own tenant and user scope, and the decision event records its `id`, never the token. This example lets one synthetic user approve a read. It implements neither production SSO nor independent approval by another person.
