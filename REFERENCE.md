@@ -166,7 +166,7 @@ Stop old services before using this feature. An older worker does not understand
 
 3. Set `max_tool_calls` to the total number of required checks and reads, from 1 to 8. The submitting credential is the assignee and receives the outcome. Only those operations are eligible. Each still needs its own approval. Questions, interactive commands and edits are unavailable in an assigned verification run. You can pause, resume or cancel the run as usual.
 4. A successful run leaves the task `awaiting_review`. Inspect its request, approvals, observed results, checks and final answer via the task's `run_id`. Compare them with the operator criterion. To record acceptance, send `{"digest":"<result_digest>","accept":true}` with an approval-enabled credential to `POST /runs/{task_run_id}/review`. Use `false` to reject. Only an exact retry by the original reviewer repeats the response. A result [receipt](#results-inbox) still names the earlier terminal event.
-5. Recheck the plan before starting the next task. Failed, cancelled and rejected tasks block their dependents. Use a new planning request to change the plan or restart failed work. Inspect prior effects before deciding what to include. A new draft does not import old decisions or run any work automatically. Each run has its own limits.
+5. Recheck the plan before starting the next task. Failed, cancelled and rejected tasks block their dependents. Use a new planning request to change the plan or restart failed work. Inspect prior effects before deciding what to include. A new draft does not import old decisions or run any work automatically. Check both the remaining [plan allowance](#request-limits) and the task's own limits.
 
 ### Answer a question
 
@@ -210,6 +210,12 @@ For each new HTTP submission the configured credential ID identifies the receivi
 4. On a lost response check `delivery.receipt` in `GET /runs/{id}` or repeat the exact confirmation. A different destination returns 403, another owner gets 404 and a mismatched event returns 409. For a retired recipient the outcome remains unconfirmed. This inbox uses client polling and supplies no push notification or external forwarding.
 
 ### Request limits
+
+An assigned task draws on two allowances. The planning request sets a shared ceiling for generating the draft and running all tasks in that draft. A task can set a lower ceiling for its own work. Its deadline cannot exceed the planning deadline, even while queued before its first claim. Time spent reviewing the plan counts. A new planning request has its own budget. This feature does not enforce an account or organization quota.
+
+Before upgrading, stop all old processes and [migrate](#persistent-database). Existing task attempts count toward the plan. The migration caps active deadlines at the planning deadline. An open review with insufficient follow-up capacity fails in the same transaction. Earlier approval expiries follow ordinary expiry handling. Terminal outcomes stay intact. Inspect remaining allowances before resuming old work.
+
+Read `budget` on the plan's tasks endpoint or `plan_budget` on a task run. Check both `remaining` and `deadline`. A dependency status of `ready` only says that the prerequisites are satisfied. The worker checks capacity before dispatch. A task's own `limits` and `model_usage` cover just that task. Pause checkpoints record both views as of the pause. Count the shared total once.
 
 A run accepts an optional `limits` object. The service defaults below also set the maximum values for this single-host release. Use positive integers. Any omitted field takes its default. The same request key requires the same effective limits.
 

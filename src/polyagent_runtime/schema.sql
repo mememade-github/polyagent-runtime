@@ -301,6 +301,16 @@ END $$;
 
 -- Start the clock at first claim. Neither a review nor reclaim resets it.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS deadline timestamptz;
+-- A verification task shares the original planning allowance. Retain even
+-- failed attempts and cap the deadline of existing active assignments.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS plan_id text REFERENCES runs(id);
+UPDATE runs child SET plan_id=parent.id,
+    deadline=CASE WHEN child.status IN ('queued','running','awaiting_approval')
+        THEN least(child.deadline,parent.deadline) ELSE child.deadline END
+    FROM events q JOIN runs parent ON parent.id=q.data->'task'->>'plan_id'
+    WHERE q.run_id=child.id AND q.kind='run.queued' AND q.data ? 'task'
+      AND child.plan_id IS NULL AND child.session_id=parent.session_id;
+CREATE INDEX IF NOT EXISTS plan_members ON runs(plan_id) WHERE plan_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS waiting_run_deadlines ON runs (mode, deadline)
     WHERE status='awaiting_approval';
 

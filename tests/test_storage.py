@@ -1214,3 +1214,168 @@ def test_concurrent_assignment_and_repeat_tool_cannot_duplicate_effect(store, ow
         store.revise(owner, a["id"], a["digest"], {"path": PATH, "version": 1}, "editor")
     store.cancel(owner, rid)
     assert len([e for e in store.events(owner, rid) if e["kind"] == "tool.completed"]) == 1
+
+
+def _metered_plan(store, owner, limits, tokens):
+    store.put_memory(owner, PATH, "value", 0)
+    sid = store.create_session(owner)
+    plan = store.enqueue(owner, sid, "plan", "plan", "agent", planning=True, limits=limits)
+    g = store.claim("planner", 60, "agent")["generation"]
+    attempt = store.reserve(plan, g)
+    store.dispatch(plan, g, attempt)
+    if tokens != "pending":
+        store.settle(plan, g, attempt, tokens)
+    tasks = [
+        {"id": label, "goal": "Read", "success": "Verify", "after": []} for label in ("a", "b")
+    ]
+    store.finish(plan, g, json.dumps({"tasks": tasks}), None if tokens == "pending" else tokens)
+    digest = store.get_run(owner, plan)["draft"]["digest"]
+
+    def start(label, per_run=None):
+        return store.enqueue(
+            owner,
+            sid,
+            label,
+            "inspect",
+            "agent",
+            recipient="op",
+            limits=per_run or Limits(),
+            task=Assignment(plan_id=plan, id=label, digest=digest, criterion="Verify"),
+            required_reads=[{"path": PATH, "version": 1}],
+        )
+
+    return plan, start
+
+
+@pytest.mark.parametrize("tokens", ["pending", None, 10])
+def test_plan_reservations_include_lost_and_unreported_requests(store, owner, tokens):
+    plan, start = _metered_plan(store, owner, Limits(tokens=8202), tokens)
+    run = start("a")
+    g = store.claim("agent", 60, "agent")["generation"]
+    if tokens == 10:
+        assert store.reserve(run, g) == 1
+        assert store.tasks(owner, plan)["budget"]["remaining"]["tokens"] == 0
+        store.dispatch(run, g, 1)
+        store.settle(run, g, 1, 8192)
+        assert store.get_run(owner, run)["plan_budget"]["model_usage"]["reported_tokens"] == 8202
+        with pytest.raises(StorageError, match="token_limit"):
+            store.request_approval(run, g, CALL, 60)
+    else:
+        with pytest.raises(StorageError, match="token_limit"):
+            store.reserve(run, g)
+        assert store.get_run(owner, run)["model_usage"]["requests"] == 0
+        if tokens == "pending":
+            store.settle(plan, 1, 1, 10)
+            with pytest.raises(StorageError, match="conflict"):
+                store.settle(plan, 1, 1, 10)
+            assert store.tasks(owner, plan)["budget"]["remaining"]["tokens"] == 8192
+            assert store.get_run(owner, run)["status"] == "failed"
+    assert store.get_run(owner, run)["error"] == "token_limit"
+    limit, terminal = store.events(owner, run)[-2:]
+    assert limit["kind"] == "limit.exceeded" and terminal["kind"] == "run.failed"
+    assert limit["data"]["plan_budget"]["plan_id"] == plan
+
+
+def test_plan_cancellation_and_pause_do_not_refresh_requests(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(requests=2), 8)
+    first = start("a")
+    g = store.claim("first", 60, "agent")["generation"]
+    store.reserve(first, g)
+    store.cancel(owner, first)
+    second = start("b")
+    pause = uuid4().hex
+    assert store.pause(owner, second, pause, "op") == "paused"
+    assert (
+        store.get_run(owner, second)["pause"]["checkpoint"]["plan_budget"]["remaining"]["requests"]
+        == 0
+    )
+    store.resume(owner, second, pause, "op")
+    g = store.claim("next", 60, "agent")["generation"]
+    with pytest.raises(StorageError, match="request_limit"):
+        store.reserve(second, g)
+    assert store.tasks(owner, plan)["budget"]["model_usage"]["requests"] == 2
+    assert store.get_run(owner, second)["model_usage"]["requests"] == 0
+
+
+def test_waiting_task_expires_with_plan_before_first_claim(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(seconds=2), 2)
+    child = start("a")
+    assert store.get_run(owner, plan)["deadline"] == store.get_run(owner, child)["deadline"]
+    time.sleep(2.05)
+    assert store.expire_one("clock", "agent")
+    assert store.get_run(owner, child)["error"] == "time_limit"
+    assert not store.claim("late", 60, "agent")
+
+
+@pytest.mark.parametrize("late", [8192, 8193])
+def test_late_plan_settlement_rechecks_waiting_task_before_approval(store, owner, late):
+    plan, start = _metered_plan(store, owner, Limits(tokens=16419), "pending")
+    run = start("a")
+    g = store.claim("agent", 60, "agent")["generation"]
+    ordinal = store.reserve(run, g)
+    store.dispatch(run, g, ordinal)
+    store.settle(run, g, ordinal, 35)
+    store.request_approval(run, g, CALL, 60, usage=35)
+    a = store.get_run(owner, run)["approval"]
+    store.settle(plan, 1, 1, late)
+    if late == 8192:
+        store.decide(owner, a["id"], a["digest"], True, "op")
+        assert store.get_run(owner, run)["status"] == "queued"
+    else:
+        assert store.get_run(owner, run)["error"] == "token_limit"
+        with pytest.raises(StorageError, match="conflict"):
+            store.decide(owner, a["id"], a["digest"], True, "op")
+        assert "approval.granted" not in [e["kind"] for e in store.events(owner, run)]
+
+
+def test_shorter_child_deadline_does_not_shorten_root(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(seconds=60), 1)
+    first = start("a", Limits(seconds=2))
+    root = store.get_run(owner, plan)["deadline"]
+    assert store.get_run(owner, first)["deadline"] == root
+    store.claim("first", 60, "agent")
+    assert store.get_run(owner, first)["deadline"] < root
+    store.cancel(owner, first)
+    second = start("b")
+    store.claim("second", 60, "agent")
+    assert store.get_run(owner, second)["deadline"] == root
+
+
+@pytest.mark.parametrize("operation", ["dispatch", "finish", "approve"])
+def test_plan_expiry_fences_started_tasks(store, owner, operation):
+    plan, start = _metered_plan(store, owner, Limits(seconds=2), 1)
+    run = start("a")
+    g = store.claim("a", 60, "agent")["generation"]
+    assert store.get_run(owner, run)["deadline"] == store.get_run(owner, plan)["deadline"]
+    ordinal = store.reserve(run, g)
+    if operation != "dispatch":
+        store.dispatch(run, g, ordinal)
+        store.settle(run, g, ordinal, 9)
+        store.request_approval(run, g, CALL, 60)
+        a = store.get_run(owner, run)["approval"]
+        if operation == "finish":
+            store.decide(owner, a["id"], a["digest"], True, "op")
+            g = store.claim("b", 60, "agent")["generation"]
+            store.execute_read(run, g, CALL)
+    time.sleep(2.05)
+    with pytest.raises(StorageError, match="time_limit"):
+        if operation == "dispatch":
+            store.dispatch(run, g, ordinal)
+        elif operation == "approve":
+            store.decide(owner, a["id"], a["digest"], True, "op")
+        else:
+            store.finish(run, g, "late", 1)
+    assert store.get_run(owner, run)["error"] == "time_limit"
+    assert store.tasks(owner, plan)["tasks"]["a"]["status"] == "failed"
+    kinds = [e["kind"] for e in store.events(owner, run)]
+    assert kinds[-2:] == ["limit.exceeded", "run.failed"]
+    if operation == "approve":
+        assert "approval.granted" not in kinds
+    if operation == "dispatch":
+        with store._transaction("api", owner) as db:
+            assert (
+                db.execute(
+                    "SELECT dispatch_at FROM model_attempts WHERE run_id=%s", (run,)
+                ).fetchone()["dispatch_at"]
+                is None
+            )

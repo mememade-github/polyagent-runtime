@@ -382,14 +382,15 @@ def _limits(db, run):
     return Limits(**_event(db, run, "run.queued").get("limits", {}))
 
 
-def _meter(db, run):
+def _meter(db, run, *, shared=False):
     row = db.execute(
         """SELECT count(*) AS requests, sum(tokens) AS reported_tokens,
               count(*) FILTER (WHERE finished_at IS NULL) AS pending,
               count(*) FILTER (WHERE finished_at IS NOT NULL AND tokens IS NULL) AS unreported,
               coalesce(sum(reserved) FILTER (WHERE tokens IS NULL),0) AS reserved_tokens
-           FROM model_attempts WHERE run_id=%s""",
-        (run["id"],),
+           FROM model_attempts WHERE run_id=%s OR
+               (%s AND run_id IN (SELECT id FROM runs WHERE plan_id=%s))""",
+        (run["id"], shared, run["id"]),
     ).fetchone()
     if row["reported_tokens"] is not None:
         row["reported_tokens"] = int(row["reported_tokens"])
@@ -405,12 +406,43 @@ def _time_remaining(db, run):
     )
 
 
-def _capacity(db, run, *, additional=1):
-    used = _meter(db, run)
-    limits = _limits(db, run)
+def _budget(db, plan_id):
+    plan = db.execute("SELECT id,deadline FROM runs WHERE id=%s", (plan_id,)).fetchone()
+    _require(plan and plan["deadline"], "conflict")
+    limits = _limits(db, plan)
+    usage = _meter(db, plan, shared=True)
+    return {
+        "plan_id": plan_id,
+        "limits": limits.model_dump(),
+        "deadline": plan["deadline"].isoformat(),
+        "model_usage": usage,
+        "remaining": {
+            "requests": max(0, limits.requests - usage["requests"]),
+            "tokens": max(
+                0, limits.tokens - (usage["reported_tokens"] or 0) - usage["reserved_tokens"]
+            ),
+        },
+    }
+
+
+def _check_capacity(used, limits, additional):
     _require(used["requests"] + additional <= limits.requests, "request_limit")
     allocated = (used["reported_tokens"] or 0) + used["reserved_tokens"]
     _require(allocated + additional * REQUEST_TOKENS <= limits.tokens, "token_limit")
+
+
+def _capacity(db, run, *, additional=1):
+    # Serialize a shared reservation with every sibling and late settlement.
+    # The run lock is already held. The second query sees the preceding commit.
+    if run["plan_id"]:
+        plan = _run(db, run["plan_id"])
+        _require(
+            plan["status"] == "succeeded" and plan["session_id"] == run["session_id"], "conflict"
+        )
+        _require(_time_remaining(db, plan), "time_limit")
+        _check_capacity(_meter(db, plan, shared=True), _limits(db, plan), additional)
+    used = _meter(db, run)
+    _check_capacity(used, _limits(db, run), additional)
     return used["requests"] + additional
 
 
@@ -538,6 +570,7 @@ def _tasks(db, session_id, plan_id):
             item["status"] = "blocked" if stale or missing else "ready"
     return {
         "plan_id": plan_id,
+        "budget": _budget(db, plan_id),
         "digest": draft["digest"],
         "inactive": stale,
         "workspace_image": source.get("workspace_image"),
@@ -554,9 +587,19 @@ class Store:
         self.workspace_image = workspace_image
 
     def migrate(self) -> None:
-        with psycopg.connect(self.dsn) as db:
+        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
             db.execute("SELECT pg_advisory_xact_lock(hashtext('polyagent.schema'))")
             db.execute(files(__package__).joinpath("schema.sql").read_text(encoding="utf-8"))
+            # A pre-upgrade proposal checked only its individual allowance.
+            # Bind each owner before reading any request or writing its events.
+            db.execute("SET LOCAL ROLE polyagent_worker")
+            db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
+            for pending in db.execute(
+                """SELECT * FROM runs WHERE plan_id IS NOT NULL
+                   AND status='awaiting_approval' FOR UPDATE"""
+            ).fetchall():
+                _scope(db, (pending["tenant_id"], pending["user_id"]))
+                self._recheck_wait(db, pending)
 
     @contextmanager
     def _transaction(self, role, owner=None):
@@ -590,6 +633,7 @@ class Store:
                           AND to_regclass('polyagent.command_handoff') IS NOT NULL
                           AND to_regclass('polyagent.plan_task') IS NOT NULL
                           AND to_regclass('polyagent.task_review') IS NOT NULL
+                          AND to_regclass('polyagent.plan_members') IS NOT NULL
                           AND (current_user='polyagent_api' OR
                                has_column_privilege('runs','background_approval','UPDATE'))
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
@@ -1010,9 +1054,19 @@ class Store:
                 ).fetchone()
                 _require(not previous, "guest_cleanup_pending")
             run = db.execute(
-                """INSERT INTO runs(session_id, tenant_id, user_id, request_key, request_digest, mode, workspace_image)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
-                (session_id, *owner, key, digest, mode, request.get("workspace_image")),
+                """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
+                   workspace_image,plan_id,deadline)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                (
+                    session_id,
+                    *owner,
+                    key,
+                    digest,
+                    mode,
+                    request.get("workspace_image"),
+                    task.plan_id if task else None,
+                    board["budget"]["deadline"] if task else None,
+                ),
             ).fetchone()
             self._append(db, run, "run.queued", request)
             return run["id"]
@@ -1097,6 +1151,7 @@ class Store:
                 "limits": _limits(db, run).model_dump(),
                 "deadline": run["deadline"] and run["deadline"].isoformat(),
                 "model_usage": _meter(db, run),
+                **({"plan_budget": _budget(db, run["plan_id"])} if run["plan_id"] else {}),
                 "approval": approval,
                 "question": question,
             }
@@ -1273,6 +1328,7 @@ class Store:
             },
             "deadline": run["deadline"] and run["deadline"].isoformat(),
             "deferred": _event(db, run, "answer.deferred") is not None,
+            **({"plan_budget": _budget(db, run["plan_id"])} if run["plan_id"] else {}),
         }
         self._append(db, run, "run.paused", checkpoint)
 
@@ -1361,7 +1417,7 @@ class Store:
                    (status='awaiting_approval' AND (approval_until <= statement_timestamp()
                       OR deadline <= statement_timestamp()))
                    OR (status='queued' AND deadline <= statement_timestamp()
-                       AND (background_approval IS NOT NULL OR EXISTS (
+                       AND (background_approval IS NOT NULL OR plan_id IS NOT NULL OR EXISTS (
                            SELECT FROM pauses p WHERE p.run_id=runs.id AND
                            p.confirmed_at IS NOT NULL AND p.resumed_at IS NULL))))
                    ORDER BY least(approval_until, deadline) FOR UPDATE SKIP LOCKED LIMIT 1""",
@@ -1430,9 +1486,10 @@ class Store:
             _require(request and _digest(request) == run["request_digest"], "conflict")
             _require(request["mode"] == run["mode"], "conflict")
             _require(request.get("workspace_image") == run["workspace_image"], "conflict")
-            if run["deadline"] is None:
+            _require(request.get("task", {}).get("plan_id") == run["plan_id"], "conflict")
+            if run["deadline"] is None or run["generation"] == 1:
                 db.execute(
-                    """UPDATE runs SET deadline=clock_timestamp()+%s * interval '1 second'
+                    """UPDATE runs SET deadline=least(deadline,clock_timestamp()+%s * interval '1 second')
                        WHERE id=%s""",
                     (_limits(db, run).seconds, run["id"]),
                 )
@@ -1566,8 +1623,24 @@ class Store:
         """A delayed report may settle its own reservation, never advance the run."""
         _usage(tokens, False)
         with self._transaction("worker") as db:
+            # Only a report above the reserved amount can reduce a different
+            # task's headroom. Lock the session's active child before its plan,
+            # in the same order as a proposal or dispatch.
+            affected = None
+            if tokens is not None and tokens > REQUEST_TOKENS:
+                affected = db.execute(
+                    """SELECT child.* FROM runs child JOIN runs source
+                        ON child.plan_id=coalesce(source.plan_id,source.id)
+                       AND child.session_id=source.session_id
+                       WHERE source.id=%s AND child.id<>source.id
+                       AND child.status IN ('queued','running','awaiting_approval')
+                       FOR UPDATE OF child""",
+                    (run_id,),
+                ).fetchone()
             run = _run(db, run_id)
             _scope(db, (run["tenant_id"], run["user_id"]))
+            if run["plan_id"]:
+                _run(db, run["plan_id"])
             changed = db.execute(
                 """UPDATE model_attempts SET tokens=%s, finished_at=clock_timestamp()
                    WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NOT NULL AND finished_at IS NULL""",
@@ -1577,13 +1650,26 @@ class Store:
             # No new reservation can be made while awaiting approval. A late
             # report is the only change to the headroom checked at proposal.
             # Serialize it with the decision without giving approvers ledger access.
-            if run["status"] == "awaiting_approval" and run["mode"] == "agent":
-                try:
-                    _capacity(db, run)
-                except StorageError as exc:
-                    if str(exc) not in LIMIT_ERRORS:
-                        raise
-                    self._stop(db, {**run, "worker": "model-accounting"}, str(exc), {"usage": None})
+            for pending in (run, affected):
+                if (
+                    not pending
+                    or pending["status"] != "awaiting_approval"
+                    or pending["mode"] != "agent"
+                ):
+                    continue
+                self._recheck_wait(db, pending)
+
+    def _recheck_wait(self, db, pending):
+        # An earlier approval expiry is handled by the ordinary expiry flow.
+        if pending["approval_until"] < pending["deadline"] and _expired(db, _approval(db, pending)):
+            return
+        try:
+            _require(_time_remaining(db, pending), "time_limit")
+            _capacity(db, pending)
+        except StorageError as exc:
+            if str(exc) not in LIMIT_ERRORS:
+                raise
+            self._stop(db, {**pending, "worker": "model-accounting"}, str(exc), {"usage": None})
 
     def _workspace_target(self, db, run, call):
         _require(
@@ -2695,6 +2781,9 @@ class Store:
 
     def _stop(self, db, run, error, tokens):
         if error in LIMIT_ERRORS:
-            self._append(db, run, "limit.exceeded", {"error": error, **_meter(db, run)})
+            data = {"error": error, **_meter(db, run)}
+            if run["plan_id"]:
+                data["plan_budget"] = _budget(db, run["plan_id"])
+            self._append(db, run, "limit.exceeded", data)
         self._append(db, run, "run.failed", {"error": error, **tokens})
         _release(db, run, "failed")
