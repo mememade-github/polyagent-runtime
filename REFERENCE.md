@@ -668,6 +668,27 @@ Set `initial` conservatively for unverified input, including pasted text. Litera
 
 Inspect `policy.model` in the run events for the policy version, actor, purpose, labels, matched deployment, exposed definitions and decision. Check `model_usage` separately for charged requests. A denied destination can mean that the proxy record was unavailable, changed or disallowed. Check the approved deployment before retrying. For the limits of enforcement see [model authorization](ARCHITECTURE.md#model-authorization).
 
+### Inspect an MCP server
+
+Use a trusted operator account on the worker host. Add a top-level `mcp` object to the [policy](#govern-model-and-tool-calls). Start with an empty entry list. For example, adapt this one registration to the actual subject, class, resource URL and issuer.
+
+```json
+{
+  "palette": {
+    "tenant":"team","user":"sam","actor":"sender","result":"ordinary",
+    "url":"https://palette/mcp","issuer":"https://identity/issuer",
+    "external":false,"name":"project-data","version":"1.0","entries":[]
+  }
+}
+```
+
+Give the submitting subject's initial class `"mcp":["palette"]` and grant the subject access to the result class for this purpose. Reserve distinct aliases outside the built-in tool names. Offline policy refuses external servers. For an internal connection use HTTPS with a single-label service name or loopback address. Use cleartext HTTP only for synthetic tests on a loopback IP. Both URLs require an explicit simple path with ASCII letters, digits, underscores, hyphens or slashes. Use a server that accepts the [stateless profile](ARCHITECTURE.md#mcp-discovery) and serves protected resource metadata for that path.
+
+1. Install the policy. With a worker login in `DATABASE_URL`, run `polyagent-runtime inspect-mcp palette --identity-only`. This returns a binding digest without contacting the server.
+2. Provision a private regular JSON file owned by the process user with mode 0600 outside the checkout. Use one object keyed by alias. In each record put the printed digest under `identity` and the separately issued bearer credential under `token`. Set `RUNTIME_MCP_CREDENTIALS` to the file path only. Keep the file out of API processes, guests and logs. Replace the credential when its binding changes.
+3. Run `polyagent-runtime inspect-mcp palette --candidates`. Review this untrusted output locally, including the input and output schemas, descriptions and annotations. For each permitted entry copy only `kind`, `name` and `sha256` to `entries`. A resource uses its exact URI. Never grant authority based on a server's safety claim.
+4. Install the new version and run `polyagent-runtime inspect-mcp palette`. The command lists only the matching pins. A missing or changed definition fails the pass. Investigate any failure before changing pins. Each pass accepts at most 128 definitions across up to eight pages per kind and 256 KiB per JSON response. Register up to 64 entries per alias.
+
 ### Govern access and transfer
 
 When a [policy is installed](#govern-model-and-tool-calls), register every credential, including viewers, as a subject under its own tenant and user. Assign each credential a stable ID and an initial class it may use. The API still requires its own approval, revision or viewer flag. Set the policy's `approve` flag as well for positive grants, revisions, reviews, task assignment, interactive control and form submissions. An owner can have credentials with different clearances. A page containing inaccessible jobs or inbox entries can be denied as a whole.

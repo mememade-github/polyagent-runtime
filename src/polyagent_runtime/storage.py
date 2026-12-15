@@ -23,6 +23,7 @@ from . import (
     continuity,
     desktop,
     guidance,
+    mcp_client,
     retrieval,
     uploads,
 )
@@ -1183,6 +1184,29 @@ class Store:
                 (version + 1, Jsonb(rules.model_dump())),
             )
             return version + 1
+
+    def inspect_mcp(self, alias, *, identity_only=False, candidates=False):
+        with self._transaction("worker") as db:
+            version, rules = authorization.current(db)
+            _require(rules and alias in rules.mcp, "unknown_server")
+            server = rules.mcp[alias]
+        result = {"version": version, "server": alias, "identity": server.identity(alias)}
+        if identity_only:
+            return result
+
+        def authorize():
+            with self._transaction("worker") as db:
+                current, _ = authorization.current(db)
+                if current != version:
+                    raise mcp_client.Unavailable("mcp_policy_changed")
+
+        discovery = mcp_client.Discovery(
+            alias, server, mcp_client.credential(alias), rules.network, authorize
+        )
+        result["candidates" if candidates else "registered"] = discovery.review(
+            candidates=candidates
+        )
+        return result
 
     def migrate(self) -> None:
         with psycopg.connect(self.dsn, row_factory=dict_row) as db:

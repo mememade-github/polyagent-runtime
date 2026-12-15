@@ -15,7 +15,7 @@ import psycopg
 import uvicorn
 from pydantic import TypeAdapter
 
-from . import channels
+from . import channels, mcp_client
 from .api import Principal, Submission, create_app, unique_fields
 from .authorization import Rules
 from .desktop import Device
@@ -78,6 +78,11 @@ def main():
     commands.add_parser("migrate")
     commands.add_parser("tick", help="Admit due service schedules and report missed occurrences")
     commands.add_parser("inspect-deployment")
+    inspect = commands.add_parser("inspect-mcp", help="Check a registered server for the operator")
+    inspect.add_argument("alias")
+    selection = inspect.add_mutually_exclusive_group()
+    selection.add_argument("--identity-only", action="store_true")
+    selection.add_argument("--candidates", action="store_true")
     policy = commands.add_parser("install-policy")
     policy.add_argument("file", type=Path)
     policy.add_argument("--if-version", type=int, required=True)
@@ -455,6 +460,15 @@ def main():
             if report["errors"]:
                 raise SystemExit(1)
             return
+        if args.action == "inspect-mcp":
+            print(
+                json.dumps(
+                    store.inspect_mcp(
+                        args.alias, identity_only=args.identity_only, candidates=args.candidates
+                    )
+                )
+            )
+            return
         if args.action == "install-policy":
             try:
                 rules = Rules.model_validate(
@@ -527,6 +541,8 @@ def main():
             uvicorn.run(app, host=args.host, port=args.port, access_log=False)
         finally:
             tracing.shutdown()
+    except mcp_client.Unavailable as exc:
+        raise SystemExit(str(exc)) from None
     except (ValueError, StorageError, psycopg.Error) as exc:
         # Pydantic and database exception text can contain credentials.
         raise SystemExit(f"Runtime setup or command failed ({type(exc).__name__})") from None

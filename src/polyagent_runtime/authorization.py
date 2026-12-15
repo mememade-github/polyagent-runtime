@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import desktop, guidance
+from . import desktop, guidance, mcp_client
 from . import workspace as ws
 from .gateway import _endpoint, _service_url
 
@@ -52,6 +52,7 @@ class Subject(Record):
 
 
 class Class(Record):
+    mcp: list[Name] = Field(default_factory=list, exclude_if=lambda v: not v)
     delivery: list[
         Literal[
             "share",
@@ -95,6 +96,7 @@ class Source(Record):
 
 
 class Rules(Record):
+    mcp: dict[Name, mcp_client.Server] = Field(default_factory=dict, exclude_if=lambda v: not v)
     catalog: dict[str, Source] = Field(default_factory=dict, exclude_if=lambda value: not value)
     frames: dict[Literal["image", "screen", "audio", "caption"], Name] = Field(
         default_factory=dict, exclude_if=lambda value: not value
@@ -178,13 +180,34 @@ class Rules(Record):
                 or (self.network == "offline" and target.external)
             ):
                 raise ValueError("invalid_destination")
+        for alias, server in self.mcp.items():
+            subject = self.subject((server.tenant, server.user), server.actor)
+            if (
+                alias in TOOLS
+                or (self.network == "offline" and server.external)
+                or not subject
+                or not self.permits_mcp(subject, {subject.initial}, alias)
+            ):
+                raise ValueError("invalid_mcp_registration")
         for item in self.classes.values():
             if (
-                not set(item.targets) <= self.targets.keys()
+                not set(item.mcp) <= self.mcp.keys()
+                or not set(item.targets) <= self.targets.keys()
                 or not set(item.tools) <= self.results.keys()
             ):
                 raise ValueError("unknown_permission")
         return self
+
+    def permits_mcp(self, subject, labels, alias):
+        server = self.mcp.get(alias)
+        return bool(
+            subject
+            and server
+            and (subject.tenant, subject.user, subject.id)
+            == (server.tenant, server.user, server.actor)
+            and self.eligible(subject, labels | {server.result})
+            and all(alias in self.classes[label].mcp for label in labels)
+        )
 
     def document_labels(self, path):
         labels = {self.documents.get(path, "!unknown")}

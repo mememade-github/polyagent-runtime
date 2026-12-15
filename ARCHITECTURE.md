@@ -252,6 +252,12 @@ A document contributes both the result class and the registered path class. A re
 
 On governed requests the worker reads the single static deployment from the trusted proxy, checks the approved tuple and sends the deployment ID. The worker also requires the response to identify the same deployment and upstream and report zero retries and fallbacks. A mismatch ends the attempt before any answer or proposal is accepted. Reported usage still counts. The response check cannot retract data already sent. The proxy, its private upstream network, logging, callbacks and the provider remain trusted. A service substituted behind the same address and profile requires independent infrastructure controls. A policy declaration cannot establish physical isolation. Keep data synthetic. A client that can read raw events or files can copy them, and trace recipients require separate permission.
 
+### MCP discovery
+
+The [operator command](REFERENCE.md#inspect-an-mcp-server) discovers tools, concrete resources and prompts on one registered server. Its authority comes from the subject and data classes in the installed policy. Each pass uses new connections, checks the policy version before each send and after collecting all pages, and compares the complete definitions with the requested pins. No model receives the discovery response. Discovery has no grant to execute, expose a root, ask for input or run a model for the server.
+
+The supported profile uses stateless HTTP and complete JSON responses. Resource metadata binds the address to a configured issuer before the first authenticated POST. The operator provisions a resource-specific credential. The resource server must validate it. Neither metadata nor self-reported versions attest to the implementation behind the address. Enforce network destinations separately, including any relays behind internal services. Removing a registration fences subsequent checks. A request already admitted can still arrive.
+
 ### Provisional output
 
 A client can request text prefixes on a governed local response or on the final tool-disabled answer in an agent workflow. The worker checks route headers before reading live output. It consumes complete UTF-8 SSE events, including split line endings. Only validated assistant text enters the partial stream. A request that can still propose tools never exposes an interim string. Required reads and checks must have succeeded. A missing final event, invalid choice, late usage violation or cancellation can invalidate an already visible prefix.
