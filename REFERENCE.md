@@ -671,6 +671,8 @@ For the application run `uv run --locked --python 3.11 --group demo python scrip
 
 For a live test, follow the [model gateway](#model-gateway). With the pinned inference service, check a `local` text answer and its usage event. In `agent`, expect one refusal with `strict_unsupported` and no approval or read. Use `demo` for a separate synthetic approval. To establish a real tool run, observe a compatible model propose the exact read through the proxy, an explicit grant, one read receipt and an answer using that document. Preserve the strict definition on both requests.
 
+To [evaluate a document task](ARCHITECTURE.md#what-a-successful-answer-establishes), put a fresh identifier in a test document and keep it out of the prompt. Ask for the identifier alone. Match the path and version in the approved call to the test document and its call ID and digest to the receipt. Check the final answer separately for the exact identifier. Record a matching answer without a receipt as an unverified read. As a control, ask an unrelated question and check that no read took place.
+
 With [local tracing](#local-traces) enabled, look up each claim by run ID. Check that the prompts, document paths, content and credentials are absent from the retrieved spans. Verify persistence across a Jaeger restart only with the local Badger configuration. Compose keeps traces in memory.
 
 ### Development environment verification

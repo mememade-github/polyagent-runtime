@@ -35,6 +35,10 @@ A fresh worker reconstructs the proposed call using the recorded ID, without ask
 
 If a worker stops before the approval request is recorded, the next claim asks the model again, and nothing has been executed. If it stops after the receipt, the next claim reuses the receipt even if the current version has moved on, and only the follow-up request is sent again. Each new claim has its own request limit. Two corrections, a valid proposal and an interrupted answer followed by a retry take five requests. There is no cumulative request cap across claims.
 
+### What a successful answer establishes
+
+`run.succeeded` records that the worker returned an answer. A model can give the expected answer without requesting a read. For a task that requires a specific document, check the grant and the matching `tool.completed` receipt for that run, then judge the answer against the approved version. The receipt establishes the read. It cannot establish the accuracy of the answer. A task that needs no document can succeed without either event.
+
 ### Recovery decision
 
 For these bounded workflows the session events supply the input, decision, tool result and response. The queue supplies scheduling state. There is no independent LangGraph checkpoint database. Restart reconstructs a step from these records. Arbitrary SDK state, interrupted streams and reconstruction of the entire database from events alone are outside this recovery mechanism. Making SDK checkpoints authoritative would require a separate decision and a consistency protocol.
