@@ -26,6 +26,8 @@ from .grading import grade
 from .handoff import handoff, resolve
 from .publication import publish_git, status
 from .release import Site, application, package
+from .relocation import Pair
+from .relocation import transfer as transfer_session
 from .restoration import restore
 from .reversal import reverse
 from .runner import Worker
@@ -173,11 +175,30 @@ def main():
         command.add_argument("--port", type=int, default=8787)
         if command is not decide:
             command.add_argument("--approve")
+    relocate = commands.add_parser(
+        "station-transfer",
+        help="Review or send selected files and event labels to one paired server",
+    )
+    relocate.add_argument("run_id", type=UUID)
+    relocate.add_argument("--port", type=int, default=8787)
+    relocate.add_argument("--target-port", type=int, required=True)
+    relocate.add_argument("--file", action="append", required=True)
+    relocate.add_argument("--event", type=int, action="append", default=[])
+    relocate.add_argument("--approve")
+    relocate.add_argument("--max-tool-calls", type=int, default=1)
     args = parser.parse_args()
     if args.action == "serve" and args.workstation is not None and args.host != "127.0.0.1":
         raise SystemExit("Workstations require IPv4 loopback")
     if args.action.startswith("station-"):
         try:
+            if args.action == "station-transfer":
+                transfer_session(
+                    args,
+                    required("RUNTIME_CLIENT_TOKEN"),
+                    required("RUNTIME_RECEIVER_TOKEN"),
+                    sys.stdin.read(4097),
+                )
+                return
             folder = None
             if args.action == "station-save" or (args.action == "station-run" and args.file):
                 folder = Folder.model_validate(
@@ -451,6 +472,11 @@ def main():
                 gateway,
                 mode=mode,
                 workstation=args.workstation,
+                pair=Pair.model_validate(
+                    json.loads(required("RUNTIME_TRANSFER_PAIR"), object_pairs_hook=unique_fields)
+                )
+                if "RUNTIME_TRANSFER_PAIR" in os.environ
+                else None,
                 embedded_worker=not args.external_worker,
                 tracing=tracing,
                 receivers=tuple(

@@ -536,6 +536,12 @@ def _lock_members(db, plan_id):
 
 
 def _check_session(db, session_id, parallel_plan=None):
+    _require(
+        not db.execute(
+            "SELECT 1 FROM station_transfers WHERE session_id=%s", (session_id,)
+        ).fetchone(),
+        "conflict",
+    )
     # An isolated child session is single-use. Only independent assignments
     # of the same confirmed plan may overlap in their parent.
     conflict = db.execute(
@@ -726,6 +732,7 @@ class Store:
                     "FROM sessions s, runs r, events e, approvals a, memories m LIMIT 0"
                 )
                 if role == "api":
+                    db.execute("SELECT session_id, cursor, receipt FROM station_transfers LIMIT 0")
                     db.execute("SELECT run_id, session_id, released_at FROM guests LIMIT 0")
                 elif role == "worker":
                     db.execute("SELECT * FROM guests LIMIT 0")
@@ -904,6 +911,12 @@ class Store:
                 self.workspace_image and run["workspace_image"] == self.workspace_image, "conflict"
             )
             _require(self._branch_points(db, run, point["cursor"] - 1, 1) == [point], "conflict")
+            _require(
+                not db.execute(
+                    "SELECT 1 FROM station_transfers WHERE session_id=%s", (run["session_id"],)
+                ).fetchone(),
+                "conflict",
+            )
             source = _snapshot(db, run["session_id"], point["version"])
             _require(source["digest"] == point["digest"], "conflict")
             _require(
@@ -1166,6 +1179,7 @@ class Store:
         mode: str,
         *,
         recipient: str | None = None,
+        arrival: dict | None = None,
         workstation: dict | None = None,
         initial_files: dict[str, str] | None = None,
         git_source: GitSource | None = None,
@@ -1187,6 +1201,9 @@ class Store:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
         opening = session_id is None
+        if arrival is not None:
+            _require(opening and workspace and mode == "agent" and workstation is None)
+            request["arrival"] = arrival
         if workstation is not None:
             _require(opening and workspace and mode == "agent")
             request["workstation"] = workstation
@@ -1476,6 +1493,16 @@ class Store:
                 "digest": digest,
                 "files": snapshot["files"],
             }
+
+    def transfer_status(self, owner, run_id):
+        with self._observe_run(owner, run_id) as (db, run):
+            row = db.execute(
+                """SELECT s.seq,t.operation,t.cursor,t.receipt FROM sessions s
+                LEFT JOIN station_transfers t ON t.session_id=s.id AND t.run_id=%s
+                WHERE s.id=%s""",
+                (run_id, run["session_id"]),
+            ).fetchone()
+            return {**row, "confirmed_through": row["cursor"] if row["receipt"] else None}
 
     def get_run(self, owner: Owner, run_id: str) -> dict:
         with self._observe_run(owner, run_id) as (db, run):
@@ -1936,7 +1963,8 @@ class Store:
                 "generation": run["generation"],
                 "approved": approved and approved["call"],
                 "deferred": _event(db, run, "answer.deferred"),
-                "destination": request.get("workstation", {}).get("destination"),
+                "destination": request.get("workstation", {}).get("destination")
+                or request.get("arrival", {}).get("target", {}).get("destination"),
                 "workspace_image": run["workspace_image"],
                 "planning": request.get("planning", False),
                 "task": request.get("task"),

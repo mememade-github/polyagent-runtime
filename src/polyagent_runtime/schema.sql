@@ -506,11 +506,25 @@ CREATE TABLE IF NOT EXISTS memories (
     PRIMARY KEY (tenant_id, user_id, path, version)
 );
 
+CREATE TABLE IF NOT EXISTS station_transfers (
+    session_id text PRIMARY KEY,
+    run_id text NOT NULL UNIQUE,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    operation text NOT NULL UNIQUE,
+    approver text NOT NULL,
+    cursor bigint NOT NULL CHECK (cursor > 0),
+    receipt jsonb,
+    sealed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
 DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -609,6 +623,8 @@ ALTER POLICY event_writer ON events WITH CHECK (
     END);
 
 GRANT USAGE ON SCHEMA polyagent TO polyagent_api, polyagent_worker, polyagent_approver;
+GRANT SELECT ON station_transfers TO polyagent_api, polyagent_approver;
+GRANT INSERT, UPDATE(receipt) ON station_transfers TO polyagent_approver;
 GRANT SELECT ON sessions, runs, approvals, events TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT UPDATE(seq) ON sessions TO polyagent_api, polyagent_worker, polyagent_approver;
 GRANT INSERT ON events TO polyagent_api, polyagent_worker, polyagent_approver;

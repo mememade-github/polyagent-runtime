@@ -20,6 +20,7 @@ from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
 from .planning import Assignment, PlanControl, PlanRevision
+from .relocation import Offer, Pair, Signed
 from .runner import Worker
 from .storage import MAX_TOOL_CALLS, MODES, Limits, StorageError, Store, _digest
 from .submissions import Receiver, Submissions
@@ -47,6 +48,8 @@ class RequestRoute(APIRoute):
                 and self.path
                 not in {
                     "/workstation/runs",
+                    "/runs/{run_id}/transfer",
+                    "/runs/{run_id}/transfer/receipt",
                     "/approvals/{approval_id}/decision",
                     "/runs/{run_id}/cancel",
                     "/runs/{run_id}/receipt",
@@ -184,6 +187,7 @@ def create_app(
     tracing=None,
     receivers: tuple[Receiver, ...] = (),
     workstation: str | None = None,
+    pair: Pair | None = None,
 ) -> FastAPI:
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
@@ -210,6 +214,10 @@ def create_app(
         or receivers
     ):
         raise ValueError("Workstation requires a single owner, KVM and separate roles")
+    if pair:
+        if not store.workspace_image:
+            raise ValueError("Transfers require KVM")
+        pair.check(workstation, principals)
     submissions = Submissions(store, receivers, principals)
     if store and store.devices:
         if embedded_worker or mode != "agent":
@@ -360,6 +368,31 @@ def create_app(
         idempotency_key: Annotated[str, Header(min_length=1, max_length=128)],
     ):
         return {"id": enqueue(str(session_id), body, caller, idempotency_key)}
+
+    if pair and workstation:
+
+        @app.post("/runs/{run_id}/transfer")
+        def export(run_id: UUID, body: Offer, caller: Caller):
+            return pair.export(store, caller, str(run_id), body)
+
+        @app.post("/runs/{run_id}/transfer/receipt")
+        def confirm_transfer(run_id: UUID, body: Signed, caller: Caller):
+            return pair.confirm(store, caller, str(run_id), body)
+
+        @app.get("/runs/{run_id}/transfer")
+        def transfer_status(run_id: UUID, caller: Caller):
+            return store.transfer_status(caller.owner, str(run_id))
+
+    if pair and not workstation:
+
+        @app.get("/arrival")
+        def identify_receiver(caller: Caller):
+            pair.authorize(caller, False)
+            return pair.target(store, gateway)
+
+        @app.post("/arrival", status_code=202)
+        def receive_transfer(body: Signed, caller: Caller):
+            return pair.receive(store, gateway, caller, body)
 
     @app.get("/workstation")
     def profile(caller: Caller):

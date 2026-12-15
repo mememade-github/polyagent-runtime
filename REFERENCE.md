@@ -166,6 +166,26 @@ polyagent-runtime station-save "$RUN_ID" maths.py result.txt
 
 The profile at `GET /workstation` identifies the current owner, caller, machine name, gateway and image. `POST /workstation/runs` carries the prompt, selection, labels, binding, target digest, tool limit and an `Idempotency-Key` header. A changed selection, caller or target requires a fresh review. A new request uses a fresh key. Only submit to a trusted local API. A URL and alias alone cannot detect a change behind the gateway.
 
+### Transfer a workstation run
+
+A transfer closes a completed [workstation](#single-user-workstation) session to further work and opens a new server session. Start from the recorded terminal revision. Later changes to the original host folder remain local. To include them, select them again in a new workstation run. A transfer is one way. Even an interrupted delivery can leave the original permanently sealed.
+
+1. Use separate databases, API processes, agent workers and credentials. Migrate both databases. Leave the destination in regular server mode. Keep both API endpoints private on loopback. For a remote server, establish and verify a protected local tunnel first. The CLI connects only to trusted loopback ports and does not establish the tunnel.
+2. Provide the same private `RUNTIME_TRANSFER_PAIR` JSON to the two API processes. Set `source` to the workstation name, `server` to a different stable installation name, `tenant` and `user` to the same owner at both ends, `approver` to the station approval credential ID and `receiver` to a server requester ID without approval rights. Set `secret` to a fresh high-entropy value of at least 32 characters, unique to this installation pair. Keep it separate from bearer credentials, workers, clients and logs. Never reuse the pair for a second database or a restored copy. A database rollback can lose the seal or the admission record. Reconcile both sides before recovery.
+3. Inspect the workstation run and its terminal files. Choose synthetic files explicitly. The server can receive only original allowed names, each still present. If the prompt or any input was workstation-only, the selection can contain only unchanged synthetic bytes. Review derived data yourself. The system trusts the owner's labels. From the events choose only the sequence numbers of `run.queued`, `tool.completed` and `run.succeeded` you want disclosed. The service exports their numbers and kinds. Omit all `--event` arguments to export none. Supply a **new synthetic prompt** on standard input.
+4. Set `RUNTIME_CLIENT_TOKEN` to the source approver token and `RUNTIME_RECEIVER_TOKEN` to the distinct server requester token. Run the following example with your approved names and ports. Review the server, image, model route, next prompt, file hashes, history and source version. Save the operation ID and the exact inputs securely. Repeat the command with `--approve "$OPERATION"`. An active job, pending guest cleanup, stale version, unresolved command or competing selection prevents the transfer.
+
+```sh
+printf '%s' 'Test the selected module.' |
+  polyagent-runtime station-transfer "$RUN_ID" --file maths.py --event 1 \
+    --port 8787 --target-port 8788
+```
+
+5. Check `GET /runs/{id}/transfer` on the PC. Compare its event sequence `seq` and sealed `cursor` with `confirmed_through`. A missing confirmation means delivery is unknown. Repeat the original approved request to reconcile with the server. Do not start another copy. The two API clocks must agree. The signed body expires in 180 seconds. The same approved request can produce a fresh envelope for the same transfer.
+6. Read the returned `session_id` and run `id` on the server under the server owner's credentials. Compare the selected contents and the `arrival` manifest in the queued event. The receipt confirms admission only. Every operation needs a new server approval. No PC grant, tool output or previous prompt travels with the selection. Use the server session endpoint for further work. Remove the transfer configuration and restart both APIs to disable future delivery. Revocation cannot withdraw a copy already received.
+
+The source API authenticates the target from `GET /arrival`, reviews or seals via `POST /runs/{id}/transfer` and records the signed receipt at `POST /runs/{id}/transfer/receipt`. The trusted CLI carries the approved bytes to `POST /arrival`. Treat the envelope as sensitive. HMAC authenticates the message. Transport confidentiality and the identity of each loopback listener are operator responsibilities.
+
 ### Submit once from the CLI or API
 
 Migrate before upgrading the API and workers. Prepare a private UTF-8 JSON file with the configured mode and the usual first run request. The entire HTTP body must fit in 100,000 bytes. For a workspace, include its selected snapshot as `initial` with `if_version` set to zero. It can include the output of [prepare-git](#import-selected-git-files). A named plan assignment needs an existing session.
