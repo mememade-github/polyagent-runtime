@@ -88,6 +88,18 @@ def _usage(value, partial):
     return {"usage": value, "usage_partial": True} if partial else {"usage": value}
 
 
+def _policy_digests(rules):
+    """Use only stored fields. Old policies without a collector had two wire forms."""
+    if not rules:
+        return (None,)
+    body = rules.model_dump(exclude_unset=True)
+    stored = _digest(body)
+    if "collector" not in body:
+        # The first tracing release filled the absent field when sealing a transfer.
+        return stored, _digest({**body, "collector": None})
+    return (stored,)
+
+
 def _digest(value):
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode()).hexdigest()
@@ -234,8 +246,11 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         _require(evidence.get("version") == version, "policy_changed")
         actor = evidence["subject"]
     else:
-        actor = _event(db, run, "run.queued").get("recipient")
+        request = _event(db, run, "run.queued")
+        actor = request.get("recipient")
     subject, labels, _, permissions = authorization.context(db, rules, run, actor, call)
+    if not prior:
+        _require(authorization.matches(subject, request), "policy_access")
     name = call["name"]
     _require(permissions and name in permissions[1], "policy_tool")
     results = {rules.results[name]}
@@ -813,10 +828,14 @@ class Store:
             _scope(db, (run["tenant_id"], run["user_id"]))
             db.execute("SELECT id FROM sessions WHERE id=%s FOR SHARE", (session_id,))
             request = _event(db, run, "run.queued")
-            _, labels, _, permissions = authorization.context(
+            subject, labels, _, permissions = authorization.context(
                 db, rules, run, request.get("recipient"), request
             )
-            yield bool(permissions) and all("trace" in rules.classes[c].delivery for c in labels)
+            yield (
+                authorization.matches(subject, request)
+                and bool(permissions)
+                and all("trace" in rules.classes[c].delivery for c in labels)
+            )
 
     def check(self, *, worker: bool = False, api: bool = True) -> None:
         """Check the roles a command uses: the API's two, the worker's, or all three."""
@@ -1363,6 +1382,7 @@ class Store:
         mode: str,
         *,
         recipient: str | None = None,
+        channel: dict | None = None,
         arrival: dict | None = None,
         arrival_sources: set[str] | None = None,
         workstation: dict | None = None,
@@ -1386,6 +1406,12 @@ class Store:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
         request = {"prompt": prompt, "mode": mode}
         opening = session_id is None
+        if channel is not None:
+            _require(
+                opening and mode == "agent" and access.active.get() and access.active.get().channel,
+                "policy_access",
+            )
+            request["channel"] = channel
         if arrival is not None:
             _require(opening and workspace and mode == "agent" and workstation is None)
             request["arrival"] = arrival
@@ -1498,7 +1524,7 @@ class Store:
                 version, rules = authorization.current(db)
                 target = arrival.get("target", {})
                 _require(
-                    target.get("policy") == (_digest(rules.model_dump()) if rules else None)
+                    target.get("policy") in _policy_digests(rules)
                     and target.get("version") == (version or None),
                     "policy_changed",
                 )
@@ -1650,10 +1676,10 @@ class Store:
                     ).fetchone()
                     authorization.inherit(db, source["session_id"], session_id)
                 files = _snapshot(db, session_id)["files"] if workspace else {}
-                _, labels, origins, permissions = authorization.context(
+                subject, labels, origins, permissions = authorization.context(
                     db, rules, run, recipient, [request, files]
                 )
-                _require(permissions, "policy_access")
+                _require(permissions and authorization.matches(subject, request), "policy_access")
                 authorization.remember(db, session_id, labels, origins)
             self._append(db, run, "run.queued", request)
             return run["id"]
@@ -1792,7 +1818,7 @@ class Store:
                 """SELECT r.id,r.session_id,r.status FROM runs r
                    JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
                    WHERE r.status IN ('succeeded','cancelled','failed')
-                     AND q.data->>'recipient'=%s AND r.id>%s
+                     AND q.data->>'recipient'=%s AND NOT q.data ? 'channel' AND r.id>%s
                      AND NOT EXISTS (SELECT FROM delivery_receipts d WHERE d.run_id=r.id)
                    ORDER BY r.id LIMIT %s""",
                 (recipient, after or "", limit + 1),
@@ -1815,30 +1841,88 @@ class Store:
             row = db.execute(
                 """SELECT r.*, q.data->>'recipient' AS recipient FROM runs r
                    JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
-                   WHERE r.id=%s""",
+                   WHERE r.id=%s AND NOT q.data ? 'channel'""",
                 (run_id,),
             ).fetchone()
             _require(row, "not_found")
             _require(row["recipient"] == recipient, "recipient_mismatch")
-            event = db.execute(
-                "SELECT kind FROM events WHERE id=%s AND run_id=%s", (event_id, run_id)
+            self._receipt_for(db, owner, row, recipient, event_id)
+
+    def channel_delivery(self, owner, recipient, key, reply, event_id):
+        """Look up a channel message without exposing any other session or event."""
+        with self._transaction("api", owner) as db:
+            row = db.execute(
+                """SELECT r.*, q.data FROM runs r
+                   JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
+                   JOIN sessions s ON s.id=r.session_id
+                   WHERE s.opening=%s AND r.request_key=%s FOR SHARE OF s""",
+                (_digest([recipient, key]), key),
             ).fetchone()
-            outcomes = {
-                "succeeded": ("run.succeeded",),
-                "failed": ("run.failed",),
-                "cancelled": ("run.cancelled", "approval.expired", "approval.rejected"),
-            }
-            _require(event and event["kind"] in outcomes.get(row["status"], ()), "conflict")
-            db.execute(
-                """INSERT INTO delivery_receipts
-                    (run_id,session_id,tenant_id,user_id,recipient,event_id)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (run_id) DO NOTHING""",
-                (run_id, row["session_id"], *owner, recipient, event_id),
+            _require(row and row["data"].get("recipient") == recipient, "not_found")
+            origin = row["data"].get("channel", {})
+            _require(all(origin.get(k) == v for k, v in reply.items()), "not_found")
+            _require(access.permitted(db, sessions=[row["session_id"]]), "policy_access")
+            _, rules = authorization.current(db)
+            _require(rules, "policy_access")
+            subject, labels, _, permissions = authorization.context(
+                db, rules, row, recipient, row["data"]
             )
-            saved = db.execute(
-                "SELECT recipient,event_id FROM delivery_receipts WHERE run_id=%s", (run_id,)
+            _require(
+                authorization.matches(subject, row["data"])
+                and permissions
+                and all("channel" in rules.classes[c].delivery for c in labels),
+                "policy_access",
+            )
+            if event_id:
+                self._receipt_for(db, owner, row, recipient, event_id)
+            delivered = db.execute(
+                "SELECT 1 FROM delivery_receipts WHERE run_id=%s", (row["id"],)
             ).fetchone()
-            _require(saved == {"recipient": recipient, "event_id": event_id}, "conflict")
+            result = {
+                "id": row["id"],
+                "message": reply["message"],
+                "status": row["status"],
+                "acknowledged": bool(delivered),
+            }
+            if not delivered and row["status"] in ("succeeded", "cancelled", "failed"):
+                terminal = db.execute(
+                    """SELECT id, data FROM events WHERE run_id=%s
+                    AND kind IN ('run.succeeded','run.failed','run.cancelled','approval.expired','approval.rejected')
+                    ORDER BY seq DESC LIMIT 1""",
+                    (row["id"],),
+                ).fetchone()
+                _require(terminal, "conflict")
+                answer = terminal["data"].get("result")
+                labels.update(rules.classify(answer))
+                _require(
+                    rules.eligible(subject, labels)
+                    and all("channel" in rules.classes[c].delivery for c in labels),
+                    "policy_access",
+                )
+                result.update(event_id=terminal["id"], result=answer)
+            return result
+
+    def _receipt_for(self, db, owner, row, recipient, event_id):
+        run_id = row["id"]
+        event = db.execute(
+            "SELECT kind FROM events WHERE id=%s AND run_id=%s", (event_id, run_id)
+        ).fetchone()
+        outcomes = {
+            "succeeded": ("run.succeeded",),
+            "failed": ("run.failed",),
+            "cancelled": ("run.cancelled", "approval.expired", "approval.rejected"),
+        }
+        _require(event and event["kind"] in outcomes.get(row["status"], ()), "conflict")
+        db.execute(
+            """INSERT INTO delivery_receipts
+                (run_id,session_id,tenant_id,user_id,recipient,event_id)
+               VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (run_id) DO NOTHING""",
+            (run_id, row["session_id"], *owner, recipient, event_id),
+        )
+        saved = db.execute(
+            "SELECT recipient,event_id FROM delivery_receipts WHERE run_id=%s", (run_id,)
+        ).fetchone()
+        _require(saved == {"recipient": recipient, "event_id": event_id}, "conflict")
 
     def events(self, owner: Owner, run_id: str, after: int = 0) -> list[dict]:
         _require(type(after) is int and 0 <= after < 2**63)
@@ -2334,7 +2418,7 @@ class Store:
                 authorization.remember(db, run["session_id"], labels, origins)
                 target = rules.resolve(destination)
                 permitted = names & permissions[1] if permissions else set()
-                if not permissions:
+                if not permissions or not authorization.matches(subject, request):
                     reason = "policy_access"
                 elif target not in permissions[0]:
                     reason = "policy_destination"

@@ -221,6 +221,35 @@ Set `RUN_ID` to the returned `id`. The second command reads `GET /runs/{id}` wit
 
 The equivalent API call is `POST /runs` with the same body, bearer credential and one `Idempotency-Key` header. The key is scoped to the tenant, user and credential ID. Use one stable credential ID across retries. The server returns `id` and `session_id`. After loss, retry with the original values. A changed prompt, selection, Git origin, limit or mode can conflict. An exact retry returns the original IDs even after later changes in that session. A different credential ID starts a distinct submission. This does not change read access within an owner scope. Use the session endpoint with a fresh key for subsequent requests. `POST /sessions` alone still creates a new empty session each time.
 
+### Receive a request from a channel device
+
+Use a distinct bearer and Ed25519 key pair for each channel account, room and device. Keep the private key on the sending device. The adapter and the return transport must be trusted to see the result. Run behind authenticated transport or use loopback. Configure the provider account out of band. Sender names printed in chat, forwarded commands, quoted messages and unsigned provider webhooks cannot authenticate a request.
+
+Configure the same `channel` object on the [identity](#identities-and-startup) and on its [policy subject](#govern-model-and-tool-calls). Set `provider`, `account`, `room` and `device` to stable local identifiers using the identity alphabet. Set `public_key` to the device's raw 32-byte Ed25519 verification key in lowercase hex. Use a new key and identity ID for a replacement device. Grant no approval, revision or viewer rights to that identity. Use agent mode and an independent approver. To receive replies, grant `channel` delivery for each applicable class. Enable [workspace support](#session-workspaces) and permit the required tools and result classes before accepting attachments.
+
+Send a signed JSON envelope to `POST /channel` with the device bearer. This example uses a local signing key, the enrolled `source` as a Channel object and an authenticated HTTP client. Sign only requests the device user issued directly. Keep a local copy of the message ID and original submission until the service confirms admission.
+
+```python
+from polyagent_runtime.channels import Message, Query, Receipt, signing_bytes
+
+def exchange(body):
+    payload = signing_bytes((tenant, user), actor_id, source, body)
+    envelope = {"body": body.model_dump(), "signature": key.sign(payload).hex()}
+    return client.post("/channel", json=envelope).raise_for_status().json()
+
+message = Message(kind="direct", message="event-27", prompt="Read note.txt",
+                  files={"note.txt": "81530"})
+accepted = exchange(message)
+reply = exchange(Query(message=message.message))
+if "event_id" in reply:
+    persist_once(reply["event_id"], reply)
+    exchange(Receipt(message=message.message, event_id=reply["event_id"]))
+```
+
+The signing input is the ASCII serialization of `["polyagent.channel.v1", tenant, user, actor_id, source, body]` with Python JSON defaults, sorted keys and compact separators. Include `files` as an empty object for text-only submissions. The service accepts inline UTF-8 text under relative workspace paths and applies the normal request and workspace limits. The authorizing key covers the full body. An adapter must never expand a path, URL or external file ID on the device's behalf.
+
+A retry of the same message with the same contents returns the run and file digests. Different contents conflict. Poll the signed query again after disconnection. Stop when `acknowledged` is true. A terminal response carries a stable event ID, status and the answer if successful. Store it once at the destination before acknowledging that exact event. A lost acknowledgement response permits a retry. Access removal blocks the next operation. Remove the policy subject before retiring the bearer on each API replica. Cancel active work separately and reconcile any dispatched effects. A restored enrollment can recover an unacknowledged result when its current permissions allow it.
+
 ### Request a read-only plan
 
 Stop old services before using this feature. An older worker does not understand the planning restriction. Start the matching API and workers in `agent` mode. Send a fresh idempotency key and a request such as the following to `POST /sessions/{id}/runs`.
@@ -450,7 +479,7 @@ Inspect `policy.model` in the run events for the policy version, actor, purpose,
 
 When a [policy is installed](#govern-model-and-tool-calls), register every credential, including viewers, as a subject under its own tenant and user. Assign each credential a stable ID and an initial class it may use. The API still requires its own approval, revision or viewer flag. Set the policy's `approve` flag as well for positive grants, revisions, reviews, task assignment, interactive control and form submissions. An owner can have credentials with different clearances. A page containing inaccessible jobs or inbox entries can be denied as a whole.
 
-For every class involved, explicitly set `delivery` to the allowed channels. Options are `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export and `trace` for the internal collector. An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
+For every class involved, explicitly set `delivery` to the allowed channels. Options are `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) and `trace` for the internal collector. An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
 
 For a [paired transfer](#transfer-a-workstation-run), install identical rules on both services and register both operators, the receiver and each permitted deployment. Review the server policy version, selection and manifest together. If either service changes policy, obtain the current signed target and check for any prior acceptance before trying again. A change to a sealed manifest requires reconciliation. A source policy change cannot recall a packet already issued. Keep both policies current and expire outstanding packets before relying on a source-only change. Keep the original synthetic-only restriction and separate approval.
 

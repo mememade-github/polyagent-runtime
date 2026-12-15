@@ -19,6 +19,7 @@ from .storage import (
     _digest,
     _event,
     _outstanding,
+    _policy_digests,
     _require,
     _run,
     _snapshot,
@@ -101,10 +102,12 @@ class Pair(Model):
     def _source_ref(self, source):
         return self.sign("origin", {"origin": source}).signature
 
-    def target(self, store, gateway):
+    def target(self, store, gateway, *, prior_digest=None):
         with store._transaction("api", (self.tenant, self.user)) as db:
             version, rules = authorization.current(db)
-            policy = {"policy": _digest(rules.model_dump()), "version": version} if rules else {}
+            digests = _policy_digests(rules)
+            digest = prior_digest if prior_digest in digests else digests[0]
+            policy = {"policy": digest, "version": version} if rules else {}
         return self.sign(
             "target",
             {
@@ -208,10 +211,8 @@ class Pair(Model):
                 "max_tool_calls": offer.max_tool_calls,
             }
             version, rules = authorization.current(db)
-            _require(
-                target.get("policy") == (_digest(rules.model_dump()) if rules else None),
-                "policy_changed",
-            )
+            digests = _policy_digests(rules)
+            _require(target.get("policy") in digests, "policy_changed")
             if rules:
                 labels, origins = authorization.provenance(db, rules, sid)
                 approver = rules.subject(caller.owner, caller.id)
@@ -232,6 +233,11 @@ class Pair(Model):
                 }
             operation = _digest(manifest)
             if prior:
+                if prior["operation"] != operation and len(digests) == 2:
+                    # Recover an existing seal only when the entire operation matches.
+                    other = next(d for d in digests if d != target["policy"])
+                    manifest["target"] = {**target, "policy": other}
+                    operation = _digest(manifest)
                 _require(
                     prior["operation"] == operation and prior["approver"] == caller.id, "conflict"
                 )
@@ -265,7 +271,11 @@ class Pair(Model):
         body = self.verify("export", packet)
         manifest = body["manifest"]
         _require(body["until"] > int(time.time()), "expired")
-        _require(manifest["target"] == self.target(store, gateway).body, "conflict")
+        target = manifest["target"]
+        _require(
+            target == self.target(store, gateway, prior_digest=target.get("policy")).body,
+            "conflict",
+        )
         files = body["files"]
         _require(
             manifest["classification"] == "synthetic"

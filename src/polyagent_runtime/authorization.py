@@ -26,7 +26,16 @@ class Target(Record):
     external: bool
 
 
+class Channel(Record):
+    provider: Name
+    account: Name
+    room: Name
+    device: Name
+    public_key: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class Subject(Record):
+    channel: Channel | None = Field(default=None, exclude_if=lambda value: value is None)
     tenant: Name
     user: Name
     id: Name
@@ -37,9 +46,9 @@ class Subject(Record):
 
 
 class Class(Record):
-    delivery: list[Literal["share", "artifact", "preview", "form", "git", "transfer", "trace"]] = (
-        Field(default_factory=list)
-    )
+    delivery: list[
+        Literal["share", "artifact", "preview", "form", "git", "transfer", "trace", "channel"]
+    ] = Field(default_factory=list)
     purposes: list[Name]
     targets: list[Name]
     tools: list[Name]
@@ -74,7 +83,14 @@ class Rules(Record):
         }
         if len({(s.tenant, s.user, s.id) for s in self.subjects}) != len(self.subjects):
             raise ValueError("duplicate_subject")
+        channels = [s.channel for s in self.subjects if s.channel is not None]
+        if len({c.public_key for c in channels}) != len(channels) or len(
+            {(c.provider, c.account, c.room, c.device) for c in channels}
+        ) != len(channels):
+            raise ValueError("duplicate_channel")
         for s in self.subjects:
+            if s.channel and s.approve:
+                raise ValueError("channel_cannot_approve")
             if s.initial not in s.access:
                 raise ValueError("missing_clearance")
             labels.update(s.access)
@@ -191,6 +207,14 @@ def inherit(db, source, session):
     _, rules = current(db)
     if rules:
         remember(db, session, *provenance(db, rules, source))
+
+
+def matches(subject, request):
+    source = request.get("channel", {}).get("source")
+    return (
+        subject is not None
+        and (subject.channel.model_dump() if subject.channel else None) == source
+    )
 
 
 def context(db, rules, run, actor, data):

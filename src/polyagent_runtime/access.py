@@ -15,6 +15,7 @@ class Access:
     route: str
     method: str
     params: dict
+    channel: authorization.Channel | None
 
 
 active: ContextVar[Access | None] = ContextVar("access", default=None)
@@ -23,7 +24,14 @@ active: ContextVar[Access | None] = ContextVar("access", default=None)
 @contextmanager
 def bind(caller, request, route):
     token = active.set(
-        Access(caller.owner, caller.id, route, request.method, request.path_params.copy())
+        Access(
+            caller.owner,
+            caller.id,
+            route,
+            request.method,
+            request.path_params.copy(),
+            caller.channel,
+        )
     )
     try:
         yield
@@ -81,9 +89,9 @@ def permitted(db, *, sessions=(), extra=(), content=None, workspace=False):
         return True
     _, rules = authorization.current(db)
     if not rules:
-        return True
+        return not access.channel
     actor = rules.subject(access.owner, access.actor)
-    if not actor:
+    if not actor or actor.channel != access.channel:
         return False
     if (
         access.method == "POST"

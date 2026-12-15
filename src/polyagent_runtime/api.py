@@ -17,8 +17,9 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
-from . import access, sharing
+from . import access, channels, sharing
 from .artifacts import Grant
+from .authorization import Channel
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
 from .harness import Read
@@ -97,6 +98,8 @@ class RequestRoute(FramedRoute):
         if self.path.startswith("/health/"):
             return await handle(request)
         caller = request.app.state.identify(request)
+        if (caller.channel is not None) != (self.path == "/channel"):
+            raise HTTPException(403, "role_mismatch")
         with access.bind(caller, request, self.path):
             return await handle(request)
 
@@ -111,6 +114,7 @@ class Principal(Input):
     user: str = Field(pattern=r"^[\w.-]{1,64}$")
     approve: bool = False
     revise: bool = False
+    channel: Channel | None = None
     preview_only: bool = False
     artifact_only: bool = False
     review_owner: str | None = Field(default=None, pattern=r"^[\w.-]{1,64}$")
@@ -119,7 +123,12 @@ class Principal(Input):
 
     @property
     def restricted(self):
-        return self.preview_only or self.artifact_only or self.review_owner is not None
+        return (
+            self.channel is not None
+            or self.preview_only
+            or self.artifact_only
+            or self.review_owner is not None
+        )
 
     @property
     def owner(self):
@@ -222,7 +231,10 @@ def create_app(
         or any(
             (p.approve or p.revise)
             and p.restricted
-            or sum([p.preview_only, p.artifact_only, p.review_owner is not None]) > 1
+            or sum(
+                [p.preview_only, p.artifact_only, p.review_owner is not None, p.channel is not None]
+            )
+            > 1
             for p in principals
         )
         or len(credentials) != len(principals)
@@ -359,6 +371,14 @@ def create_app(
             "mode": mode,
             "worker": "embedded" if embedded_worker else "external",
         }
+
+    if any(p.channel for p in principals):
+        if mode != "agent":
+            raise ValueError("Channel devices require agent mode")
+
+        @app.post("/channel")
+        def channel(body: channels.Envelope, caller: Caller):
+            return channels.handle(store, caller, body)
 
     @app.post("/sessions", status_code=201)
     def create_session(caller: Caller):
