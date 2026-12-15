@@ -770,7 +770,18 @@ For the application run `uv run --locked --python 3.11 --group demo python scrip
 
 With both [KVM test variables](#disposable-kvm-executor) set, the suite also exercises session edits, failing and repaired Python tests, cancellation and receipt recovery on real guests with scripted model replies.
 
-For a live test, follow the [model gateway](#model-gateway). With the pinned inference service, check a `local` text answer and its usage event. In `agent`, expect one refusal with `strict_unsupported` and no approval or read. Use `demo` for a separate synthetic approval. To establish a real tool run, observe a compatible model propose the exact read through the proxy, an explicit grant, one read receipt and an answer using that document. Preserve the strict definition on both requests.
+For a live test, follow the [model gateway](#model-gateway). With the pinned inference service, check a `local` text answer and its usage event. In `agent`, expect one refusal with `strict_unsupported` and no approval or read. Use `demo` for a separate synthetic approval.
+
+#### Live tool trial
+
+Use a compatible environment supplied by the inference operator and the [keyed gateway](#model-gateway). Record the runtime and inference revisions, profile, proxy, effective sampling settings where available, number of trials and who makes each decision. Keep credentials and private trial records outside Git.
+
+1. Use a fresh test owner and write two synthetic documents containing distinct random strings. Paths belong to the owner across sessions. Read back the versions before submitting. Keep both values out of the prompt.
+2. In a fresh `agent` session request the two paths and versions in order, with `required_reads` naming both and `max_tool_calls` set to 2. Ask for only the two values separated by one space. Keep the strict definition and single-call restriction on every request, including the final request with choice `none`.
+3. Check each proposed path, version, effect and step before granting its digest separately. Match approval and call identifiers and the digest against each completion in event order. Check the final status, missing reads, exact answer and reported usage independently. Record an early answer or a wrong value as a failed task even if transport succeeded.
+4. In separate sessions, reject a proposed read and verify cancellation without a read receipt. Ask a simple question requiring no tools and check the answer and absence of proposals. Retain failed attempts with their conditions.
+
+Report proxy behavior, upstream enforcement evidence and observed model choices separately. A successful reply alone cannot test a truncated call or a missing verification report. Repeat with the exact tool set before claiming coverage for any other profile or workspace operation.
 
 To [evaluate a document task](ARCHITECTURE.md#what-a-successful-answer-establishes), put a fresh identifier in a test document and keep it out of the prompt. Ask for the identifier alone. Match the path and version in the approved call to the test document and its call ID and digest to the receipt. Check the final answer separately for the exact identifier. Record a matching answer without a receipt as an unverified read. As a control, ask an unrelated question and check that no read took place.
 
