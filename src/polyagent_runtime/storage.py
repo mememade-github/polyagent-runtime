@@ -1000,7 +1000,7 @@ class Store:
                 (plan_id,),
             ).fetchone()
             _require(run, "not_found")
-            decision = {**revision.model_dump(), "by": by, "basis": "approve_flag"}
+            decision = {**revision.model_dump(exclude_none=True), "by": by, "basis": "approve_flag"}
             digest = _digest([plan_id, decision])
             if previous := db.execute(
                 """SELECT data FROM events WHERE run_id=%s AND kind='plan.confirmed'
@@ -1085,7 +1085,7 @@ class Store:
             self._append(db, {**plan, "worker": by}, "plan.controlled", data)
             return data
 
-    def review_task(self, owner, run_id, digest, accept, by):
+    def review_task(self, owner, run_id, digest, accept, by, *, summary=None):
         """Record the exact output seen by an authorized reviewer, once."""
         _require(type(accept) is bool and _text(by))
         with self._transaction("api", owner) as db:
@@ -1093,6 +1093,16 @@ class Store:
             task = _event(db, run, "run.queued").get("task")
             _require(task and run["status"] == "succeeded", "conflict")
             data = {"digest": digest, "accept": accept, "by": by, "basis": "approve_flag"}
+            if summary is not None:
+                _require(
+                    accept
+                    and _text(summary)
+                    and len(summary) <= 256
+                    and summary.isprintable()
+                    and not ws.SECRET.search(summary),
+                    "invalid_summary",
+                )
+                data["summary"] = summary
             if previous := _event(db, run, "task.reviewed"):
                 # Reviews recorded before plan confirmation lacked a version field.
                 _require(previous in (data, {**data, "plan_digest": task["digest"]}), "conflict")
@@ -1101,6 +1111,10 @@ class Store:
             db.execute("SELECT id FROM sessions WHERE id=%s FOR UPDATE", (parent,))
             board = _tasks(db, parent, task["plan_id"])
             entry = board["tasks"][task["id"]]
+            duty = entry.get("delegation")
+            if duty:
+                _require(by == duty["reviewer"], "role_mismatch")
+            _require((summary is not None) == bool(duty and accept), "invalid_summary")
             _require(
                 not board["inactive"]
                 and entry["status"] == "awaiting_review"
@@ -1123,6 +1137,7 @@ class Store:
         recipient: str | None = None,
         planning: bool = False,
         task: Assignment | None = None,
+        eligible: frozenset[str] = frozenset(),
         max_tool_calls: int = 1,
         workspace: bool = False,
         allow_questions: bool = False,
@@ -1205,7 +1220,7 @@ class Store:
                 # A retry cannot assign an old run to a new recipient.
                 if "recipient" not in before:
                     request.pop("recipient", None)
-                for field in ("prerequisites", "branch_source"):
+                for field in ("prerequisites", "branch_source", "summaries"):
                     if field in before:
                         request[field] = before[field]
                 # Replays use the original pin. Older uploads had no input pin.
@@ -1230,6 +1245,17 @@ class Store:
                     and entry["success"] == task.criterion,
                     "conflict",
                 )
+                if duty := entry.get("delegation"):
+                    required = {duty["assignee"], duty["reviewer"]}
+                    required.update(board["tasks"][k]["review"]["by"] for k in duty["receive"])
+                    _require(
+                        duty["assignee"] == recipient and required <= eligible, "role_mismatch"
+                    )
+                    _require(branch, "invalid_task")
+                    if duty["receive"]:
+                        request["summaries"] = {
+                            k: board["tasks"][k]["review"]["summary"] for k in duty["receive"]
+                        }
                 if entry["after"]:
                     request["prerequisites"] = {
                         i: {
@@ -1752,6 +1778,7 @@ class Store:
                 "workspace_image": run["workspace_image"],
                 "planning": request.get("planning", False),
                 "task": request.get("task"),
+                "summaries": request.get("summaries"),
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
                 "required_reads": request.get("required_reads", []),

@@ -39,3 +39,13 @@ def test_revision_requires_every_declared_requirement(covers):
         PlanRevision(
             base="a" * 64, requirements={"a": "one", "b": "two"}, tasks=[{**TASK, "covers": covers}]
         )
+
+
+@pytest.mark.parametrize("wanted", [["a"], ["b", "b"], ["unknown"]])
+def test_routed_context_only_comes_from_designated_predecessors(wanted):
+    duty = {"assignee": "source", "reviewer": "reviewer"}
+    a = {**TASK, "covers": ["objective"]}
+    b = {**a, "id": "b", "delegation": duty}
+    c = {**a, "id": "c", "after": ["b"], "delegation": {**duty, "receive": wanted}}
+    with pytest.raises(ValueError, match="invalid_delegation"):
+        PlanRevision(base="b" * 64, requirements={"objective": "Verify note"}, tasks=[a, b, c])

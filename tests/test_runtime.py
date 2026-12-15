@@ -1129,3 +1129,151 @@ def test_plan_confirmation_needs_approval_and_complete_replacement(store):
             assert updated["revision"] == revision and revision["by"] == reviewer.id
             assert updated["tasks"]["check"]["status"] == "ready"
             assert updated["draft"] == board["draft"] and not fake.requests
+
+
+def test_role_scoped_verification_returns_only_selected_summaries(store):
+    lead = person(uuid4().hex, approve=True, id="lead")
+    reader = person(lead.tenant, approve=True, id="reader")
+    reviewer = person(lead.tenant, approve=True, id="reviewer")
+    viewer = person(lead.tenant, id="viewer")
+    other = person(uuid4().hex, approve=True, id="foreign")
+    labels = ["source", "parallel", "join"]
+    tasks = [
+        {
+            "id": k,
+            "goal": "Inspect " + k,
+            "success": "Check " + k,
+            "after": labels[:2] if k == "join" else [],
+            "covers": ["source"],
+            "delegation": {
+                "assignee": "lead" if k == "join" else "reader",
+                "reviewer": "reviewer",
+                "receive": ["source"] if k == "join" else [],
+            },
+        }
+        for k in labels
+    ]
+    draft = {
+        "tasks": [
+            {
+                "id": "step",
+                "goal": "Unrelated proposal",
+                "success": "Unrelated criterion",
+                "after": [],
+            }
+        ]
+    }
+    with FakeInference(KEY, MODEL, [text(json.dumps(draft), usage=USAGE)]) as fake:
+        gateway = Gateway(fake.url, MODEL, KEY)
+        app = create_app(
+            store,
+            [lead, reader, reviewer, viewer, other],
+            gateway,
+            mode="agent",
+            embedded_worker=False,
+        )
+        with TestClient(app, headers=auth(lead)) as c:
+            sid = c.post("/sessions").json()["id"]
+            route = f"/sessions/{sid}/runs"
+            plan = (
+                c.post(
+                    route,
+                    json={"planning": True, "prompt": "Original planning instruction"},
+                    headers={"Idempotency-Key": "plan"},
+                )
+                .raise_for_status()
+                .json()["id"]
+            )
+            assert Worker(store, gateway, "agent").once()
+            root = f"/runs/{plan}"
+            board = c.get(root + "/tasks").json()
+            body = {
+                "base": board["digest"],
+                "requirements": {"source": "Inspect two independent sources and verify."},
+                "tasks": tasks,
+            }
+            for role in ["foreign", "reader", "viewer"]:
+                invalid = {**tasks[0], "delegation": {**tasks[0]["delegation"], "reviewer": role}}
+                assert (
+                    c.post(
+                        root + "/revisions", json={**body, "tasks": [invalid, *tasks[1:]]}
+                    ).status_code
+                    == 422
+                )
+            rev = c.post(root + "/revisions", json=body).raise_for_status().json()
+            for t in tasks:
+                k = t["id"]
+                path = f"/memories/{k}.txt"
+                c.put(path, json={"if_version": 0, "content": "private-" + k}).raise_for_status()
+                read = {"path": path, "version": 1}
+                assignment = {
+                    "plan_id": plan,
+                    "id": k,
+                    "digest": rev["digest"],
+                    "criterion": t["success"],
+                    "branch_files": [],
+                }
+                submit = {"prompt": t["goal"], "task": assignment, "required_reads": [read]}
+                headers = {"Idempotency-Key": k, **auth(lead if k == "join" else reader)}
+                assert (
+                    c.post(route, json=submit, headers={**headers, **auth(reviewer)}).status_code
+                    == 403
+                )
+                # A replacement credential cannot take an earlier reviewer's place.
+                replacement = person(lead.tenant, approve=True)
+                rotated = create_app(
+                    store, [lead, reader, replacement], gateway, mode="agent", embedded_worker=False
+                )
+                with TestClient(rotated) as new_client:
+                    assert new_client.post(route, json=submit, headers=headers).status_code == 403
+                rid = c.post(route, json=submit, headers=headers).raise_for_status().json()["id"]
+                fake.replies.extend(
+                    [tool_call(json.dumps(read), usage=USAGE), text("raw-" + k, usage=USAGE)]
+                )
+                assert Worker(store, gateway, "agent").once()
+                msg = json.dumps(fake.requests[-1]["messages"])
+                assert (
+                    "Unrelated proposal" not in msg and "Original planning instruction" not in msg
+                )
+                assert ("reviewed-source" in msg) == (k == "join")
+                assert all(
+                    s not in msg
+                    for s in [
+                        "private-source",
+                        "private-parallel",
+                        "raw-source",
+                        "raw-parallel",
+                        "reviewed-parallel",
+                    ]
+                )
+                a = c.get(f"/runs/{rid}").json()["approval"]
+                c.post(
+                    "/approvals/" + a["id"] + "/decision",
+                    json={"digest": a["digest"], "approve": True},
+                ).raise_for_status()
+                assert Worker(store, gateway, "agent").once()
+                item = c.get(root + "/tasks").json()["tasks"][k]
+                result = {"digest": item["result_digest"], "accept": True}
+                review = f"/runs/{rid}/review"
+                assert c.post(review, json=result, headers=auth(reviewer)).status_code == 422
+                result.update(summary="reviewed-" + k)
+                assert c.post(review, json=result, headers=headers).status_code == 403
+                assert (
+                    c.post(
+                        review,
+                        json={**result, "summary": "password=example"},
+                        headers=auth(reviewer),
+                    ).status_code
+                    == 422
+                )
+                for _ in range(2):
+                    assert c.post(review, json=result, headers=auth(reviewer)).status_code == 204
+                assert (
+                    c.post(
+                        review, json={**result, "summary": "replacement"}, headers=auth(reviewer)
+                    ).status_code
+                    == 409
+                )
+            assert all(
+                t["status"] == "accepted" for t in c.get(root + "/tasks").json()["tasks"].values()
+            )

@@ -80,7 +80,19 @@ class Assignment(BaseModel):
         return Task.plain_text(value)
 
 
+Credential = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
+
+
+class Delegation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    assignee: Credential
+    reviewer: Credential
+    receive: list[Label] = Field(default_factory=list, max_length=15)
+
+
 class ConfirmedTask(Task):
+    delegation: Delegation | None = None
     covers: list[Label] = Field(min_length=1, max_length=16)
     adopt: list[Literal["goal", "success"]] = Field(default_factory=list, max_length=2)
 
@@ -99,9 +111,19 @@ class PlanRevision(Draft):
                 raise ValueError("invalid_requirement")
             Task.plain_text(value)
         covered = set()
+        delegated = set()
         for t in self.tasks:
             if len(set(t.covers)) != len(t.covers) or len(set(t.adopt)) != len(t.adopt):
                 raise ValueError("duplicate_reference")
+            if duty := t.delegation:
+                sources = set(duty.receive)
+                if (
+                    duty.assignee == duty.reviewer
+                    or len(sources) != len(duty.receive)
+                    or not sources <= delegated.intersection(t.after)
+                ):
+                    raise ValueError("invalid_delegation")
+                delegated.add(t.id)
             covered.update(t.covers)
         if covered != self.requirements.keys():
             raise ValueError("incomplete_coverage")

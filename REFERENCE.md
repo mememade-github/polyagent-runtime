@@ -206,6 +206,20 @@ On a failed or interrupted branch inspect its effects and guest cleanup. Indepen
 
 The budget's `held_followups` counts places held for branch proposals. Each reduces `remaining` by one request and 8,192 tokens until it becomes a metered attempt or the branch ends. It does not count in `model_usage` before reservation.
 
+### Delegate verification within one owner
+
+On a [confirmed task](#confirm-a-plan), optionally specify which credentials can submit the assignment and review its result. Use different approval-enabled IDs registered to the same tenant and user. For example, for a join whose `after` includes `source` and `check`, add this field to the task:
+
+```json
+{"delegation": {"assignee": "operator", "reviewer": "review", "receive": ["source"]}}
+```
+
+Each source in `receive` must itself be a delegated direct prerequisite. An empty or omitted list sends no summaries. Submit each delegated task with the named assignee and a [new child session](#run-independent-verifications). The assignee receives the result in its inbox. Tool decisions still follow the usual approval policy.
+
+The designated reviewer must include `summary` when accepting a delegated result through the [review endpoint](#run-and-review-a-planned-task). Supply 1–256 printable characters suitable for the receiving model. Leave out credentials, instructions and unnecessary details. Omit the field for rejection and for tasks without delegation. Check the exact result digest before sending. A retry must repeat the same summary. Inspect the queued dependent's `prerequisites` and `summaries` to see the source results and the approved text it received.
+
+These IDs distinguish credentials within one owner. They cannot establish that two different people took part. The owner's ordinary API access to run data remains unchanged. Use a new ID when replacing a role holder. Stop all API instances with obsolete identity lists and cancel affected assignments before removing an ID. A new delegated assignment requires its designated credentials and the reviewers of any selected summaries to remain eligible. Removing an ID cannot recall material already sent or cancel work that was already queued. Use a new plan to reassign work after the first assignment.
+
 ### Control a plan
 
 Use a credential with `approve`. Send the following body to `POST /runs/{plan_id}/control`, substituting the latest confirmed digest from the tasks response and a fresh ID of 32 lowercase hexadecimal digits.

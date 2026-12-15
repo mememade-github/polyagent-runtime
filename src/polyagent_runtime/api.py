@@ -133,6 +133,7 @@ class Revision(Input):
 
 
 class TaskReview(Input):
+    summary: str | None = Field(default=None, min_length=1, max_length=256)
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     accept: bool
 
@@ -219,6 +220,7 @@ def create_app(
             "not_found": 404,
             "conflict": 409,
             "recipient_mismatch": 403,
+            "role_mismatch": 403,
             "time_limit": 410,
             "expired": 410,
         }.get(str(exc), 422)
@@ -277,6 +279,11 @@ def create_app(
     def get(filename: str, caller: Caller):
         return store.read_memory(caller.owner, "/memories/" + filename)
 
+    def reviewers(caller):
+        return frozenset(
+            p.id for p in credentials.values() if p.owner == caller.owner and p.approve
+        )
+
     @app.post("/sessions/{session_id}/runs", status_code=202)
     def start(
         session_id: UUID,
@@ -296,6 +303,7 @@ def create_app(
                 recipient=caller.id,
                 planning=body.planning,
                 task=body.task,
+                eligible=reviewers(caller) if body.task else frozenset(),
                 max_tool_calls=body.max_tool_calls,
                 workspace=body.workspace,
                 allow_questions=body.allow_questions,
@@ -313,6 +321,10 @@ def create_app(
     def confirm_plan(run_id: UUID, body: PlanRevision, caller: Caller):
         if not caller.approve:
             raise HTTPException(403, "approval_forbidden")
+        eligible = reviewers(caller)
+        for task in body.tasks:
+            if (duty := task.delegation) and not {duty.reviewer, duty.assignee} <= eligible:
+                raise HTTPException(422, "invalid_delegation")
         return store.confirm_plan(caller.owner, str(run_id), body, caller.id)
 
     @app.post("/runs/{run_id}/control")
@@ -325,7 +337,9 @@ def create_app(
     def review_task(run_id: UUID, body: TaskReview, caller: Caller):
         if not caller.approve:
             raise HTTPException(403, "approval_forbidden")
-        store.review_task(caller.owner, str(run_id), body.digest, body.accept, caller.id)
+        store.review_task(
+            caller.owner, str(run_id), body.digest, body.accept, caller.id, summary=body.summary
+        )
 
     @app.get("/inbox")
     def inbox(caller: Caller, after: UUID | None = None, limit: int = 50):
