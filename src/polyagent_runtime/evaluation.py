@@ -166,12 +166,14 @@ def _take(stream, kind):
 
 def _choices(events, steps):
     proposals = [
-        event["data"]["call"]
+        event["data"]
         for event in events
         if event["kind"] in ("approval.requested", "input.requested")
     ]
+    required = [i for i, p in enumerate(proposals, 1) if p.get("origin") == "required_check"]
     names = arguments = different_edits = 0
-    for index, (call, step) in enumerate(zip(proposals, steps)):
+    for index, (proposal, step) in enumerate(zip(proposals, steps)):
+        call = proposal["call"]
         if step.tool == call["name"]:
             names += 1
             if step.tool == "ask_user":
@@ -185,7 +187,7 @@ def _choices(events, steps):
                 )
                 expected = step.args
                 if step.tool == "workspace_interact":
-                    expected = {**expected, "reference": proposals[index - 1]["id"]}
+                    expected = {**expected, "reference": proposals[index - 1]["call"]["id"]}
                 if _digest(actual) == _digest(expected):
                     arguments += 1
                 elif step.tool == "workspace_patch" and step.output is not None:
@@ -195,6 +197,7 @@ def _choices(events, steps):
         "proposed": len(proposals),
         "tools_matched": names,
         "arguments_matched": arguments,
+        **({"runtime_checks": required} if required else {}),
         **({"different_edits": different_edits} if different_edits else {}),
     }
 

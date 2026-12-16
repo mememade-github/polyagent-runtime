@@ -975,7 +975,7 @@ def test_required_output_classification(response, status):
     assert assess(item["stdout_sha256"], {**command, **response}) == status
 
 
-@pytest.mark.parametrize("case", ["list", "repair", "full", "wrong"])
+@pytest.mark.parametrize("case", ["list", "repair", "full", "wrong", "two"])
 def test_review_omitted_check_on_final_revision(db, case):
     from hashlib import sha256
 
@@ -985,6 +985,9 @@ def test_review_omitted_check_on_final_revision(db, case):
     store, owner, sid = db
     repair = case == "repair"
     argv = ["python", "check.py"]
+    checks = [Check(argv=argv, expected_stdout="other" if case == "wrong" else "good")]
+    if case == "two":
+        checks.append(Check(argv=[*argv, "second"], expected_stdout="good"))
     launches = []
 
     class Guest:
@@ -994,7 +997,7 @@ def test_review_omitted_check_on_final_revision(db, case):
             return "check-test"
 
         def run(self, files, command, *, before_start, check):
-            assert command == argv
+            assert command in [c.argv for c in checks]
             before_start("d" * 64, self.daemon_id())()
             launches.append(files["check.py"])
             return {
@@ -1026,10 +1029,14 @@ def test_review_omitted_check_on_final_revision(db, case):
         "test",
         "agent",
         workspace=True,
-        max_tool_calls=len(plan) + int(case != "full"),
-        required_checks=[Check(argv=argv, expected_stdout="other" if case == "wrong" else "good")],
+        max_tool_calls=len(plan) + (0 if case == "full" else len(checks)),
+        required_checks=checks,
     )
-    replies = [scripted(*entry) for entry in plan] + [text("premature"), text("verified")]
+    replies = (
+        [scripted(*entry) for entry in plan]
+        + [text("premature")] * len(checks)
+        + [text("verified")]
+    )
     with FakeInference(KEY, replies=replies) as fake:
 
         def step():
@@ -1040,6 +1047,7 @@ def test_review_omitted_check_on_final_revision(db, case):
 
         for name, args in plan:
             a = step()["approval"]
+            assert "origin" not in a
             assert (a["call"]["name"], a["call"]["args"]) == (name, args)
             store.decide(owner, a["id"], a["digest"], True, "reviewer")
         state = step()
@@ -1053,16 +1061,30 @@ def test_review_omitted_check_on_final_revision(db, case):
         assert state["checks"][0]["status"] == ("stale_revision" if repair else "missing")
         assert state["status"] == "awaiting_approval", state.get("error")
         assert launches == (["bad"] if repair else [])
-        latest = state["approval"]
-        assert latest["id"] != a["id"]
-        assert latest["call"]["name"] == "run_command" and latest["call"]["args"] == {"argv": argv}
-        assert latest["call"]["version"] == (2 if repair else 1)
-        assert latest["call"]["workspace_sha256"] == store.workspace(owner, sid)["digest"]
-        store.decide(owner, latest["id"], latest["digest"], True, "reviewer")
-        final = step()
-        assert final["status"] == "succeeded" and final["result"] == "verified"
-        assert final["checks"][0]["approval_id"] == latest["id"]
-        assert launches == (["bad", "good"] if repair else ["good"])
+        approvals = []
+        for check in checks:
+            latest = state["approval"]
+            assert latest["id"] != a["id"] and latest["id"] not in approvals
+            assert latest["origin"] == "required_check"
+            assert latest["call"]["name"] == "run_command" and latest["call"]["args"] == {
+                "argv": check.argv
+            }
+            assert latest["call"]["version"] == (2 if repair else 1)
+            assert latest["call"]["workspace_sha256"] == store.workspace(owner, sid)["digest"]
+            assert len(launches) == len(approvals) + int(repair)
+            approvals.append(latest["id"])
+            store.decide(owner, latest["id"], latest["digest"], True, "reviewer")
+            state = step()
+        assert state["status"] == "succeeded" and state["result"] == "verified"
+        assert [c["approval_id"] for c in state["checks"]] == approvals
+        assert launches == (["bad"] if repair else []) + ["good"] * len(checks)
+        recorded = [
+            e["data"]["id"]
+            for e in store.events(owner, run)
+            if e["kind"] == "approval.requested" and e["data"].get("origin") == "required_check"
+        ]
+        assert recorded == approvals
+        assert "premature" not in json.dumps(fake.requests[-1])
         assert len(fake.requests) == len(replies)
 
 
@@ -1100,6 +1122,7 @@ def test_check_requires_workspace_and_approved_command(db):
                 state["status"] == "awaiting_approval" and state["checks"][0]["status"] == "missing"
             )
             approval = state["approval"]
+            assert approval["origin"] == "required_check"
             assert approval["call"]["args"] == {"argv": check["argv"]}
             store.decide(owner, approval["id"], approval["digest"], False, "reviewer")
             rejected = c.get("/runs/" + run).json()
