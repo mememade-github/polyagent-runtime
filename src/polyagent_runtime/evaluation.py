@@ -42,6 +42,7 @@ class Step(ws.Arguments):
     args: dict
     output: str | None
     expected_failure: ExpectedFailure | None = None
+    expected_artifact_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     interaction: dict | None = None
 
 
@@ -56,6 +57,12 @@ class Task(ws.Arguments):
         )
         _require(len(self.steps) <= self.request.get("max_tool_calls", 1))
         for i, step in enumerate(self.steps):
+            if step.expected_artifact_sha256 is not None:
+                _require(step.tool == "run_command" and step.output and not step.expected_failure)
+                argv = ws.Command.model_validate(step.args).argv
+                _require(
+                    argv[0] == "python-build" or (argv[0] == "python-export" and len(argv) >= 3)
+                )
             if step.expected_failure:
                 _require(step.tool == "run_command" and step.output is not None)
             if step.interaction is not None:
@@ -543,6 +550,17 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             )
         else:
             _require(ws.assess(sha256(step.output.encode()).hexdigest(), command) == "passed")
+            if step.expected_artifact_sha256 is not None:
+                artifact = command.get("artifact")
+                argv = step.args["argv"]
+                export = argv[0] == "python-export"
+                _require(
+                    isinstance(artifact, dict)
+                    and artifact.get("sha256") == step.expected_artifact_sha256
+                    and type(artifact.get("bytes")) is int
+                    and artifact["bytes"] > 0
+                    and (not export or artifact.get("name") == argv[1])
+                )
     elif step.tool == "workspace_patch":
         published = {"version": call["version"] + 1, "digest": step.output}
         expected = {"version": call["version"], "published": published}

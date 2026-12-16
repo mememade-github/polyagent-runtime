@@ -140,9 +140,40 @@ def repair(tree, task, events, fault):
 
 
 @pytest.mark.parametrize(
+    "argv,output,failure",
+    [
+        (["program", "a"], "ok\n", None),
+        (["python-export"], "ok\n", None),
+        (["python-build", "a"], None, None),
+        (["python-build", "a"], "error\n", {"code": 1, "stderr": "failed"}),
+    ],
+)
+def test_artifact_expectation_requires_successful_build(argv, output, failure):
+    _, task, _ = command()
+    task["steps"][0].update(
+        args={"argv": argv},
+        output=output,
+        expected_failure=failure,
+        expected_artifact_sha256="a" * 64,
+    )
+    if output is None:
+        task["answer"] = None
+    with pytest.raises(ValueError):
+        ev.Task.model_validate(task).validate_plan()
+
+
+@pytest.mark.parametrize(
     "fault,verdict",
     [
         (None, "passed"),
+        ("build", "passed"),
+        ("build_changed", "unverified_effects"),
+        ("build_missing", "unverified_effects"),
+        ("build_empty", "unverified_effects"),
+        ("export", "passed"),
+        ("export_changed", "unverified_effects"),
+        ("export_renamed", "unverified_effects"),
+        ("export_wrong_text", "unverified_effects"),
         ("patch", "passed"),
         ("patch_equivalent", "equivalent_edit"),
         ("patch_different", "unverified_effects"),
@@ -182,6 +213,29 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     tree, task, events = command()
     session = str(uuid4())
     revisions, version = {1: tree}, 1
+    if fault and fault.startswith(("build", "export")):
+        export = fault.startswith("export")
+        argv = ["python-export", "result.txt", "a"] if export else ["python-build", "a"]
+        step = task["steps"][0]
+        step["args"]["argv"] = argv
+        step["expected_artifact_sha256"] = sha256(b"43").hexdigest()
+        digest = sha256(ev.payload(tree, argv)).hexdigest()
+        events[1][1]["call"]["input_sha256"] = events[3][1]["input_sha256"] = digest
+        result = events[4][1]["result"]["command"]
+        result["input_sha256"] = digest
+        item = {"bytes": 2, "sha256": step["expected_artifact_sha256"]}
+        if fault.endswith("_changed"):
+            item["sha256"] = sha256(b"44").hexdigest()
+        if fault == "build_empty":
+            item["bytes"] = 0
+        if fault != "build_missing":
+            result["artifact"] = item
+        if export:
+            item["name"] = "other.txt" if fault == "export_renamed" else "result.txt"
+            text = result.pop("stdout")
+            if fault == "export_wrong_text":
+                text += "!"
+            result["export_stdout_sha256"] = sha256(text.encode()).hexdigest()
     if fault and fault.startswith("patch"):
         revisions, version = repair(tree, task, events, fault)
         if fault == "patch_deny_modified":
