@@ -44,7 +44,7 @@ The command creates missing objects and can run again against the same schema. I
 
 Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc --exclude-table-data=polyagent.previews`. Record the application revision, database owner, service role memberships and backup time separately. A database dump omits cluster roles. Rehearse recovery on a separate, empty cluster of the same PostgreSQL version before relying on the backup.
 
-1. Provision the original owner and service logins. Create the three roles above with `NOLOGIN NOSUPERUSER NOBYPASSRLS` as defined in [schema.sql](src/polyagent_runtime/schema.sql). Restore the required memberships. Missing roles can prevent the row policies from loading.
+1. Provision the original owner and service logins. Create the three roles above with `NOLOGIN NOSUPERUSER NOBYPASSRLS` as defined in [schema.sql](src/polyagent_runtime/schema.sql). If the dump includes [ledger metrics](#ledger-metrics), recreate the two monitoring roles and their membership before restoring. The dump already contains the grants and policies from `metrics.sql`. Restore the required memberships. Missing roles can prevent the row policies from loading.
 2. Restore into an empty database with `pg_restore --exit-on-error` using an account able to restore ownership and grants. Leave the application stopped if any step fails. Start from a fresh target for another attempt.
 3. Using the matching application revision and service logins, check readiness and compare run status, decisions, events, document versions and receipts with the backup point. In a disposable rehearsal use synthetic runs, including a rejected request and an unexpired pending approval. Resume the latter and check for one receipt and the expected document version.
 4. Account for work after the backup point before resuming workers. Reconcile the incident register with `emergency_stops` and reapply missing stops before reconnecting any service. A restored database alone cannot establish what happened after that point.
@@ -931,6 +931,42 @@ The first two commands work during a PostgreSQL outage. For an event comparison 
 The sender attempts one packet on the first failure, with a 200 ms timeout per socket operation. The receiver records the sender PID and the time just before insertion. It can commit up to 16 ready packets together. Each retains its own ID and acknowledgement. A matching reply confirms the local commit. A `runtime_alert unconfirmed` hint can precede a late receipt. Match by ID. Without the directory setting only a `local_only` hint is attempted. Standard error hints are best effort. A full pipe or socket can lose them. A pipe must also be reopenable via /proc/self/fd/2 by the service UID. Keep regular files and terminals responsive. Read the receipt log even without a hint. The bundled Compose stack does not configure this receiver.
 
 The original failure still reaches the caller. There is no automatic resend, isolation monitor between inspections, or guarantee under saturation or disk loss. A killed or stalled process can fail silently. Monitor service heartbeats and host availability from outside this host. Apply data handling rules to any downstream notification.
+
+## Ledger metrics
+
+Use only on a trusted control host. This optional service reads across the installation. Keep the database login, collector passwords, time series, alerts and backups under operator control. Neither the API nor the worker needs access.
+
+1. After [migration](#persistent-database), provision two separate roles as an administrator. Configure private authentication for the login, grant no other roles to it, then apply [metrics.sql](deploy/metrics.sql) once with `psql -X -v ON_ERROR_STOP=1 -f deploy/metrics.sql` against the runtime database.
+
+   ```sql
+   CREATE ROLE polyagent_metrics NOLOGIN;
+   CREATE ROLE monitor LOGIN NOINHERIT;
+   GRANT polyagent_metrics TO monitor;
+   ```
+
+2. In a new directory accessible only to the operator, place [prometheus.yaml](deploy/prometheus.yaml) and [metrics.rules.yaml](deploy/metrics.rules.yaml). Keep keys outside the checkout. Create independent, random, URL-safe secrets of 32 to 64 characters for the exporter, the collector and the operator. Store the first two as single lines in `metrics.key` and `collector.key`, respectively. In `web.yaml` set `basic_auth_users` to a mapping of `collector` and `operator` to their respective bcrypt password hashes. Both passwords grant access to the full local collector. Protect each file with mode 0600.
+3. Run two independently supervised processes on loopback. Give only the exporter the monitor's `DATABASE_URL` and the value from `metrics.key` in `RUNTIME_METRICS_KEY`. Start the second process in the private directory without these environment variables. Set site retention for its data directory.
+
+   ```sh
+   python -m polyagent_runtime.metrics --port 9918
+   ```
+
+   ```sh
+   prometheus --web.listen-address=127.0.0.1:9090 --web.config.file=web.yaml \
+     --config.file=prometheus.yaml --storage.tsdb.path=series
+   ```
+
+4. Check that anonymous reads of both services return 401. As `operator`, inspect `up` for both jobs and the active rules at `/api/v1/rules`. The example evaluates every 15 seconds and has no notification destination. For delivery, configure an approved internal Alertmanager separately and check actual receipt. Keep the [local failure receiver](#local-failure-alerts) running independently for immediate failures.
+5. Check rules before sending SIGHUP to Prometheus. Inspect `prometheus_config_last_reload_successful` on its authenticated `/metrics` endpoint and compare the loaded group with the intended rules. On a rejected rule file verify the previous group is still active, repair the file and reload. A failed self-scrape or a stopped collector can hide alerts. The monitoring gap rule checks for loss of an expected installation series for 30 seconds. Monitor both processes and the notification path independently.
+
+### Reading the series
+
+Runtime gauges describe the retained ledger at collection time. Group by `workload` in order of precedence, `task`, `workspace`, then the run mode (`agent`, `local` or `demo`). Empty groups have no series. Compare snapshots across gaps with the underlying ledger. A restore or retention change can reduce a total. A restart cannot reconstruct missed samples.
+
+- Compare `polyagent_queued`, `polyagent_oldest_unclaimed_seconds`, `polyagent_expired_leases`, `polyagent_open_guests` and `polyagent_policy_version` with the active deployment. Check `polyagent_oldest_open_seconds` for unfinished runs including approvals and `polyagent_oldest_outstanding_seconds` for unsettled dispatches. An open registration may outlive a guest. Divide `polyagent_first_claim_seconds`, `polyagent_completion_seconds` and `polyagent_settlement_seconds` by the corresponding positive counts `polyagent_first_claims`, `polyagent_terminal_events` and `polyagent_settlements` for mean time to first claim, time to termination and dispatch-to-settlement time. Use `polyagent_limit_events` and `polyagent_overload_events` for recorded decisions.
+- Compare `polyagent_reservations` with the sum of `polyagent_unsent`, `polyagent_outstanding`, `polyagent_unreported` and `polyagent_reported`. A dispatch marks the local send boundary. A settlement can lack a token count. `polyagent_reserved_tokens` covers all attempts without a reported total. `polyagent_reported_tokens` sums only reported counts and is absent if none were reported. Check per-attempt usage details and provider records separately for billing.
+- Investigate `polyagent_missing_records` before relying on a workload total. It counts runs without exactly one admission event or terminal runs without an end event. It cannot detect a wholly absent run. Compare event IDs and provider receipts independently.
+- Each scrape scans the retained ledger. Concurrent scrapes, a database error, a query exceeding two seconds or a failed role and policy check return 503. Inspect database contention, grants and row filters before retrying. Compare `scrape_duration_seconds` with `up` and check database waits on the target installation before enabling regular collection.
 
 ## Local traces
 

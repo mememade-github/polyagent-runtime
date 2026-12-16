@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+rule_files:
+  - metrics.rules.yaml
+scrape_configs:
+  - job_name: polyagent-runtime
+    authorization:
+      credentials_file: metrics.key
+    follow_redirects: false
+    static_configs:
+      - targets: ["127.0.0.1:9918"]
+  - job_name: polyagent-collector
+    basic_auth:
+      username: collector
+      password_file: collector.key
+    follow_redirects: false
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: prometheus_config_last_reload_successful
+        action: keep

@@ -1,0 +1,22 @@
+groups:
+  - name: polyagent-runtime
+    rules:
+      - alert: PolyagentLedgerScrapeFailed
+        expr: up{job="polyagent-runtime"} == 0
+        annotations:
+          summary: Check the metrics process, credentials and ledger connection.
+      - alert: PolyagentLedgerGap
+        expr: polyagent_missing_records{job="polyagent-runtime"} > 0
+        annotations:
+          summary: Reconcile admission and terminal records before relying on totals.
+      - alert: PolyagentRulesReloadFailed
+        expr: prometheus_config_last_reload_successful{job="polyagent-collector"} == 0
+        annotations:
+          summary: Inspect the last Prometheus reload and verify the active rules.
+      - alert: PolyagentMonitoringGap
+        expr: |
+          absent(polyagent_policy_version{job="polyagent-runtime"})
+          or absent(prometheus_config_last_reload_successful{job="polyagent-collector"})
+        for: 30s
+        annotations:
+          summary: An expected series is missing. Check both targets and the collector.
