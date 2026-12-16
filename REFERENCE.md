@@ -1690,6 +1690,8 @@ Set `required_checks` on a workspace run to check exact standard output against 
 
 Each distinct argument vector needs its own grant and one place in the tool limit, in addition to any required document reads. The example must be nonempty UTF-8 text of at most 8,192 bytes without NUL or a replacement character. The request event retains a SHA-256 digest of the expected text. Short answers can be guessed from a digest. Use synthetic examples. The model sees each required vector and any observed output. It can propose other calls subject to the usual approvals.
 
+If the model answers before all checks have run on the latest revision, the worker can ask for the first outstanding command in request order. Review the full command and current files. Each proposal still needs a fresh decision and consumes the ordinary allowance. The worker leaves model tool proposals and pinned procedure steps unchanged. It discards the premature answer and asks for a new one after the approved command.
+
 Check `checks` on the run. For each vector, compare the latest tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
 
 ### Evaluate recorded tasks

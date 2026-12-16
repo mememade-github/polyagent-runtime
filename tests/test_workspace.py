@@ -553,15 +553,24 @@ def test_patch_and_receipt_rollback_together(db, monkeypatch):
     assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
 
 
-def test_missing_usage_exhausts_allowance_before_workspace_approval(db):
-    from polyagent_runtime.storage import Limits
+@pytest.mark.parametrize("omitted", [False, True])
+def test_missing_usage_exhausts_allowance_before_workspace_approval(db, omitted):
+    from polyagent_runtime.workspace import Check
 
     store, owner, sid = db
     run = store.enqueue(
-        owner, sid, "meter", "test", "agent", workspace=True, limits=Limits(tokens=16383)
+        owner,
+        sid,
+        "meter",
+        "test",
+        "agent",
+        workspace=True,
+        limits=Limits(tokens=16383),
+        required_checks=[Check(**COMMAND, expected_stdout="ok")] if omitted else [],
     )
     executor = Executor(store.workspace_image, 991)
-    with FakeInference(KEY, replies=[scripted("run_command", COMMAND)]) as fake:
+    response = text("premature") if omitted else scripted("run_command", COMMAND)
+    with FakeInference(KEY, replies=[response]) as fake:
         assert Worker(
             store, Gateway(fake.url, "local-agent", KEY), "agent", executor=executor
         ).once()
@@ -966,6 +975,97 @@ def test_required_output_classification(response, status):
     assert assess(item["stdout_sha256"], {**command, **response}) == status
 
 
+@pytest.mark.parametrize("case", ["list", "repair", "full", "wrong"])
+def test_review_omitted_check_on_final_revision(db, case):
+    from hashlib import sha256
+
+    from polyagent_runtime.executor import payload
+    from polyagent_runtime.workspace import Check
+
+    store, owner, sid = db
+    repair = case == "repair"
+    argv = ["python", "check.py"]
+    launches = []
+
+    class Guest:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "check-test"
+
+        def run(self, files, command, *, before_start, check):
+            assert command == argv
+            before_start("d" * 64, self.daemon_id())()
+            launches.append(files["check.py"])
+            return {
+                "status": "exited",
+                "code": 1 if files["check.py"] == "bad" else 0,
+                "stdout": files["check.py"],
+                "stdout_truncated": False,
+                "stderr": "",
+                "stderr_truncated": False,
+                "image": self.image,
+                "input_sha256": sha256(payload(files, command)).hexdigest(),
+            }
+
+    store.put_workspace(owner, sid, {"check.py": "bad" if repair else "good"}, 0)
+    plan = (
+        [
+            ("run_command", {"argv": argv}),
+            ("workspace_patch", {"changes": [change("replace", "check.py", "bad", "good")]}),
+        ]
+        if repair
+        else [("workspace_list", {"query": "check", "offset": 0})]
+    )
+    if case == "wrong":
+        plan = [("run_command", {"argv": argv})]
+    run = store.enqueue(
+        owner,
+        sid,
+        "verify",
+        "test",
+        "agent",
+        workspace=True,
+        max_tool_calls=len(plan) + int(case != "full"),
+        required_checks=[Check(argv=argv, expected_stdout="other" if case == "wrong" else "good")],
+    )
+    replies = [scripted(*entry) for entry in plan] + [text("premature"), text("verified")]
+    with FakeInference(KEY, replies=replies) as fake:
+
+        def step():
+            assert Worker(
+                store, Gateway(fake.url, "local-agent", KEY), "agent", executor=Guest()
+            ).once()
+            return store.get_run(owner, run)
+
+        for name, args in plan:
+            a = step()["approval"]
+            assert (a["call"]["name"], a["call"]["args"]) == (name, args)
+            store.decide(owner, a["id"], a["digest"], True, "reviewer")
+        state = step()
+        if case in ("full", "wrong"):
+            assert state["error"] == "required_check_failed" and state["result"] is None
+            assert state["checks"][0]["status"] == (
+                "wrong_output" if case == "wrong" else "missing"
+            )
+            assert launches == (["good"] if case == "wrong" else [])
+            return
+        assert state["checks"][0]["status"] == ("stale_revision" if repair else "missing")
+        assert state["status"] == "awaiting_approval", state.get("error")
+        assert launches == (["bad"] if repair else [])
+        latest = state["approval"]
+        assert latest["id"] != a["id"]
+        assert latest["call"]["name"] == "run_command" and latest["call"]["args"] == {"argv": argv}
+        assert latest["call"]["version"] == (2 if repair else 1)
+        assert latest["call"]["workspace_sha256"] == store.workspace(owner, sid)["digest"]
+        store.decide(owner, latest["id"], latest["digest"], True, "reviewer")
+        final = step()
+        assert final["status"] == "succeeded" and final["result"] == "verified"
+        assert final["checks"][0]["approval_id"] == latest["id"]
+        assert launches == (["bad", "good"] if repair else ["good"])
+        assert len(fake.requests) == len(replies)
+
+
 def test_check_requires_workspace_and_approved_command(db):
     store, owner, sid = db
     p = Principal(tenant=owner[0], user=owner[1], id="requester", token=token_urlsafe())
@@ -997,8 +1097,14 @@ def test_check_requires_workspace_and_approved_command(db):
             assert "held-out-observation" not in json.dumps(store.events(owner, run))
             state = c.get("/runs/" + run).json()
             assert (
-                state["error"] == "required_check_failed"
-                and state["checks"][0]["status"] == "missing"
+                state["status"] == "awaiting_approval" and state["checks"][0]["status"] == "missing"
+            )
+            approval = state["approval"]
+            assert approval["call"]["args"] == {"argv": check["argv"]}
+            store.decide(owner, approval["id"], approval["digest"], False, "reviewer")
+            rejected = c.get("/runs/" + run).json()
+            assert (
+                rejected["status"] == "cancelled" and rejected["checks"][0]["status"] == "missing"
             )
             store.put_workspace(owner, sid, SEED, 0)
             assert c.post(endpoint, headers=header, json=data).json()["id"] == run

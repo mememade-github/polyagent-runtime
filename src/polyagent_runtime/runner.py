@@ -362,6 +362,8 @@ class Worker:
                     else None
                 )
                 response, _, attempts = invoke(job, history, gateway, execute, renew, usage=usage)
+                if isinstance(response, str) and job.get("check_commands"):
+                    response = self.store.pending_check(run, generation) or response
                 if isinstance(response, dict):
                     self.store.request_approval(
                         run,
