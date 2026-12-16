@@ -93,6 +93,13 @@ def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F
             second = c.get(url).json()["approval"]
             assert second["effect"] == "read" and second["call"]["args"] == args
             assert "FIND-7109" not in str(fake.requests)
+            first_payload, after_command = fake.requests
+            assert all(t["function"]["name"] != "read_output" for t in first_payload["tools"])
+            assert any(t["function"]["name"] == "read_output" for t in after_command["tools"])
+            assert "Step 1 is complete" not in first_payload["messages"][0]["content"]
+            guidance = after_command["messages"][0]
+            assert guidance["role"] == "system" and "Step 1 is complete" in guidance["content"]
+            assert after_command["tool_choice"] == "auto"
             info = json.loads(fake.requests[-1]["messages"][-1]["content"])
             assert info["command"]["code"] == 7 and info["command"]["stdout_truncated"]
             assert "characters 512 through 1997 omitted" in info["command"]["stdout"]
@@ -110,6 +117,8 @@ def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F
                 work()
                 last = json.loads(fake.requests[-1]["messages"][-1]["content"])
                 assert last["text"] == "FIND-7109" and last["next"] == 1209
+                assert fake.requests[-1]["tool_choice"] == "none"
+                assert "Step 2 is complete" in fake.requests[-1]["messages"][0]["content"]
                 assert last["source"] == second["call"]["source"]
                 assert c.get(url).json()["status"] == "succeeded"
             else:

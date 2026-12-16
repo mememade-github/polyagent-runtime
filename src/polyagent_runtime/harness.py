@@ -538,6 +538,27 @@ def invoke(
         )
 
     instructions = WORKSPACE_INSTRUCTIONS if job.get("workspace_image") else ""
+    if (
+        approved
+        and job.get("workspace_image")
+        and job.get("max_tool_calls", 1) > 1
+        and not (job.get("planning") or job.get("task") or job.get("procedure"))
+    ):
+        # The next model request follows the approved tool's receipt. A tool absent
+        # now may become available later, subject to the next policy decision.
+        step = job.get("step", 1)
+        left = job["max_tool_calls"] - step
+        if not left or not job.get("check_commands"):
+            instructions += f" Step {step} is complete. Up to {left} further tool calls remain, each subject to approval."
+            if left:
+                instructions += (
+                    " Continue the user's requested steps in order."
+                    " If permitted, read_output becomes available after run_command."
+                )
+            instructions += (
+                " Never guess missing values. If the user asks for a value alone,"
+                " return just that value without explanation, quotes or Markdown."
+            )
     if job.get("planning"):
         instructions = (instructions + " " + planning.INSTRUCTIONS).strip()
         history = []
