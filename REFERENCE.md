@@ -1532,6 +1532,8 @@ The upload records the optional owner-supplied `git_source` on that revision. Th
 
 For a workspace run, `workspace_symbols` takes a Python file path and a zero-based offset. It returns up to five lexical class or function declarations in source order. These names can include nested declarations and are limited to 128 characters. Tokenization can fail on incomplete source. It does no type analysis. Match its one-based line number and SHA-256 to a literal `workspace_list` search. The line digest omits the line ending, while the file digest covers all UTF-8 bytes. Review each request and [recover](ARCHITECTURE.md#workspace-operations) it like any other workspace read.
 
+For an ordinary workspace request, the final model call includes a reminder to respect a request for a value alone, even with a single approved operation. Check the actual answer before passing it to another program. The runtime preserves any extra text the model supplies. Use [recorded task evaluation](#evaluate-recorded-tasks) to compare the expected answer separately from the tool receipt.
+
 ### Read a captured command stream
 
 For a paged stream the model sees the first and last omitted character indexes in the preview. Both are zero-based and inclusive. An omitted range can span multiple pages. The marker does not grant access, request a page or establish that the model read it.

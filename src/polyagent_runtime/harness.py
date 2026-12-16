@@ -564,7 +564,6 @@ def invoke(
     if (
         approved
         and job.get("workspace_image")
-        and job.get("max_tool_calls", 1) > 1
         and not (job.get("planning") or job.get("task") or job.get("procedure"))
     ):
         # The next model request follows the approved tool's receipt. A tool absent

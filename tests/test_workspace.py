@@ -149,6 +149,35 @@ def test_workspace_versions_and_owner_isolation(db):
     assert store.workspace(owner, sid, 2)["files"] == {"other": "new"}
 
 
+def test_single_workspace_answer_preserves_the_model_response(db):
+    store, owner, sid = db
+    store.put_workspace(owner, sid, {"colors.txt": "Color: rose\nColor: lime\n"}, 0)
+    prompt = "Return only the word after the colon in the second match."
+    run = store.enqueue(owner, sid, "lookup", prompt, "agent", workspace=True)
+    lookup = scripted("workspace_list", {"query": "Color:", "offset": 1})
+    with FakeInference(KEY, replies=[lookup, text("**lime**")]) as fake:
+        worker = Worker(
+            store,
+            Gateway(fake.url, "local-agent", KEY),
+            "agent",
+            executor=Executor(store.workspace_image, 991),
+        )
+        assert worker.once()
+        approval = store.get_run(owner, run)["approval"]
+        assert approval["call"]["name"] == "workspace_list" and len(fake.requests) == 1
+        store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+        assert worker.once()
+        proposal, answer = fake.requests
+        assert "return just that value" not in proposal["messages"][0]["content"]
+        assert answer["tool_choice"] == "none"
+        system = answer["messages"][0]
+        assert system["role"] == "system" and "return just that value" in system["content"]
+        assert "0 further tool calls" in system["content"]
+        assert {"role": "user", "content": prompt} in answer["messages"]
+        assert json.loads(answer["messages"][-1]["content"])["matches"][0]["text"] == "Color: lime"
+        assert store.get_run(owner, run)["result"] == "**lime**"
+
+
 def test_rejected_or_conflicting_atomic_patch(db):
     store, owner, sid = db
     tree = {"maths": "aaa", "AGENTS.md": "rules"}
