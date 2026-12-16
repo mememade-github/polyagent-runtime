@@ -964,6 +964,7 @@ CREATE TABLE IF NOT EXISTS admission_limits (
     local_runs integer NOT NULL CHECK (local_runs>=0),
     demo integer NOT NULL CHECK (demo>=0)
 );
+ALTER TABLE admission_limits ADD COLUMN IF NOT EXISTS per_owner integer CHECK (per_owner>=0);
 CREATE INDEX IF NOT EXISTS pending_tenant ON runs(tenant_id)
     WHERE status IN ('queued','running','awaiting_approval');
 CREATE INDEX IF NOT EXISTS pending_mode ON runs(mode)
@@ -977,6 +978,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     caps polyagent.admission_limits%ROWTYPE;
     pool integer;
+    occupied record;
 BEGIN
     IF TG_RELID <> 'polyagent.runs'::regclass THEN
         RAISE EXCEPTION 'Unexpected admission source';
@@ -1011,8 +1013,11 @@ BEGIN
     -- Separate volatile queries see both this insert and earlier winners.
     PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.tenant'), hashtext(NEW.tenant_id));
     PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.mode'), hashtext(NEW.mode));
-    IF (SELECT count(*) FROM polyagent.runs WHERE tenant_id=NEW.tenant_id
-          AND status IN ('queued','running','awaiting_approval')) > caps.per_tenant
+    SELECT count(*) AS tenant, count(*) FILTER (WHERE user_id=NEW.user_id) AS owner
+        INTO occupied FROM polyagent.runs WHERE tenant_id=NEW.tenant_id
+        AND status IN ('queued','running','awaiting_approval');
+    IF occupied.tenant > caps.per_tenant
+       OR (caps.per_owner IS NOT NULL AND occupied.owner > caps.per_owner)
        OR (SELECT count(*) FROM polyagent.runs WHERE mode=NEW.mode
           AND status IN ('queued','running','awaiting_approval')) > pool THEN
         RAISE EXCEPTION 'queue_full' USING ERRCODE='PA001';

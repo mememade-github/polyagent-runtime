@@ -1,4 +1,4 @@
--- Optional. Install once on a migrated database under an administrator.
+-- Optional. Install or update on a migrated database under an administrator.
 BEGIN;
 SET LOCAL search_path TO pg_catalog, polyagent, pg_temp;
 DO $$
@@ -10,27 +10,37 @@ BEGIN
         RAISE EXCEPTION 'Use an isolated NOLOGIN budget role';
     END IF;
 END $$;
-CREATE TABLE polyagent.tenant_budgets (
-    tenant_id text PRIMARY KEY,
-    seconds bigint NOT NULL CHECK (seconds>=0),
-    requests bigint NOT NULL CHECK (requests>=0),
-    tokens bigint NOT NULL CHECK (tokens>=0)
-);
+-- Retain installed ceilings and visibility policies on upgrade.
+DO $$
+BEGIN
+    IF to_regclass('polyagent.tenant_budgets') IS NULL THEN
+        CREATE TABLE polyagent.tenant_budgets (
+            tenant_id text PRIMARY KEY,
+            seconds bigint NOT NULL CHECK (seconds>=0),
+            requests bigint NOT NULL CHECK (requests>=0),
+            tokens bigint NOT NULL CHECK (tokens>=0)
+        );
+        CREATE POLICY budget_read ON polyagent.runs FOR SELECT TO polyagent_budget USING (true);
+        CREATE POLICY budget_read ON polyagent.events FOR SELECT TO polyagent_budget USING (true);
+        CREATE POLICY budget_read ON polyagent.model_attempts FOR SELECT TO polyagent_budget USING (true);
+        CREATE INDEX budget_roots ON polyagent.runs(tenant_id,created_at) WHERE plan_id IS NULL;
+    END IF;
+END $$;
+ALTER TABLE polyagent.tenant_budgets
+    ADD COLUMN IF NOT EXISTS owner_seconds bigint CHECK (owner_seconds>=0),
+    ADD COLUMN IF NOT EXISTS owner_requests bigint CHECK (owner_requests>=0),
+    ADD COLUMN IF NOT EXISTS owner_tokens bigint CHECK (owner_tokens>=0);
 GRANT USAGE, CREATE ON SCHEMA polyagent TO polyagent_budget;
 GRANT SELECT ON polyagent.tenant_budgets TO polyagent_budget;
 GRANT SELECT(id,tenant_id,user_id,created_at,deadline,generation,plan_id,status)
     ON polyagent.runs TO polyagent_budget;
 GRANT SELECT(run_id,kind,created_at,data) ON polyagent.events TO polyagent_budget;
 GRANT SELECT(run_id,reserved,tokens) ON polyagent.model_attempts TO polyagent_budget;
-CREATE POLICY budget_read ON polyagent.runs FOR SELECT TO polyagent_budget USING (true);
-CREATE POLICY budget_read ON polyagent.events FOR SELECT TO polyagent_budget USING (true);
-CREATE POLICY budget_read ON polyagent.model_attempts FOR SELECT TO polyagent_budget USING (true);
-CREATE INDEX budget_roots ON polyagent.runs(tenant_id,created_at) WHERE plan_id IS NULL;
 SET LOCAL ROLE polyagent_budget;
 
 -- All amounts derive from a single statement snapshot, including the current
 -- admission. Charge each plan once. Children share its clock and model limits.
-CREATE FUNCTION polyagent.budget_usage(org text, month_start date)
+CREATE OR REPLACE FUNCTION polyagent.budget_usage(org text, month_start date)
 RETURNS TABLE (root_id text, owner_id text, allocated_seconds numeric, allocated_requests numeric,
     allocated_tokens numeric, attempts bigint, reported numeric, unresolved numeric, held boolean)
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
@@ -77,7 +87,7 @@ FROM state
 $$;
 REVOKE EXECUTE ON FUNCTION polyagent.budget_usage(text,date) FROM PUBLIC;
 
-CREATE FUNCTION polyagent.check_budget() RETURNS trigger
+CREATE OR REPLACE FUNCTION polyagent.check_budget() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     cap polyagent.tenant_budgets%ROWTYPE;
@@ -112,12 +122,18 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.tenant'),hashtext(NEW.tenant_id));
     SELECT sum(allocated_seconds) AS seconds,sum(allocated_requests) AS requests,
            sum(allocated_tokens) AS tokens, bool_or(allocated_seconds IS NULL) AS missing,
-           bool_or(root_id=NEW.run_id) AS present
+           sum(allocated_seconds) FILTER (WHERE owner_id=NEW.user_id) AS owner_seconds,
+           sum(allocated_requests) FILTER (WHERE owner_id=NEW.user_id) AS owner_requests,
+           sum(allocated_tokens) FILTER (WHERE owner_id=NEW.user_id) AS owner_tokens,
+           bool_or(root_id=NEW.run_id AND owner_id=NEW.user_id) AS present
         INTO scope FROM polyagent.budget_usage(NEW.tenant_id,month_start);
     IF scope.missing OR scope.present IS NOT TRUE THEN
         RAISE EXCEPTION 'Incomplete root ledger';
     END IF;
-    IF scope.seconds>cap.seconds OR scope.requests>cap.requests OR scope.tokens>cap.tokens THEN
+    IF scope.seconds>cap.seconds OR scope.requests>cap.requests OR scope.tokens>cap.tokens
+       OR (cap.owner_seconds IS NOT NULL AND scope.owner_seconds>cap.owner_seconds)
+       OR (cap.owner_requests IS NOT NULL AND scope.owner_requests>cap.owner_requests)
+       OR (cap.owner_tokens IS NOT NULL AND scope.owner_tokens>cap.owner_tokens) THEN
         RAISE EXCEPTION 'tenant_budget' USING ERRCODE='PA002';
     END IF;
     RETURN NULL;
@@ -125,6 +141,6 @@ END $$;
 REVOKE EXECUTE ON FUNCTION polyagent.check_budget() FROM PUBLIC;
 RESET ROLE;
 REVOKE CREATE ON SCHEMA polyagent FROM polyagent_budget;
-CREATE TRIGGER enforce_budget AFTER INSERT ON polyagent.events
+CREATE OR REPLACE TRIGGER enforce_budget AFTER INSERT ON polyagent.events
     FOR EACH ROW WHEN (NEW.kind='run.queued') EXECUTE FUNCTION polyagent.check_budget();
 COMMIT;

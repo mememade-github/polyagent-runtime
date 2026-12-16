@@ -288,3 +288,58 @@ def test_plan_retains_capacity_while_expired_child_waits_for_reaping(budget):
     assert not usage(budget)[plan]["held"]
     assert usage(budget)[plan]["allocated_tokens"] == 10
     assert submit(budget, "b")
+
+
+def test_owner_allowances_across_sessions_and_null_defaults(budget):
+    allocate(budget, 120, 4, 32768)
+    a = submit(budget, "a")
+    for caps in [(59, None, None), (None, 1, None), (None, None, 16383)]:
+        with psycopg.connect(budget.dsn) as db:
+            db.execute(
+                "UPDATE polyagent.tenant_budgets SET owner_seconds=%s,owner_requests=%s,owner_tokens=%s",
+                caps,
+            )
+        with pytest.raises(StorageError, match="tenant_budget"):
+            submit(budget, "a", key="again")
+        assert submit(budget, "a") == a
+    b = submit(budget, "b")
+    with psycopg.connect(budget.dsn, autocommit=True) as db:
+        db.execute(SQL.read_text())
+        assert db.execute("SELECT owner_tokens FROM polyagent.tenant_budgets").fetchone() == (
+            16383,
+        )
+        db.execute("UPDATE polyagent.tenant_budgets SET owner_tokens=16384")
+    assert submit(budget, "a", key="again")
+    with pytest.raises(StorageError, match="tenant_budget"):
+        submit(budget, "a", key="third")
+    assert submit(budget, "b", key="again")
+    with pytest.raises(StorageError, match="tenant_budget"):
+        submit(budget, "c")
+    budget.cancel(("team", "b"), b)
+    assert submit(budget, "c")
+    print("owner seconds, attempts, tokens enforced separately and total still enforced")
+
+
+def test_owner_holds_unresolved_reports_and_children_only_once(budget):
+    allocate(budget, 7200, 8, 40000)
+    with psycopg.connect(budget.dsn) as db:
+        db.execute("UPDATE polyagent.tenant_budgets SET owner_tokens=20000,owner_requests=4")
+    plan, start = _metered_plan(
+        budget, ("team", "a"), Limits(requests=4, tokens=20000), 10, fork=True
+    )
+    child = start("a")
+    assert start("a") == child and list(usage(budget)) == [plan]
+    with pytest.raises(StorageError, match="tenant_budget"):
+        submit(budget, "a")
+    first = submit(budget, "b", Limits(seconds=30, requests=1, tokens=12000))
+    gen = budget.claim("local", 60, "local")["generation"]
+    step = budget.reserve(first, gen)
+    budget.dispatch(first, gen, step)
+    budget.cancel(("team", "b"), first)
+    more = Limits(seconds=30, requests=1, tokens=12000)
+    with pytest.raises(StorageError, match="tenant_budget"):
+        submit(budget, "b", more, key="second")
+    assert usage(budget)[first]["unresolved"] == 8192
+    budget.settle(first, gen, step, 55)
+    assert submit(budget, "b", more, key="second")
+    print("one plan hold and another owner with 8192 unresolved, late 55 allows second root")

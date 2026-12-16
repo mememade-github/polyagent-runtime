@@ -334,14 +334,17 @@ A separate reviewer may inspect an approved selection from the successful arriva
 
 ### Outstanding run limits
 
-A new installation has no cross-session ceiling until the database owner supplies one row. Set limits before opening a shared queue. Stop all submission paths, including timers, when changing the row. Use the same database for all replicas. This example allows each tenant four outstanding runs across all modes. The shared pools admit up to ten agent runs and two local runs. Zero closes the demo pool to new work.
+A new installation has no cross-session ceiling until the database owner supplies one row. Set limits before opening a shared queue. Stop all submission paths, including timers, when changing the row. Use the same database for all replicas. This example allows each tenant four outstanding runs across all modes, with up to two per owner. The shared pools admit up to ten agent runs and two local runs. Zero closes the demo pool to new work.
 
 ```sql
-INSERT INTO polyagent.admission_limits(per_tenant,agent,local_runs,demo)
-VALUES (4,10,2,0)
+INSERT INTO polyagent.admission_limits(per_tenant,agent,local_runs,demo,per_owner)
+VALUES (4,10,2,0,2)
 ON CONFLICT (singleton) DO UPDATE SET per_tenant=excluded.per_tenant,
-    agent=excluded.agent,local_runs=excluded.local_runs,demo=excluded.demo;
+    agent=excluded.agent,local_runs=excluded.local_runs,demo=excluded.demo,
+    per_owner=excluded.per_owner;
 ```
+
+The optional `per_owner` counts each tenant and user pair separately. It applies equally to all tenants. Null preserves the previous behavior. Zero closes new admissions. Each queued child uses a place even when its parent has a monthly allocation. Choose the ceiling to accommodate the intended number of parallel tasks. Multiple credentials for the same owner share one ceiling. A service using one owner for several people shares that ceiling too.
 
 Use the standard role grants and `READ COMMITTED` for admission. Migration temporarily grants schema creation to the queue role in its own transaction and removes it before commit. Verify the enabled `enforce_admission` trigger, its `polyagent_worker` function owner and the configured ceilings after restoration. Keep the worker's unfiltered queue policy. A missing or filtered view of other owners can prevent new submissions. Check this with two distinct test owners before opening the service.
 
@@ -351,7 +354,7 @@ Count queued, running, paused and waiting runs until a terminal transition commi
 
 ### Monthly tenant budgets
 
-Use the optional [budget check](deploy/budgets.sql) to share a monthly allowance across independent sessions of one tenant. Apply the [migration](#persistent-database) first. Verify the ledger covers the entire current UTC month, including model attempts. Quiesce all submission paths, including timers. On a trusted database as a cluster administrator, create a dedicated role and install the check once. The role can read sensitive event data. Grant it no memberships and allow no other role to assume it.
+Use the optional [budget check](deploy/budgets.sql) to share a monthly allowance across independent sessions of one tenant. Apply the [migration](#persistent-database) first. Verify the ledger covers the entire current UTC month, including model attempts. Quiesce all submission paths, including timers. On a trusted database as a cluster administrator, create the dedicated role once. Run the installation script below on first use and on upgrades to this feature. For an existing installation keep the role, verify its policies and reapply the script after the ordinary migration. Existing limits remain in place. New optional ceilings default to null. The role can read sensitive event data. Grant it no memberships and allow no other role to assume it.
 
 ```sql
 CREATE ROLE polyagent_budget NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
@@ -361,7 +364,7 @@ CREATE ROLE polyagent_budget NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
 psql -X -v ON_ERROR_STOP=1 -f deploy/budgets.sql
 ```
 
-Set ceilings before resuming submissions. The example assigns a total of 7,200 seconds, 64 attempts and 524,288 tokens to one tenant each UTC month. All three are required. A tenant without a row uses the ordinary queue and run limits. Size the grant against the [per-run defaults](#request-limits) or supply smaller limits with the request. One user can reserve the whole allowance.
+Set ceilings before resuming submissions. The example assigns a total of 7,200 seconds, 64 attempts and 524,288 tokens to one tenant each UTC month. All three are required. A tenant without a row uses the ordinary queue and run limits. Size the grant against the [per-run defaults](#request-limits) or supply smaller limits with the request. Without owner ceilings one user can reserve the whole allowance.
 
 ```sql
 INSERT INTO polyagent.tenant_budgets(tenant_id,seconds,requests,tokens)
@@ -370,15 +373,23 @@ ON CONFLICT (tenant_id) DO UPDATE SET seconds=excluded.seconds,
     requests=excluded.requests, tokens=excluded.tokens;
 ```
 
+To limit one owner's share of this grant, set the following optional ceilings for each user in the team. These figures let a user reserve one full default run or several smaller runs. Each null column leaves that dimension subject to the tenant and run limits alone. Zero blocks a new positive reservation. Ensure typical work fits the chosen ceilings.
+
+```sql
+UPDATE polyagent.tenant_budgets
+    SET owner_seconds=3600, owner_requests=32, owner_tokens=262144
+    WHERE tenant_id='team';
+```
+
 Inspect one tenant as a trusted administrator. Give the first day of the UTC admission month. Preserve the limits and results separately before each change and at close. The settings table only holds current ceilings. Verify row visibility, the enabled `enforce_budget` trigger and its isolated function owner after installation and restoration. Test the last place with two separate users. Include an administrator check on a closed run and a partially reported run.
 
 ```sql
 SELECT * FROM polyagent.budget_usage('team', DATE '2025-04-01');
 ```
 
-Sum the three `allocated_*` columns separately and compare with the ceilings. The other columns explain those figures. Investigate any null time allocation or missing submission before using the results. An absent token report keeps the reservation under `unresolved`. Inspect the individual [attempts](#request-limits). Recalculate the admission month after late reports. A recorded excess can keep new roots out for the rest of that month. Never infer a bill from the reservation. Use [monthly costs](#monthly-costs) for dispatch-month pricing.
+Sum the three `allocated_*` columns separately for the tenant and again by `owner_id`. Compare each sum with its corresponding ceiling. The other columns explain those figures. Investigate any null time allocation or missing submission before using the results. An absent token report keeps the reservation under `unresolved`. Inspect the individual [attempts](#request-limits). Recalculate the admission month after late reports. A recorded excess can keep new roots out for the rest of that month. Never infer a bill from the reservation. Use [monthly costs](#monthly-costs) for dispatch-month pricing.
 
-HTTP 429 with `tenant_budget` means the new allocation would not fit. Check active holds, missing reports and remaining capacity before retrying. Changing the request requires a fresh key once accepted. Keep the service quiescent during limit changes. A reduction leaves existing reservations intact. Use the separate stop or cancellation controls to interrupt work. The check serializes admissions within a tenant and reads that month's roots. Measure admission latency at the expected ledger size before rollout.
+HTTP 429 with `tenant_budget` means the new allocation would not fit. Check active holds, missing reports and remaining capacity for the owner and tenant before retrying. A ceiling protects capacity from a single owner. It cannot reserve a minimum share or bound waiting time for anyone. Changing the request requires a fresh key once accepted. Keep the service quiescent during limit changes. A reduction leaves existing reservations intact. Use the separate stop or cancellation controls to interrupt work. The check serializes admissions within a tenant and reads that month's roots. Measure admission latency at the expected ledger size before rollout.
 
 ### Submit once from the CLI or API
 

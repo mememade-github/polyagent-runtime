@@ -206,3 +206,50 @@ def test_child_waits_without_restarting_the_plan(queue):
     assert queue.execute_read(b, new["generation"], CALL)["content"] == "value"
     assert queue.tasks(owner, plan)["budget"]["model_usage"]["reported_tokens"] == 15
     print("child after cancellation, approved read, preserved 10 and added 5 tokens")
+
+
+def test_one_owner_cannot_fill_the_tenant_with_pending_reviews(queue):
+    with psycopg.connect(queue.dsn) as db:
+        db.execute("UPDATE polyagent.admission_limits SET per_tenant=3,per_owner=1")
+    owner = ("one", "same")
+    rid, approval = pending_read(queue, owner)
+    queue.migrate()
+    with pytest.raises(StorageError, match="queue_full"):
+        enqueue(queue, owner, mode="local")
+    assert enqueue(queue, ("one", "other"), mode="agent")
+    assert enqueue(queue, ("two", "same"), mode="local")
+    queue.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+    job = queue.claim("renew", 60, "demo")
+    assert job["id"] == rid
+    queue.execute_read(rid, job["generation"], job["approved"])
+    queue.finish(rid, job["generation"], "ok", None)
+    assert enqueue(queue, owner, mode="demo")
+    print("same user name in another tenant and peer admitted, original approved effect and reuse")
+
+
+def test_owner_ceiling_race_and_reduction(queue):
+    with psycopg.connect(queue.dsn) as db:
+        db.execute("UPDATE polyagent.admission_limits SET per_tenant=8,per_owner=2,demo=10")
+    owner = ("one", "burst")
+    barrier = Barrier(8)
+
+    def arrive(i):
+        barrier.wait(timeout=15)
+        try:
+            return enqueue(Store(queue.dsn), owner, key=f"key{i}")
+        except StorageError as exc:
+            assert str(exc) == "queue_full"
+
+    with ThreadPoolExecutor(8) as pool:
+        out = list(pool.map(arrive, range(8)))
+    assert len(set(filter(None, out))) == 2 and out.count(None) == 6
+    assert enqueue(queue, ("one", "peer"))
+    with psycopg.connect(queue.dsn) as db:
+        db.execute("UPDATE polyagent.admission_limits SET per_owner=0")
+    for i, rid in enumerate(out):
+        if rid:
+            assert enqueue(queue, owner, key=f"key{i}") == rid
+            queue.cancel(owner, rid)
+    with pytest.raises(StorageError, match="queue_full"):
+        enqueue(queue, owner, key="fresh")
+    print("two places for eight sessions, peer admitted, replay and cancel after reduction")
