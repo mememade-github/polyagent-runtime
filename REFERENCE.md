@@ -44,7 +44,7 @@ The command creates missing objects and can run again against the same schema. I
 
 Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc --exclude-table-data=polyagent.previews`. Record the application revision, database owner, service role memberships and backup time separately. A database dump omits cluster roles. Rehearse recovery on a separate, empty cluster of the same PostgreSQL version before relying on the backup.
 
-1. Provision the original owner and service logins. Create the three roles above with `NOLOGIN NOSUPERUSER NOBYPASSRLS` as defined in [schema.sql](src/polyagent_runtime/schema.sql). If the dump includes [ledger metrics](#ledger-metrics), recreate the two monitoring roles and their membership before restoring. The dump already contains the grants and policies from `metrics.sql`. Restore the required memberships. Missing roles can prevent the row policies from loading.
+1. Provision the original owner and service logins. Create the three roles above with `NOLOGIN NOSUPERUSER NOBYPASSRLS` as defined in [schema.sql](src/polyagent_runtime/schema.sql). If it includes [monthly budgets](#monthly-tenant-budgets), recreate the isolated `polyagent_budget` role before restoring and retain the restored settings, function ownership and triggers. If the dump includes [ledger metrics](#ledger-metrics), recreate the two monitoring roles and their membership before restoring. The dump already contains the grants and policies from `metrics.sql`. Restore the required memberships. Missing roles can prevent the row policies from loading.
 2. Restore into an empty database with `pg_restore --exit-on-error` using an account able to restore ownership and grants. Leave the application stopped if any step fails. Start from a fresh target for another attempt.
 3. Using the matching application revision and service logins, check readiness and compare run status, decisions, events, document versions and receipts with the backup point. In a disposable rehearsal use synthetic runs, including a rejected request and an unexpired pending approval. Resume the latter and check for one receipt and the expected document version.
 4. Account for work after the backup point before resuming workers. Reconcile the incident register with `emergency_stops` and reapply missing stops before reconnecting any service. A restored database alone cannot establish what happened after that point.
@@ -349,6 +349,37 @@ A full queue returns HTTP 429 with `queue_full` and `Retry-After: 1`. The transa
 
 Count queued, running, paused and waiting runs until a terminal transition commits. Reducing capacity leaves existing work intact. Keep the matching worker and expiry loop running. Inspect and resolve stalled approvals and paused sessions or cancel their runs. A tenant can consume all its places with waiting work. These limits do not bound connections, guarantee fair service among users or measure free guest slots.
 
+### Monthly tenant budgets
+
+Use the optional [budget check](deploy/budgets.sql) to share a monthly allowance across independent sessions of one tenant. Apply the [migration](#persistent-database) first. Verify the ledger covers the entire current UTC month, including model attempts. Quiesce all submission paths, including timers. On a trusted database as a cluster administrator, create a dedicated role and install the check once. The role can read sensitive event data. Grant it no memberships and allow no other role to assume it.
+
+```sql
+CREATE ROLE polyagent_budget NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
+```
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -f deploy/budgets.sql
+```
+
+Set ceilings before resuming submissions. The example assigns a total of 7,200 seconds, 64 attempts and 524,288 tokens to one tenant each UTC month. All three are required. A tenant without a row uses the ordinary queue and run limits. Size the grant against the [per-run defaults](#request-limits) or supply smaller limits with the request. One user can reserve the whole allowance.
+
+```sql
+INSERT INTO polyagent.tenant_budgets(tenant_id,seconds,requests,tokens)
+VALUES ('team',7200,64,524288)
+ON CONFLICT (tenant_id) DO UPDATE SET seconds=excluded.seconds,
+    requests=excluded.requests, tokens=excluded.tokens;
+```
+
+Inspect one tenant as a trusted administrator. Give the first day of the UTC admission month. Preserve the limits and results separately before each change and at close. The settings table only holds current ceilings. Verify row visibility, the enabled `enforce_budget` trigger and its isolated function owner after installation and restoration. Test the last place with two separate users. Include an administrator check on a closed run and a partially reported run.
+
+```sql
+SELECT * FROM polyagent.budget_usage('team', DATE '2025-04-01');
+```
+
+Sum the three `allocated_*` columns separately and compare with the ceilings. The other columns explain those figures. Investigate any null time allocation or missing submission before using the results. An absent token report keeps the reservation under `unresolved`. Inspect the individual [attempts](#request-limits). Recalculate the admission month after late reports. A recorded excess can keep new roots out for the rest of that month. Never infer a bill from the reservation. Use [monthly costs](#monthly-costs) for dispatch-month pricing.
+
+HTTP 429 with `tenant_budget` means the new allocation would not fit. Check active holds, missing reports and remaining capacity before retrying. Changing the request requires a fresh key once accepted. Keep the service quiescent during limit changes. A reduction leaves existing reservations intact. Use the separate stop or cancellation controls to interrupt work. The check serializes admissions within a tenant and reads that month's roots. Measure admission latency at the expected ledger size before rollout.
+
 ### Submit once from the CLI or API
 
 Migrate before upgrading the API and workers. Prepare a private UTF-8 JSON file with the configured mode and the usual first run request. The entire HTTP body must fit in 100,000 bytes. For a workspace, include its selected snapshot as `initial` with `if_version` set to zero. It can include the output of [prepare-git](#import-selected-git-files). A named plan assignment needs an existing session.
@@ -468,7 +499,7 @@ accepted = exchange(plan)
 slots = exchange(History(kind="history", revision=1))
 ```
 
-Run `polyagent-runtime tick` periodically on the server with `RUNTIME_MODE=agent`, an API role database connection, and the approved workspace image for file requests. The timer does not need a bearer, signing key or model connection. One pass handles at most 16 new decisions per service. The `full` count reports services that reached a [queue ceiling](#outstanding-run-limits). The pass retains earlier decisions and leaves the blocked occurrence pending. Its grace, missed-work rule and expiry still apply on the next pass. A manual release at capacity returns HTTP 429 and leaves the occurrence held. An error count and nonzero exit signal a failed pass. Reconcile with signed history and repeat after recovery. A separate agent worker processes admitted runs under current policy and independent approval.
+Run `polyagent-runtime tick` periodically on the server with `RUNTIME_MODE=agent`, an API role database connection, and the approved workspace image for file requests. The timer does not need a bearer, signing key or model connection. One pass handles at most 16 new decisions per service. The `full` count reports services that reached a [queue ceiling](#outstanding-run-limits). The `budget` count reports services blocked by a [tenant allowance](#monthly-tenant-budgets). In either case the pass retains earlier decisions and leaves the blocked occurrence pending. Its grace, missed-work rule and expiry still apply on the next pass. A manual release at capacity returns HTTP 429 and leaves the occurrence held. An error count and nonzero exit signal a failed pass. Reconcile with signed history and repeat after recovery. A separate agent worker processes admitted runs under current policy and independent approval.
 
 Times are absolute seconds. The IANA zone renders local times with offsets, including both occurrences of a repeated hour. Intervals measure elapsed seconds across clock changes. A schedule covers 1 to 256 occurrences. Within `grace` the timer queues a due occurrence. Later it applies `catch_up`, `hold` or `skip`. At the due time plus `ttl`, a still pending or held slot expires. This deadline governs admission. Run limits and approval expiry govern work after admission.
 

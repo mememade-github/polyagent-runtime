@@ -359,6 +359,8 @@ def create_app(
 
     @app.exception_handler(StorageError)
     async def denied(request, exc):
+        if str(exc) == "tenant_budget":
+            return JSONResponse({"detail": "tenant_budget"}, status_code=429)
         if str(exc) == "queue_full":
             return JSONResponse(
                 {"detail": "queue_full"}, status_code=429, headers={"Retry-After": "1"}

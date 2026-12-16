@@ -311,3 +311,22 @@ def test_due_batch_can_fill_the_last_place(service, monkeypatch):
         assert [item["decision"] for item in device.send(client, history).json()] == [
             "queued"
         ] * 2 + ["pending"] * 2
+
+
+def test_budget_blocks_only_the_excess_occurrence(service, monkeypatch):
+    from test_budgets import allocate, install, usage
+
+    start, _, device, _, _, store, _, _ = service
+    install(store)
+    allocate(store)
+    monkeypatch.setattr(channels, "_now", lambda db: START + 3600 + 30)
+    with TestClient(start()) as client:
+        device.send(client, plan(missed="catch_up", files={"note.txt": "test"})).raise_for_status()
+        report = tick(store)
+        assert report["queued"] == report["budget"] == 1 and report["errors"] == report["full"] == 0
+        [first] = usage(store)
+        assert tick(store)["budget"] == 1
+        store.cancel(OWNER, first)
+        assert tick(store)["queued"] == 1
+        assert len(usage(store)) == 2
+        assert not any(tick(store).values())

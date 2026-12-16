@@ -1879,7 +1879,9 @@ class Store:
         event_id = uuid4()
         try:
             return self._insert_event(db, run, kind, data, event_id)
-        except Exception:
+        except Exception as exc:
+            if kind == "run.queued" and isinstance(exc, psycopg.Error) and exc.sqlstate == "PA002":
+                raise StorageError("tenant_budget") from None
             # A caller can translate an insert failure into a public refusal.
             db.write_alerted = True
             alerts.report("event_write_failed", run_id=run["id"], event_id=event_id)

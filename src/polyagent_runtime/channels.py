@@ -375,10 +375,14 @@ def _calendar(store, owner, actor, source, envelope=None):
                             schedule=details,
                         )["id"]
                 except StorageError as exc:
-                    if str(exc) != "queue_full" or isinstance(action, Resolve):
+                    if str(exc) not in ("queue_full", "tenant_budget") or isinstance(
+                        action, Resolve
+                    ):
                         raise
                     # Keep earlier slots and leave this occurrence pending.
-                    processed.append({**info, "decision": "full"})
+                    processed.append(
+                        {**info, "decision": "full" if str(exc) == "queue_full" else "budget"}
+                    )
                     break
             db.execute(
                 """INSERT INTO occurrences(tenant_id,user_id,actor,revision,slot,due,decision,run_id)
@@ -396,7 +400,15 @@ def tick(store):
     with store._transaction("api") as db:
         _, rules = authorization.current(db)
     _require(rules, "policy_access")
-    counts = {"full": 0, "errors": 0, "held": 0, "skipped": 0, "queued": 0, "expired": 0}
+    counts = {
+        "budget": 0,
+        "full": 0,
+        "errors": 0,
+        "held": 0,
+        "skipped": 0,
+        "queued": 0,
+        "expired": 0,
+    }
     for subject in rules.subjects:
         if not subject.channel or not subject.channel.service:
             continue

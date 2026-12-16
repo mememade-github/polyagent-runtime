@@ -295,6 +295,10 @@ def main():
                 trust_env=False,
                 timeout=20,
             )
+            if response.status_code == 429 and response.headers.get("Retry-After") != "1":
+                raise SystemExit(
+                    "Submission returned HTTP 429. Check the tenant budget before retrying."
+                )
             if response.status_code == 429:
                 raise SystemExit(
                     "Submission returned HTTP 429. Wait at least one second and retry with the same key and content."
