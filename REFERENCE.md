@@ -772,6 +772,22 @@ Inspect each waiting step separately. Submit only the ID and digest you inspecte
 
 Errors include 401 for missing or invalid authentication, 403 for insufficient approval permission, 404 for invisible rows, 409 for conflicts, 410 for a late decision, 422 for invalid fields and 503 for unavailable dependencies. See [execution semantics](ARCHITECTURE.md) for limits on cancellation and recovery.
 
+### Return an approved string
+
+In an `agent` request, set `exact_result` when the client knows the precise operation and wants one unchanged string. The prompt describes the request for people. Use ordinary agent requests for questions that need the model to choose an operation or interpret the result. `required_reads` alone verifies the reads and leaves wording to the model.
+
+```json
+{"prompt":"Return this document verbatim.","exact_result":{"tool":"read_document","path":"/memories/one.txt","version":1}}
+```
+
+```json
+{"prompt":"Return the inventory label.","mcp":"project","exact_result":{"tool":"mcp_request","name":"lookup","arguments":{"item":"cap"},"field":0}}
+```
+
+Use a zero-based integer for one text block or a property name for a string in the registered tool's structured output. A missing value fails the run. Enable `exact` delivery for every involved class only where the requester may receive the raw value, including any embedded instructions. Render `result` as untrusted text. Model generation controls do not filter these data.
+
+Use one tool call and no partial output, workspace, device, plan, memory search or continuity request. For a document, omit `required_reads` or repeat that single reference. For MCP, keep any required input and sampling approvals. Inspect the operation, selection and recipient before granting. To change one, submit a new request with a new key. After success read `result` as the requester and acknowledge the terminal event as usual. A changed policy or superseded document can prevent repeat delivery.
+
 ## Model gateway
 
 ### Govern model and tool calls
@@ -907,7 +923,7 @@ Enable [deprecated sampling](https://modelcontextprotocol.io/specification/2026-
 
 When a [policy is installed](#govern-model-and-tool-calls), register every credential, including viewers, as a subject under its own tenant and user. Assign each credential a stable ID and an initial class it may use. The API still requires its own approval, revision or viewer flag. Set the policy's `approve` flag as well for positive grants, revisions, reviews, task assignment, interactive control and form submissions. An owner can have credentials with different clearances. A page containing inaccessible jobs or inbox entries can be denied as a whole.
 
-For every class involved, explicitly set `delivery` to the allowed channels. Options are `partial` for [provisional text](#subscribe-to-partial-text), `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) `trace` for the internal collector `frame_store`, `image` and `screen` for [still images](#send-one-image-or-still-screen-capture), and `listen`, `caption_store`, `caption` and `speaker` for [local audio](#use-local-audio-with-reviewed-captions). An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
+For every class involved, explicitly set `delivery` to the allowed channels. Options are `exact` for [a single approved string](#return-an-approved-string), `partial` for [provisional text](#subscribe-to-partial-text), `share` for arrival views, `artifact` for download grants, `preview` for live pages, `form` for the registered form broker, `git` for Git handoff, `transfer` for workstation export, `channel` for [device replies](#receive-a-request-from-a-channel-device) `trace` for the internal collector `frame_store`, `image` and `screen` for [still images](#send-one-image-or-still-screen-capture), and `listen`, `caption_store`, `caption` and `speaker` for [local audio](#use-local-audio-with-reviewed-captions). An omitted list grants none of these channels. A destination also needs the original named grant, pairing or broker configuration. Give read access only to trusted clients. A client with access to a document, run history or workspace can make its own copy.
 
 For a [paired transfer](#transfer-a-workstation-run), install identical rules on both services and register both operators, the receiver and each permitted deployment. Review the server policy version, selection and manifest together. If either service changes policy, obtain the current signed target and check for any prior acceptance before trying again. A change to a sealed manifest requires reconciliation. A source policy change cannot recall a packet already issued. Keep both policies current and expire outstanding packets before relying on a source-only change. Keep the original synthetic-only restriction and separate approval.
 

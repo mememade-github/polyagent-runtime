@@ -125,6 +125,7 @@ class Class(Record):
             "caption",
             "speaker",
             "partial",
+            "exact",
             "frame_store",
             "image",
             "screen",

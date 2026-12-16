@@ -151,6 +151,25 @@ def select(entries, request):
     raise mcp.Unavailable("mcp_not_registered")
 
 
+def check_field(entry, field):
+    """Reject a selector the pinned output definition cannot supply before dispatch."""
+    schema = entry["definition"].get("outputSchema")
+    if schema:
+        require(
+            isinstance(field, str) and _properties(schema).get(field, {}).get("type") == "string"
+        )
+        return
+    require(type(field) is int)
+
+
+def selected_text(data, field):
+    if isinstance(field, str) and isinstance(data, dict):
+        return data.get(field)
+    if type(field) is int and isinstance(data, list) and 0 <= field < len(data):
+        return data[field]
+    return None
+
+
 def _text(item):
     require(
         isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)

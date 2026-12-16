@@ -155,7 +155,7 @@ def _preview(db, owner, run_id, author, spec):
     src = db.execute(
         """SELECT s.session_id,s.seq,s.data->>'result' AS answer,q.data->>'recipient' AS requester
             FROM events s JOIN events q ON q.run_id=s.run_id AND q.kind='run.queued'
-            WHERE s.id=%s AND s.run_id=%s AND s.kind='run.succeeded'""",
+            WHERE s.id=%s AND s.run_id=%s AND s.kind='run.succeeded' AND NOT q.data ? 'exact_result'""",
         (spec.event_id, run_id),
     ).fetchone()
     _require(src, "not_found")

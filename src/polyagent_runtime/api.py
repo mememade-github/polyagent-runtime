@@ -23,12 +23,21 @@ from .authorization import Channel
 from .continuity import Continuity
 from .gateway import Gateway, GatewayError
 from .git_snapshot import GitSource
-from .harness import Read
 from .mcp_client import Roots
 from .planning import Assignment, PlanControl, PlanRevision
 from .relocation import Offer, Pair, Signed
 from .runner import Worker
-from .storage import MAX_TOOL_CALLS, MODES, Limits, MemoryPage, StorageError, Store, _digest
+from .storage import (
+    MAX_TOOL_CALLS,
+    MODES,
+    ExactResult,
+    Limits,
+    MemoryPage,
+    Read,
+    StorageError,
+    Store,
+    _digest,
+)
 from .submissions import Receiver, Submissions
 from .workspace import Check, Control, Preview, ReadOutput
 from .workstation import Selection
@@ -163,6 +172,7 @@ class Start(Input):
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
     required_checks: list[Check] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
+    exact_result: ExactResult | None = None
     required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
 
 
@@ -704,6 +714,7 @@ def create_app(
             allow_questions=body.allow_questions,
             required_checks=body.required_checks,
             limits=body.limits,
+            exact_result=body.exact_result,
             required_reads=[item.model_dump() for item in body.required_reads],
         )
 

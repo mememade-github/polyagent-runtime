@@ -8,6 +8,7 @@ from datetime import datetime
 from hashlib import sha256
 from importlib.resources import files
 from threading import Lock
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import psycopg
@@ -60,6 +61,29 @@ class MemoryPage(authorization.Record):
 class Question(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     question: str = Field(min_length=1, max_length=512)
+
+
+class Read(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(pattern=f"^{DOCUMENT.pattern}$")
+    version: int = Field(ge=1, le=2147483647)
+
+
+class ExactDocument(Read):
+    tool: Literal["read_document"]
+
+
+class ExactTool(mcp_client.Record):
+    tool: Literal["mcp_request"]
+    name: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,256}$")
+    arguments: dict[str, str | bool | int | float]
+    field: (
+        Annotated[int, Field(ge=0, lt=4096)]
+        | Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$")]
+    )
+
+
+ExactResult = Annotated[ExactDocument | ExactTool, Field(discriminator="tool")]
 
 
 class Limits(BaseModel):
@@ -186,7 +210,7 @@ def _history_pairs(db, session_id, mode, workspace_image, after):
                    FROM events q JOIN events s USING(run_id)
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
                      AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
-                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop')
+                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop' OR q.data ? 'exact_result')
                      AND q.data #> '{channel,speech}' IS NULL
                      AND q.data #> '{channel,frame}' IS NULL
                      AND s.kind='run.succeeded' AND s.seq>%s
@@ -228,7 +252,7 @@ def _checkpoint_text(db, run, request, boundary):
               AND a.kind IN ('run.succeeded','run.failed','run.cancelled','approval.rejected','approval.expired')
               AND q.data->>'mode'='agent' AND q.data->>'recipient'=%s
               AND q.data->>'workspace_image' IS NOT DISTINCT FROM %s
-              AND NOT (q.data ?| ARRAY['planning','task','desktop','channel'])
+              AND NOT (q.data ?| ARRAY['planning','task','desktop','channel','exact_result'])
             ORDER BY a.seq""",
             (
                 version,
@@ -312,6 +336,7 @@ def _stale_history(db, session):
                               AND t.data->>'approval_id'=p.data->>'id'
                 WHERE s.id=%s AND p.kind IN ('approval.requested','approval.revised')
                   AND p.data#>>'{call,name}'='read_document'
+                  AND NOT (p.data->'call' ? 'exact_result')
                UNION ALL
                SELECT q.run_id,i.doc
                  FROM sessions s JOIN events q ON q.session_id=s.id AND q.seq>s.history_after
@@ -563,6 +588,7 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
     """Approval readers can see the bound actor without seeing the prompt."""
     version, rules = authorization.current(db)
     if not rules:
+        _require("exact_result" not in call, "policy_access")
         return {}
     if prior:
         evidence = prior.get("authority", {})
@@ -624,6 +650,11 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         _require(call["path"] not in authorization.unavailable(db, rules), "memory_changed")
         results.update(_memory_labels(db, call["path"], call["version"]))
     check_access()
+    if "exact_result" in call:
+        _require(call["recipient"] == actor and not subject.channel, "policy_access")
+        _require(
+            all("exact" in rules.classes[c].delivery for c in labels | results), "policy_access"
+        )
     disclosure = {}
     if rules.alternates:
         # Show the policy ceiling for the result. Other conditions and
@@ -698,6 +729,96 @@ def _completed(db, run, *, excluding=None):
         )
         completed.append((call, receipt, row["seq"]))
     return completed
+
+
+def _exact_reads(target, request, reads):
+    if isinstance(target, ExactDocument):
+        required = [target.model_dump(exclude={"tool"})]
+        _require("mcp" not in request and (not reads or reads == required), "invalid_exact_result")
+        return required
+    _require(
+        isinstance(target, ExactTool)
+        and "mcp" in request
+        and not reads
+        and request.get("mcp_sampling", target.name) == target.name,
+        "invalid_exact_result",
+    )
+    try:
+        encoded = json.dumps(
+            target.arguments, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        mcp_calls.Request(kind="tools", name=target.name, arguments_json=encoded).arguments()
+    except ValueError:
+        raise StorageError("invalid_exact_result") from None
+    return []
+
+
+def _match_exact(request, call):
+    target = request["exact_result"]
+    _require(call["name"] == target["tool"], "exact_mismatch")
+    if call["name"] == "read_document":
+        matches = call["path"] == target["path"] and call["version"] == target["version"]
+    else:
+        matches = (
+            call["server"] == request["mcp"]
+            and call["version"] == request["mcp_policy"]
+            and call["args"]["kind"] == "tools"
+            and call["args"]["name"] == target["name"]
+            and _digest(call["arguments"]) == _digest(target["arguments"])
+        )
+    _require(matches, "exact_mismatch")
+
+
+def _exact_receipt(db, run, request):
+    recipient = request["recipient"]
+    chain = _completed(db, run)
+    _require(len(chain) == 1, "exact_missing")
+    call, receipt, _ = chain[0]
+    grant = _approved(db, run)
+    target = request["exact_result"]
+    _require(
+        grant
+        and grant["id"] == receipt["approval_id"]
+        and grant["call"] == call
+        and call.get("recipient") == recipient
+        and call.get("exact_result") == target
+        and _digest(request) == run["request_digest"],
+        "conflict",
+    )
+    _match_exact(request, call)
+    return grant, receipt["result"]
+
+
+def _exact_value(db, run, request):
+    """Resolve only an approved receipt. Never use generated text as a substitute."""
+    actor = access.active.get()
+    recipient = request["recipient"]
+    _require(not actor or actor.actor == recipient, "policy_access")
+    grant, result = _exact_receipt(db, run, request)
+    call = grant["call"]
+    version, rules = authorization.current(db)
+    _require(rules and grant["authority"]["version"] == version, "policy_changed")
+    subject, labels, _, permissions = authorization.context(db, rules, run, recipient, result)
+    _require(
+        permissions
+        and authorization.matches(subject, request)
+        and all("exact" in rules.classes[c].delivery for c in labels),
+        "policy_access",
+    )
+    if call["name"] == "read_document":
+        _require(
+            call["path"] not in authorization.unavailable(db, rules)
+            and _document(db, call["path"])["version"] == call["version"],
+            "memory_changed",
+        )
+    value = (
+        mcp_calls.selected_text(result["data"], call["exact_result"]["field"])
+        if call["name"] == mcp_calls.NAME
+        else result["content"]
+    )
+    _require(isinstance(value, str), "exact_missing")
+    _require(not ws.SECRET.search(value), "sensitive_content")
+    return value
 
 
 def _output_page(db, run, page):
@@ -932,6 +1053,10 @@ def _budget(db, plan_id):
             ),
         },
     }
+
+
+def _followup_requests(request):
+    return 1 if "exact_result" not in request or "mcp_sampling" in request else 0
 
 
 def _check_capacity(used, limits, additional):
@@ -2171,6 +2296,7 @@ class Store:
         allow_questions: bool = False,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
+        exact_result: ExactResult | None = None,
         limits: Limits = DEFAULT_LIMITS,
     ) -> str:
         _require(_text(key) and len(key) <= 256 and _text(prompt) and mode in MODES)
@@ -2311,6 +2437,26 @@ class Store:
         if max_tool_calls != 1:
             _require(mode == "agent")
             request["max_tool_calls"] = max_tool_calls
+        if exact_result is not None:
+            _require(
+                mode == "agent"
+                and recipient
+                and max_tool_calls == 1
+                and not (
+                    workspace
+                    or planning
+                    or task
+                    or channel
+                    or procedure
+                    or partial_output
+                    or checkpoint
+                    or memory
+                    or desktop_name
+                ),
+                "invalid_exact_result",
+            )
+            required_reads = _exact_reads(exact_result, request, required_reads)
+            request["exact_result"] = exact_result.model_dump()
         if required_reads is not None:
             _require(isinstance(required_reads, list) and len(required_reads) <= max_tool_calls)
             if required_reads:
@@ -2597,7 +2743,7 @@ class Store:
                 not opening
                 and mode == "agent"
                 and recipient
-                and not (planning or task or desktop_name or channel)
+                and not (planning or task or desktop_name or channel or exact_result)
             ):
                 row = db.execute(
                     """SELECT q.data->'context_plan' AS plan FROM sessions s
@@ -2666,6 +2812,7 @@ class Store:
                     raise StorageError("queue_full") from None
                 raise
             _, rules = authorization.current(db)
+            _require(not exact_result or rules, "policy_access")
             if rules:
                 if frame:
                     authorization.remember(
@@ -2703,6 +2850,11 @@ class Store:
                         mcp_calls.NAME in permissions[1]
                         and rules.permits_mcp(subject, labels, mcp),
                         "policy_tool",
+                    )
+                if exact_result:
+                    _require(exact_result.tool in permissions[1], "policy_tool")
+                    _require(
+                        all("exact" in rules.classes[c].delivery for c in labels), "policy_access"
                     )
                 if partial_output:
                     _require(_can_stream(rules, subject, labels), "policy_access")
@@ -2845,6 +2997,8 @@ class Store:
                 (run_id,),
             ).fetchone()
             success = _event(db, run, "run.succeeded")
+            if success and "exact_result" in request:
+                _require(success["result"] == _exact_value(db, run, request), "conflict")
             failure = _event(db, run, "run.failed")
             outstanding = _outstanding(db, run_id)
             pause = None
@@ -2884,6 +3038,7 @@ class Store:
                 "pause": pause,
                 "delivery": {"recipient": recipient, "receipt": receipt} if recipient else None,
                 "result": success and success["result"],
+                **({"untrusted": True} if success and "exact_result" in request else {}),
                 **({"draft": success["draft"]} if success and "draft" in success else {}),
                 "error": failure and failure["error"],
                 "reads": _read_evidence(db, run),
@@ -3093,9 +3248,18 @@ class Store:
                    FROM events WHERE run_id=%s AND seq>%s ORDER BY seq""",
                 (run_id, after),
             ).fetchall()
+            request = _event(db, run, "run.queued")
+            if "exact_result" in request:
+                for row in rows:
+                    if row["kind"] == "run.succeeded":
+                        _require(
+                            row["data"]["result"] == _exact_value(db, run, request), "conflict"
+                        )
+                    elif row["kind"] in ("tool.completed", "answer.deferred"):
+                        # Only the selected value may leave, and only at terminal delivery.
+                        row["data"].pop("result", None)
             if any(r["kind"] == "model.partial" for r in rows):
                 actor = access.active.get()
-                request = _event(db, run, "run.queued")
                 current, rules = authorization.current(db)
                 recipient = request["recipient"]
                 subject, labels, _, _ = authorization.context(db, rules, run, recipient, request)
@@ -3606,6 +3770,7 @@ class Store:
                 "summaries": request.get("summaries"),
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
+                "exact_result": request.get("exact_result"),
                 "required_reads": request.get("required_reads", []),
                 "browser": request.get("browser", False) and self.browser,
                 "desktop": request.get("desktop"),
@@ -4083,7 +4248,7 @@ class Store:
                         rules and version and not names and not menu and not visual and not summary,
                         "policy_tool",
                     )
-                    _capacity(db, run, additional=2)
+                    _capacity(db, run, additional=1 if "exact_result" in request else 2)
                     sampling(db, run, messages, policy_seq)
                 if summary:
                     # A failed turn can quote a document in a question or
@@ -4205,7 +4370,8 @@ class Store:
             return
         try:
             _require(_time_remaining(db, pending), "time_limit")
-            _capacity(db, pending)
+            request = _event(db, pending, "run.queued")
+            _capacity(db, pending, additional=_followup_requests(request))
         except StorageError as exc:
             if str(exc) not in LIMIT_ERRORS:
                 raise
@@ -4363,7 +4529,7 @@ class Store:
             _require(request["mode"] in ("demo", "agent"), "conflict")
             _task_scope(db, run, request, call)
             if request["mode"] == "agent":
-                _capacity(db, run)
+                _capacity(db, run, additional=_followup_requests(request))
             previous = _approved(db, run)
             step = previous["step"] + 1 if previous else 1
             _require(step <= request.get("max_tool_calls", 1), "conflict")
@@ -4435,6 +4601,11 @@ class Store:
                     "workspace_upload": "prepare_upload",
                     "workspace_interact": "interact",
                 }.get(call["name"], "read")
+            if exact := request.get("exact_result"):
+                _match_exact(request, call)
+                if remote:
+                    mcp_calls.check_field(entry, exact["field"])
+                call = {**call, "exact_result": exact, "recipient": request["recipient"]}
             authority = _tool_authority(db, run, call)
             if remote:
                 authorization.remember(db, run["session_id"], set(authority["authority"]["labels"]))
@@ -4580,9 +4751,10 @@ class Store:
             _require(current and current["id"] == approval_id, "conflict")
             _require(_time_remaining(db, run), "time_limit")
             _require(not _expired(db, current), "expired")
-            _capacity(db, run)
             _require(current["effect"] != "input", "conflict")
             old = current["call"]
+            _require("exact_result" not in old, "exact_mismatch")
+            _capacity(db, run)
             _require(_arguments(old) != args, "unchanged")
             call = {"id": str(uuid4()), "name": old["name"], "policy": old["policy"]}
             if old["name"] == "read_document":
@@ -4906,7 +5078,7 @@ class Store:
                 )
                 mcp_tasks.check(task, _task_clock(db))
             _require(not _expired(db, approval), "expired")
-            _capacity(db, run)
+            _capacity(db, run, additional=int("exact_result" not in call))
         client = self._mcp_client(run_id, generation, call)
         args = mcp_calls.Request.model_validate(call["args"])
         entry = mcp_calls.select(client.review(), args)
@@ -4935,7 +5107,7 @@ class Store:
                 _tool_authority(db, run, call, prior=approval)
                 _require(not _outstanding(db, run_id), "mcp_unresolved")
                 _require(not _expired(db, approval), "expired")
-                _capacity(db, run)
+                _capacity(db, run, additional=int("exact_result" not in call))
                 self._append(db, run, "tool.started", op)
 
         with nullcontext() if task else tool_span(approval):
@@ -5381,7 +5553,7 @@ class Store:
                 "conflict",
             )
             if run["mode"] == "agent":
-                _capacity(db, run)
+                _capacity(db, run, additional=int("exact_result" not in call))
             _task_scope(db, run, _event(db, run, "run.queued"), call)
             receipt = _receipt(db, run, approved)
             if receipt:
@@ -6438,15 +6610,18 @@ class Store:
         self,
         run_id: str,
         generation: int,
-        result: str,
+        result: str | None,
         usage: int | None,
         *,
         usage_partial: bool = False,
     ) -> None:
-        _require(isinstance(result, str) and "\x00" not in result)
         tokens = _usage(usage, usage_partial)
         with self._leased(run_id, generation) as (db, run):
             _capacity(db, run, additional=0)
+            request = _event(db, run, "run.queued")
+            if "exact_result" in request:
+                result = _exact_value(db, run, request)
+            _require(isinstance(result, str) and "\x00" not in result)
             if approved := _approved(db, run):
                 _require(_receipt(db, run, approved), "conflict")
             if _read_evidence(db, run)["missing"]:
@@ -6465,7 +6640,8 @@ class Store:
                     self._stop(db, run, "required_check_failed", tokens)
                     return
             answer = {"result": result, **tokens}
-            request = _event(db, run, "run.queued")
+            if "exact_result" in request:
+                answer["untrusted"] = True
             _procedure_scope(db, run, request)
             if (
                 "workspace_guide" in request

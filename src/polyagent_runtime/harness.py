@@ -21,12 +21,12 @@ from langchain_core.messages import AIMessage, ToolMessage, convert_to_openai_me
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
+from pydantic import PrivateAttr, ValidationError
 
 from . import desktop, guidance, mcp_calls, planning
 from . import workspace as ws
 from .gateway import Completion, Gateway, GatewayError, _reject_constant, _unique_object
-from .storage import QUESTION_POLICY, REQUEST_TOKENS, Question
+from .storage import QUESTION_POLICY, REQUEST_TOKENS, Question, Read
 
 PATH = r"^/memories/[a-zA-Z0-9_-]{1,64}\.txt$"
 POLICY = "read-v1"
@@ -46,12 +46,6 @@ register_harness_profile(
         general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
     ),
 )
-
-
-class Read(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    path: str = Field(pattern=PATH)
-    version: int = Field(ge=1, le=2147483647)
 
 
 TOOL_SCHEMA = {

@@ -1,5 +1,6 @@
 """One claim at a time. No local queue or session data survives a claim."""
 
+import json
 import logging
 import os
 from threading import Event
@@ -17,6 +18,21 @@ from .storage import MODES, LimitExceeded, RunPaused, StorageError, Store
 from .telemetry import span
 
 logger = logging.getLogger(__name__)
+
+
+def _requested_call(target, policy):
+    """The caller already resolved a single operation. It still requires approval."""
+    call = {"name": target["tool"], "id": str(uuid4())}
+    if target["tool"] == "read_document":
+        return {**call, "path": target["path"], "version": target["version"], "policy": policy}
+    args = {
+        "kind": "tools",
+        "name": target["name"],
+        "arguments_json": json.dumps(
+            target["arguments"], ensure_ascii=False, separators=(",", ":")
+        ),
+    }
+    return {**call, "args": args, "policy": mcp_calls.POLICY}
 
 
 class _RunGateway:
@@ -304,6 +320,17 @@ class Worker:
                         answer["result"],
                         answer["usage"],
                         usage_partial=answer.get("usage_partial", False),
+                    )
+                    return True
+                if target := job.get("exact_result"):
+                    renew()
+                    if not job["approved"]:
+                        call = _requested_call(target, self.store.policy)
+                        self.store.request_approval(run, generation, call, APPROVAL_SECONDS)
+                        return True
+                    execute(job["approved"])
+                    self.store.finish(
+                        run, generation, None, usage.total, usage_partial=usage.partial
                     )
                     return True
                 if job.get("frame") or job.get("speech"):
