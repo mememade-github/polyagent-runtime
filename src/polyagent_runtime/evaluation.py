@@ -672,10 +672,9 @@ def _compare(client, port, token, row, task):
     if run["guest_allocated"] or run["unconfirmed_command"]:
         return "unresolved"
     different_edits = row["choices"].get("different_edits", 0)
-    if (
-        row["choices"]["arguments_matched"] + different_edits != len(task.steps)
-        or row["choices"]["proposed"] != len(task.steps)
-    ):
+    if row["choices"]["arguments_matched"] + different_edits != len(task.steps) or row["choices"][
+        "proposed"
+    ] != len(task.steps):
         row["effects_match"] = False
         return "wrong_proposals"
     files = target = None
