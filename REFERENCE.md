@@ -964,6 +964,63 @@ The worker has no health check. It checks its roles and the gateway at startup a
 
 With `--profile traces` before `up` and `RUNTIME_TRACE=otlp` in the environment file, Jaeger joins the stack. It keeps spans in memory until the container stops, and its UI is not published. Query `http://jaeger:16686/api/v3/traces` with the [parameters above](#local-traces) from a container on the stack's `app` network. `docker compose -f deploy/compose.yaml --env-file "$env_file" down` stops the stack and keeps the database volume.
 
+### Commission a disconnected host
+
+This trial covers a governed agent with document tools and local tracing. Use synthetic inputs. The runtime bundle supplies four Linux amd64 images. Provision the inference service independently. Workspaces, guest and browser images, approved checkers and their dependencies require separate qualification and are disabled here.
+
+**Prepare on the build host**
+
+Use a clean reviewed checkout and a dedicated build daemon. Stage the pinned PostgreSQL and Jaeger images from `deploy/compose.yaml` and build the runtime and LiteLLM with the [stack instructions](#container-stack). Confirm their full local image IDs with `docker image inspect`. Verify the source revision, build inputs, terms, dependency lock and absence of credentials in the images. Allow no concurrent changes to the staging tags. Use Python 3.11 or later.
+
+Prepare a JSON inventory outside Git with exactly these fields.
+
+| Field | Evidence supplied by the operator |
+| --- | --- |
+| `upstream` | The isolated service URL of the form `http://inference:8100/v1` with a single service name |
+| `profile` | Approved served profile name |
+| `model_sha256`, `template_sha256` | Lowercase SHA-256 of the approved model artifact or model manifest and of the conversation template |
+| `terms_sha256` | Lowercase SHA-256 of the reviewed license and distribution record for the complete release |
+
+```sh
+python3 deploy/offline.py pack "$out" --runtime "$runtime_id" --proxy "$proxy_id" --inventory "$inventory"
+```
+
+Use an existing private output directory outside the checkout. The command prints the bundle location and manifest SHA-256. Review the manifest, image IDs, stack, pricing file fingerprint, license, proxy configuration and package lock. Authenticate the manifest fingerprint and importer independently of the transfer medium. Preserve the separate deployment records and artifacts. Inventory entries are declarations. Verify the actual files and terms at the inference host before use. The bundled pricing map cannot establish the provider's bill.
+
+**Install on the disconnected target**
+
+Use a new Linux amd64 Docker Engine with the classic `overlay2` store, Compose and Python 3.11 or later. Verify the clock before issuing credentials or admitting leases. Deny external routes at the host and upstream. Use an exclusive daemon with no extra networks, containers, volumes or images. Mount the verified bundle read-only. Run the independently trusted importer from outside the bundle.
+
+```sh
+python3 deploy/offline.py install "$bundle" --sha256 "$approved_manifest_hash"
+```
+
+Stop on any failure. Discard a partially populated test host after collecting evidence. Generate new passwords, gateway key and API identities locally using the variables in the [stack table](#container-stack). Use separate submitter and reviewer IDs and keys. Keep the environment file outside the bundle with owner-only permissions. Use a clean environment. Leave the project name, networks, upstream, mode and tracing settings as supplied. The two internal bridges are `cold_app` and `cold_model`.
+
+```sh
+cold_stack() {
+  docker compose --env-file "$env_file" -f "$bundle/stack.json" "$@"
+}
+cold_stack up --no-build --pull never -d --wait db jaeger litellm
+cold_stack run --rm -T --no-deps migrate
+```
+
+Attach only the approved inference service to `cold_model` using the name in the inventory. Verify all members of both networks. Inspect the deployment with the worker configuration before enrolling it.
+
+```sh
+cold_stack run --rm -T --no-deps --entrypoint polyagent-runtime worker inspect-deployment
+```
+
+Independently check all returned fields. Prepare the [policy](#govern-model-and-tool-calls) with `network` set to `offline`, exactly this target with `external` false, and only the subject and tool grants needed for the trial. To receive spans, authorize trace delivery and set the collector to `http://jaeger:4318/v1/traces`.
+
+```sh
+cold_stack run --rm -T --no-deps migrate install-policy /dev/stdin --if-version 0 < "$policy"
+cold_stack up --no-build --pull never -d --wait
+cold_stack ps
+```
+
+Check the worker after startup. From a trusted client inside the application network verify readiness and one approved read. Compare the approval ID, digest and call ID with the single `tool.completed` receipt for that read. Match its result to the approved document revision and content. Check the two model requests and the corresponding trace. Restart the API and worker under the same policy and repeat. Then remove the read grant in a new policy revision using the current version. Confirm that the next model request omits the tool and a proposed read cannot obtain an approval or receipt. Allow for batched trace delivery. If a query returns 404 with `No traces found`, retry the query for a bounded interval. Report missing spans if the interval expires. Verify all actual recipients and failed connection attempts separately. Internal bridges and a successful start alone cannot establish absence of attempted downloads. Keep the original registration and state volume for recovery. Do not reinstall the initial policy on restart.
+
 ## Session workspaces
 
 Use synthetic inputs on a dedicated test installation. Provision and qualify the [guest image](#disposable-kvm-executor) first. Run the migration. Use `RUNTIME_MODE=agent` and the same operator-approved `RUNTIME_KVM_IMAGE` (full `sha256:` image ID) on the API and the worker. Run `serve --external-worker` without Docker access. On the trusted control host set `RUNTIME_KVM_GID` to the numeric group of the local KVM device and run `work` or `once`. Never mount the control socket in the trial stack. The API readiness check does not test the external worker or KVM. A mismatched worker leaves a run queued. Verify the model service accepts all seven [strict definitions](ARCHITECTURE.md#tool-generation-decision) with both choice modes before relying on this mode. Record the exact definitions in order and distinguish runtime length checks from constraints enforced during generation. In a workspace trial, offer workspace tools first, followed by the versioned memory reader and then any enabled question tool. Check that the model preserves the listed file path. Try a separate memory document with the same filename and verify both approvals and results. The scripted integration test does not qualify a model.
