@@ -32,6 +32,7 @@ class Step(ws.Arguments):
         "ask_user",
         "mcp_request",
         "read_document",
+        "workspace_list",
         "workspace_read",
         "workspace_patch",
         "read_output",
@@ -102,6 +103,10 @@ class Task(ws.Arguments):
                     ws.Interact.model_validate({**step.args, "reference": "previous"})
                 else:
                     ws.TOOLS[step.tool].model_validate(step.args)
+                if step.tool == "workspace_list" and step.output is not None:
+                    page = json.loads(step.output, object_pairs_hook=unique_fields)
+                    _require(isinstance(page, dict) and page.keys() == {"matches", "next"})
+                    _require(isinstance(page["matches"], list))
                 if step.tool == "workspace_patch":
                     _require(not self.request.get("patch_hook"))
                     if step.output is not None:
@@ -576,11 +581,18 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
     elif step.tool in ("workspace_browser", "workspace_interact"):
         _browser_output(call, result, step, navigation, previous)
         return call, result["command"]
-    elif step.tool == "read_output":
+    elif step.tool in ("workspace_list", "workspace_read", "read_output"):
+        if step.tool != "read_output":
+            page = ws.observe(files, step.tool, step.args)
+        if step.tool == "workspace_list":
+            _require(
+                _digest(json.loads(step.output, object_pairs_hook=unique_fields)) == _digest(page)
+            )
+        else:
+            _require(page["text"] == step.output)
         expected = {**page, "version": call["version"]}
         _require(
-            page["text"] == step.output
-            and _digest({k: v for k, v in result.items() if k != "content"}) == _digest(expected)
+            _digest({k: v for k, v in result.items() if k != "content"}) == _digest(expected)
             and _digest(json.loads(result["content"], object_pairs_hook=unique_fields))
             == _digest(expected)
         )
@@ -591,11 +603,6 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             _digest(result["data"]) == _digest(data)
             and _digest(json.loads(result["content"], object_pairs_hook=unique_fields))
             == _digest(expected)
-        )
-    elif step.tool == "workspace_read":
-        observed = ws.observe(files, step.tool, step.args)
-        _require(
-            observed["text"] == step.output and all(result[k] == v for k, v in observed.items())
         )
     else:
         _require(result["content"] == step.output)

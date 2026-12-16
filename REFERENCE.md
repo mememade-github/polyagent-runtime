@@ -1738,7 +1738,8 @@ List steps in order. Supply the exact arguments and the observed value you expec
 | `read_document` | `path`, `version` | Document contents |
 | `mcp_request` | `kind`, `name`, `arguments_json` | JSON text of the expected returned data. Freeze the alias and policy revision in the request. The comparison checks the admitted definition, grant, dispatch, any recorded task transitions and returned data. Verify external effects separately. |
 | `read_output` | `step`, `stream`, `offset`, `length` | Exact page from a previously verified command in the same suite case. The command itself must satisfy the usual output and exit checks. |
-| `workspace_read` | `path`, `offset` | Text in this page. The evaluator checks the file digest and next offset against the exported revision. |
+| `workspace_list` | `query`, `offset` | JSON text containing the expected ordered `matches` and `next`, e.g. `{"matches":[],"next":null}`. Use an empty query to list files. The evaluator compares the receipt and its serialized content with the page reconstructed from the exported revision. |
+| `workspace_read` | `path`, `offset` | Text in this page. The evaluator checks the text, file digest and next offset in both the receipt and its serialized content against the exported revision. |
 | `workspace_patch` | Ordered `changes` with exact arguments | Lowercase SHA-256 digest of the complete expected workspace after this edit. Use a job without patch hooks. |
 | `run_command` | `argv` | Exact nonempty standard output, including trailing newlines. Requires dispatch of the expected input, normal exit with code zero and untruncated streams by default. |
 | `workspace_browser` | Exact [navigation and file arguments](#observe-local-pages) | Complete, nonempty accessibility text for the selected frame |

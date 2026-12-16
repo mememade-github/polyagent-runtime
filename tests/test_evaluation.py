@@ -166,6 +166,15 @@ def test_artifact_expectation_requires_successful_build(argv, output, failure):
     "fault,verdict",
     [
         (None, "passed"),
+        ("list", "passed"),
+        ("list_denied", "passed"),
+        ("list_missing", "unverified_effects"),
+        ("list_expected", "unverified_effects"),
+        ("list_receipt", "unverified_effects"),
+        ("list_copy", "unverified_effects"),
+        ("list_duplicate", "unverified_effects"),
+        ("list_search", "passed"),
+        ("read_copy", "unverified_effects"),
         ("build", "passed"),
         ("build_changed", "unverified_effects"),
         ("build_missing", "unverified_effects"),
@@ -219,6 +228,43 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
         events[1][1]["origin"] = "required_check"
     session = str(uuid4())
     revisions, version = {1: tree}, 1
+    if fault and (fault.startswith("list") or fault == "read_copy"):
+        digest = sha256(b"example").hexdigest()
+        tool = "workspace_list"
+        args = {"query": "", "offset": 0}
+        match = {"path": "a", "sha256": digest}
+        if fault == "list_search":
+            args["query"] = "ample"
+            match.update(line=1, text="example", line_sha256=digest)
+        page = {"matches": [match], "next": None}
+        output = json.dumps(page)
+        if fault == "read_copy":
+            tool = "workspace_read"
+            args = {"path": "a", "offset": 0}
+            output = tree["a"]
+            page = {"text": output, "next": None, "sha256": digest}
+        if fault == "list_expected":
+            output = json.dumps({**page, "matches": []})
+        proposal = events[1][1]
+        proposal["effect"] = "read"
+        proposal["call"].pop("input_sha256")
+        proposal["call"].update(name=tool, args=args)
+        task["steps"] = [{"tool": tool, "args": args, "output": output}]
+        result = {"version": 1, **page}
+        result["content"] = json.dumps(result)
+        if fault == "list_receipt":
+            result["matches"] = []
+        if fault in ("list_copy", "read_copy"):
+            result["content"] = json.dumps({"version": 1, **page, "next": 1})
+        if fault == "list_duplicate":
+            result["content"] = '{"next":2,' + result["content"][1:]
+        events[4][1]["result"] = result
+        events.pop(3)  # Observations have no command dispatch.
+        if fault == "list_missing":
+            events.pop(3)
+        if fault == "list_denied":
+            task["steps"][0]["output"] = task["answer"] = None
+            events[2:] = [("approval.rejected", events[2][1])]
     if fault and fault.startswith(("build", "export")):
         export = fault.startswith("export")
         argv = ["python-export", "result.txt", "a"] if export else ["python-build", "a"]
