@@ -853,7 +853,7 @@ ALTER POLICY event_writer ON events WITH CHECK (
                     AND r.deadline <= clock_timestamp()))
         WHEN 'polyagent_worker' THEN kind IN (
             'run.paused', 'answer.deferred', 'preview.dispatch', 'preview.result', 'terminal.ready', 'terminal.output', 'terminal.dispatch', 'terminal.ack', 'terminal.withheld', 'terminal.cell',
-            'hook.started', 'hook.checked', 'mcp.created', 'mcp.progress', 'mcp.sampling', 'mcp.sample', 'mcp.prompt', 'mcp.sending', 'mcp.sent', 'policy.model', 'context.compacted', 'model.partial', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
+            'hook.started', 'hook.checked', 'mcp.created', 'mcp.progress', 'mcp.sampling', 'mcp.sample', 'mcp.prompt', 'mcp.sending', 'mcp.sent', 'policy.model', 'model.overload', 'context.compacted', 'model.partial', 'run.claimed', 'approval.requested', 'input.requested', 'tool.started', 'tool.completed', 'command.returned', 'run.succeeded', 'run.failed', 'limit.exceeded')
             OR (kind='approval.expired' AND EXISTS (
                 SELECT FROM approvals a WHERE a.id=events.data->>'id' AND a.run_id=events.run_id
                   AND a.digest=events.data->>'digest' AND a.expires_at <= clock_timestamp()))

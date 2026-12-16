@@ -605,8 +605,23 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         _require(call["path"] not in authorization.unavailable(db, rules), "memory_changed")
         results.update(_memory_labels(db, call["path"], call["version"]))
     check_access()
+    disclosure = {}
+    if rules.alternates:
+        # Show the policy ceiling for the result. Other conditions and
+        # classifications at the actual send can still narrow this set.
+        eligible = rules.eligible(subject, labels | results)[0]
+        disclosure["model_recipients"] = [
+            {
+                "target": key,
+                "deployment": rules.targets[key].deployment,
+                "external": rules.targets[key].external,
+                "region": rules.targets[key].region,
+            }
+            for key in sorted(eligible)
+        ]
     return {
         "authority": {
+            **disclosure,
             "version": version,
             "subject": actor,
             "purpose": subject.purpose,
@@ -3470,12 +3485,108 @@ class Store:
         with self._transaction("worker") as db:
             return bool(db.execute("SELECT 1 FROM model_policies LIMIT 1").fetchone())
 
+    def alternate(
+        self,
+        run_id,
+        generation,
+        ordinal,
+        version,
+        error,
+        destination,
+        messages,
+        tools,
+        choice,
+        limit,
+    ):
+        """Authorize even the alternate probe before it can receive a credential."""
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            current, rules = authorization.current(db)
+            _require(current == version and rules, "policy_changed")
+            previous = db.execute(
+                """SELECT e.data FROM model_attempts m JOIN events e
+                       ON e.run_id=m.run_id AND e.seq=m.policy_seq
+                       WHERE m.run_id=%s AND m.generation=%s AND m.ordinal=%s
+                       AND m.finished_at IS NOT NULL AND m.tokens IS NULL AND e.kind='policy.model'""",
+                (run_id, generation, ordinal),
+            ).fetchone()
+            _require(previous and error in ("http_429", "http_503"), "conflict")
+            first = previous["data"]
+            source = first["target"]
+            queued = _event(db, run, "run.queued")
+            route = rules.alternates.get(source)
+            info = {"attempt": ordinal, "error": error, "version": current, "source": source}
+            if not route or any(
+                key in queued for key in ("workstation", "arrival", "procedure", "mcp_sampling")
+            ):
+                self._append(db, run, "model.overload", {**info, "decision": "no_alternate"})
+                return None
+            target = rules.targets[route.target]
+            subject = rules.subject((run["tenant_id"], run["user_id"]), first["subject"])
+            allowed = rules.eligible(subject, set(first["labels"]))
+            contract = authorization.qualification(
+                rules.targets[source],
+                target,
+                tools,
+                choice,
+                limit,
+                evidence=route.evidence,
+                max_input_bytes=route.max_input_bytes,
+            )
+            size = len(
+                json.dumps([messages, tools], ensure_ascii=False, separators=(",", ":")).encode()
+            )
+            bound = {"model": target.model, "url": target.url}
+            if target.wire:
+                bound["wire"] = target.wire
+            if not allowed or route.target not in allowed[0] or destination != bound:
+                decision = "policy_destination"
+            elif size > route.max_input_bytes:
+                decision = "context_limit"
+            elif contract not in route.contracts:
+                decision = "unqualified"
+            else:
+                decision = "allowed"
+            self._append(
+                db,
+                run,
+                "model.overload",
+                {
+                    **info,
+                    "target": route.target,
+                    "contract": contract,
+                    "evidence": route.evidence,
+                    "input_bytes": size,
+                    "region": target.region,
+                    "decision": decision,
+                },
+            )
+            if decision != "allowed":
+                return None
+            return {
+                "attempt": ordinal,
+                "version": version,
+                "target": route.target,
+                "tools": first["tools"],
+                "labels": first["labels"],
+            }
+
     def begin_model(
-        self, run_id, generation, destination, messages, names, *, menu=None, sampling=None
+        self,
+        run_id,
+        generation,
+        destination,
+        messages,
+        names,
+        *,
+        menu=None,
+        sampling=None,
+        replacement=None,
     ):
         """Take a single policy snapshot for admission, audit and cost reservation."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
             version, rules = authorization.current(db)
+            if replacement:
+                _require(version == replacement["version"] and rules, "policy_changed")
             _memory_lock(db, (run["tenant_id"], run["user_id"]))
             _require(not _stale_history(db, run["session_id"]), "memory_changed")
             # A replacement preserves an active run's original receipt. An
@@ -3620,8 +3731,15 @@ class Store:
                     and not _can_stream(rules, subject, labels)
                 ):
                     reason = "policy_access"
-                elif target not in permissions[0]:
+                elif (
+                    target not in permissions[0] or replacement and target != replacement["target"]
+                ):
                     reason = "policy_destination"
+                elif replacement and (
+                    sorted(permitted) != replacement["tools"]
+                    or sorted(labels) != replacement["labels"]
+                ):
+                    reason = "policy_changed"
                 elif speech:
                     if (
                         names
@@ -3682,6 +3800,7 @@ class Store:
                         "labels": sorted(labels),
                         "target": target,
                         "deployment": rules.targets[target].deployment if target else None,
+                        **({"alternate_for": replacement["attempt"]} if replacement else {}),
                         "tools": sorted(permitted) if not reason else [],
                         "decision": reason or "allowed",
                         **(

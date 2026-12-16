@@ -47,6 +47,10 @@ class GatewayError(ValueError):
         self.detail = detail or TokenDetail()
 
 
+class Overload(GatewayError):
+    """A bounded, deployment-specific proxy refusal before any stream."""
+
+
 class Completion(NamedTuple):
     text: str
     call: dict | None
@@ -352,6 +356,41 @@ def _received_usage(data: bytearray) -> tuple[int | None, TokenDetail]:
     return seen.get("total"), seen.get("detail", TokenDetail())
 
 
+def _overload(response, expected, deadline):
+    code = response.status_code
+    if (
+        not expected
+        or code not in (429, 503)
+        or response.headers.get_list("x-litellm-model-id") != [expected["x-litellm-model-id"]]
+        or any(response.headers.get_list(k) not in ([], [v]) for k, v in expected.items())
+        or response.headers.get("content-type", "").split(";")[0].lower().strip()
+        != "application/json"
+    ):
+        return False
+    raw = bytearray()
+    for block in response.iter_bytes():
+        if len(raw) + len(block) > 8192 or monotonic() > deadline:
+            return False
+        raw.extend(block)
+    try:
+        body = json.loads(
+            raw.decode(), object_pairs_hook=_unique_object, parse_constant=_reject_constant
+        )
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(body, dict) or body.keys() != {"error"}:
+        return False
+    error = body["error"]
+    return (
+        isinstance(error, dict)
+        and error.keys() <= {"message", "code", "type", "param"}
+        and error.get("param") is None
+        and isinstance(error.get("message"), str)
+        and error.get("code") in (code, str(code))
+        and error.get("type") == ("throttling_error" if code == 429 else "internal_server_error")
+    )
+
+
 def _bad_request(response: httpx.Response) -> str:
     """Name a refused strict field or a refused `parallel_tool_calls: false`.
     Never record or log the body."""
@@ -431,10 +470,12 @@ class Gateway:
         *,
         transport: httpx.BaseTransport | None = None,
         wire: str = "chat",
+        alternate: "Gateway | None" = None,
     ):
         if wire not in ("chat", "messages"):
             raise GatewayError("invalid_gateway_wire")
         self.wire = wire
+        self.alternate = alternate
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
             raise GatewayError("invalid_model")
@@ -487,6 +528,8 @@ class Gateway:
                     if response.status_code == 400 and body is not None:
                         raise GatewayError(_bad_request(response))
                     if response.status_code != 200:
+                        if body is not None and _overload(response, expected, deadline):
+                            raise Overload(f"http_{response.status_code}")
                         raise GatewayError(f"http_{response.status_code}")
                     media = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     if body is not None and media != "text/event-stream":
@@ -530,6 +573,8 @@ class Gateway:
                         # discard the response and never try a different deployment.
                         raise GatewayError("deployment_mismatch")
                     return result.decode("utf-8")
+        except Overload:
+            raise
         except GatewayError as exc:
             code = str(exc)
         except httpx.TimeoutException:

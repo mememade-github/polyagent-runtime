@@ -1,6 +1,7 @@
 """Operator-owned classifications. Only the intersection of current grants can be used."""
 
 import json
+from hashlib import sha256
 from ipaddress import ip_address
 from typing import Annotated, Literal
 
@@ -18,7 +19,17 @@ class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class Alternate(Record):
+    target: Name
+    evidence: str = Field(pattern="^[0-9a-f]{64}$")
+    max_input_bytes: int = Field(ge=1, le=8 << 20)
+    contracts: list[Annotated[str, Field(pattern="^[0-9a-f]{64}$")]] = Field(
+        min_length=1, max_length=64
+    )
+
+
 class Target(Record):
+    region: Name | None = Field(default=None, exclude_if=lambda x: x is None)
     wire: Literal["messages"] | None = Field(default=None, exclude_if=lambda v: v is None)
     vision: bool = Field(default=False, exclude_if=lambda value: not value)
     url: str
@@ -129,7 +140,31 @@ class Source(Record):
         )
 
 
+def qualification(
+    primary: Target,
+    secondary: Target,
+    tools: list,
+    choice: str | None,
+    limit: int,
+    *,
+    evidence: str,
+    max_input_bytes: int,
+):
+    """Bind operator qualification to both deployments and the unchanged tool surface."""
+    config = [
+        primary.model_dump(),
+        secondary.model_dump(),
+        tools,
+        choice,
+        limit,
+        evidence,
+        max_input_bytes,
+    ]
+    return sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 class Rules(Record):
+    alternates: dict[Name, Alternate] = Field(default_factory=dict, exclude_if=lambda x: not x)
     peers: dict[Name, Peer] = Field(default_factory=dict, exclude_if=lambda v: not v)
     patch_hooks: dict[Name, guidance.PatchHook] = Field(
         default_factory=dict, exclude_if=lambda v: not v
@@ -226,6 +261,22 @@ class Rules(Record):
                 or (self.network == "offline" and target.external)
             ):
                 raise ValueError("invalid_destination")
+        for source, route in self.alternates.items():
+            a, b = self.targets.get(source), self.targets.get(route.target)
+            if (
+                not a
+                or not b
+                or source == route.target
+                or a.model != b.model
+                or not a.region
+                or a.region != b.region
+                or a.vision
+                or b.vision
+                or a.url == b.url
+                or a.deployment == b.deployment
+                or a.upstream == b.upstream
+            ):
+                raise ValueError("invalid_alternate")
         for alias, peer in self.peers.items():
             author = self.subject((peer.tenant, peer.user), peer.actor)
             if (
@@ -333,7 +384,7 @@ class Rules(Record):
             (
                 key
                 for key, t in self.targets.items()
-                if t.model_dump(exclude={"external", "vision"}) == destination
+                if t.model_dump(exclude={"external", "vision", "region"}) == destination
             ),
             None,
         )

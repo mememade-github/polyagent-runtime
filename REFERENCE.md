@@ -825,6 +825,33 @@ For every class involved, explicitly set `delivery` to the allowed channels. Opt
 
 For a [paired transfer](#transfer-a-workstation-run), install identical rules on both services and register both operators, the receiver and each permitted deployment. Review the server policy version, selection and manifest together. If either service changes policy, obtain the current signed target and check for any prior acceptance before trying again. A change to a sealed manifest requires reconciliation. A source policy change cannot recall a packet already issued. Keep both policies current and expire outstanding packets before relying on a source-only change. Keep the original synthetic-only restriction and separate approval.
 
+### Qualify an alternate model
+
+This option can disclose the same text to **two recipients**, including a document, approved tool results, context and history. Keep it off unless both have been approved. Stop old workers and run `migrate` to enable the worker's overload event. Use a dedicated database for a pool with the same primary, alternate and deployment policy. Keep retries and fallback disabled on both proxies.
+
+1. Qualify two separate single-deployment proxies under one role alias. Inspect each independently. Register their targets as usual, including `wire` for Messages. Require distinct proxy URLs, upstream URLs and deployment IDs, and set the same verified `region` on both targets. Check the actual recipients, location and network boundary. An offline policy rejects any external target.
+2. On the intended builds observe the exact tool set, strict schema enforcement, template, parser, context and output limits, single-call proposal and final choice with calls disabled. Exercise both protocols with the same task and compare actual input, output and usage. Keep the reviewed record privately. Take its SHA-256 digest as `evidence`. Requalify after a change. An operator can enter an incorrect digest or region. The runtime cannot prove where a service runs or what a provider enforces.
+3. Choose a conservative `max_input_bytes` within both tested contexts. Measure the compact UTF-8 JSON array `[messages,tools]` before wire conversion with `ensure_ascii=False`. Use the effective ordered tool definitions after policy filtering and discovery. Check the actual template and token limits independently. Each permitted choice needs a separate contract. For a read-only turn with no other tools, prepare the following entry in the private operator policy. Here `rules` contains both inspected targets and `record` is the path to the reviewed evidence.
+
+```python
+from hashlib import sha256
+from polyagent_runtime.authorization import Alternate, qualification
+from polyagent_runtime.harness import TOOL
+
+pair = (rules.targets["primary"], rules.targets["other"])
+limits = {"evidence": sha256(record.read_bytes()).hexdigest(), "max_input_bytes": 3000}
+rules.alternates["primary"] = Alternate(
+    target="other",
+    **limits,
+    contracts=[qualification(*pair, [TOOL], choice, 1024, **limits)
+               for choice in ("auto", "none")],
+)
+```
+
+4. Enable both targets only on the permitted data classes and install the reviewed policy. On workers set `RUNTIME_ALTERNATE_URL` to the second keyed proxy base ending in `/v1`. Supply its own `RUNTIME_ALTERNATE_KEY` and select `RUNTIME_ALTERNATE_WIRE` (`chat` by default or `messages`). The role uses the same `RUNTIME_MODEL`. Omit all three alternate settings to disable switching. Readiness checks the primary. The worker checks the second proxy only after an eligible refusal.
+5. Inspect `approval.authority.model_recipients` when the policy defines alternates. It lists the upper bound of targets permitted by the known classes for that result at the displayed policy version. The reviewer approves the operation. Current policy controls actual delivery. Inspect the later `policy.model` events as further restrictions can apply.
+6. Reconcile the attempt numbers and policy event sequence numbers. A supported proxy refusal requires status 429 with `throttling_error` or 503 with `internal_server_error`, matching code and deployment ID, and no conflicting route headers. Check `model.overload` for the primary attempt, decision, qualification and candidate. Only a separate allowed `policy.model` event with `alternate_for` can lead to the second send. The alternate cannot trigger another switch. Check both receivers even if the primary rejected the request. Count each unreported attempt as a full budget reservation, with billing unknown. Use the recipient records for actual charges. Never infer receipt from an admission event alone.
+
 ### Use a Messages deployment
 
 Use a separate trusted LiteLLM proxy for this optional text and tool route. Install a [policy](#govern-model-and-tool-calls) before use. Do not enable vision. Workers in one database can claim the same mode. To pin every turn to a single deployment, run only workers configured for that deployment there.

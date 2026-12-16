@@ -54,10 +54,22 @@ def route() -> tuple[str, Gateway | None]:
     if mode not in ("local", "agent"):
         raise SystemExit("RUNTIME_MODE must be demo, local or agent")
     # Only a keyed model gateway. The readiness check refuses an unauthenticated endpoint.
+    alternate = None
+    if any(
+        k in os.environ
+        for k in ("RUNTIME_ALTERNATE_URL", "RUNTIME_ALTERNATE_KEY", "RUNTIME_ALTERNATE_WIRE")
+    ):
+        alternate = Gateway(
+            required("RUNTIME_ALTERNATE_URL"),
+            required("RUNTIME_MODEL"),
+            required("RUNTIME_ALTERNATE_KEY"),
+            wire=os.getenv("RUNTIME_ALTERNATE_WIRE", "chat"),
+        )
     gateway = Gateway(
         required("RUNTIME_BASE_URL"),
         required("RUNTIME_MODEL"),
         required("RUNTIME_GATEWAY_KEY"),
+        alternate=alternate,
         wire=os.getenv("RUNTIME_WIRE", "chat"),
     )
     return mode, gateway

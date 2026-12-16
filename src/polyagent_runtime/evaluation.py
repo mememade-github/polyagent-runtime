@@ -554,7 +554,7 @@ def _effects(events):
                 and data.get("generation") == event["generation"]
             )
             paused = event["seq"]
-        elif kind not in {"run.claimed", "policy.model"}:
+        elif kind not in {"run.claimed", "policy.model", "model.overload"}:
             if kind in ("approval.requested", "mcp.prompt", "mcp.sample"):
                 waiting = True
             if kind in ("approval.granted", "mcp.decision", "mcp.release"):

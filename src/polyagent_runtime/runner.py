@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from . import desktop, mcp_calls, mcp_client, mcp_tasks
 from .executor import Executor
-from .gateway import Gateway, GatewayError, TokenDetail
+from .gateway import Gateway, GatewayError, Overload, TokenDetail
 from .harness import Usage, invoke
 from .storage import MODES, LimitExceeded, RunPaused, StorageError, Store
 from .telemetry import span
@@ -21,7 +21,8 @@ logger = logging.getLogger(__name__)
 class _RunGateway:
     """Account each outbound request, including a correction or an interrupted stream."""
 
-    def __init__(self, gateway, store, run, generation, *, partial=False):
+    def __init__(self, gateway, store, run, generation, *, partial=False, usage=None):
+        self.usage = usage
         self.partial = partial
         self.gateway, self.store = gateway, store
         self.run, self.generation = run, generation
@@ -51,15 +52,51 @@ class _RunGateway:
                 else d
                 for d in definitions
             ]
-        ordinal, version, names, frame = self.store.begin_model(
-            self.run,
-            self.generation,
-            destination,
-            args[0],
-            {d["function"]["name"] for d in definitions},
-            **({"menu": menu} if menu else {}),
-            **({"sampling": sampling} if sampling else {}),
-        )
+
+        def admit(target, replacement=None):
+            return self.store.begin_model(
+                self.run,
+                self.generation,
+                target,
+                args[0],
+                {d["function"]["name"] for d in definitions},
+                menu=menu,
+                sampling=sampling,
+                replacement=replacement,
+            )
+
+        admitted = admit(destination)
+        try:
+            return self._attempt(
+                self.gateway, destination, admitted, definitions, args, kwargs.copy()
+            )
+        except Overload as refusal:
+            ordinal, version, names, frame = admitted
+            alternate = self.gateway.alternate
+            if not (version and alternate and self.usage is not None) or sampling or frame:
+                raise
+            self.usage.add(None)
+            self.store.renew(self.run, self.generation, 120)
+            permit = self.store.alternate(
+                self.run,
+                self.generation,
+                ordinal,
+                version,
+                str(refusal),
+                alternate.destination,
+                args[0],
+                [d for d in definitions if d["function"]["name"] in names],
+                kwargs.get("tool_choice"),
+                kwargs["max_tokens"],
+            )
+            if permit is None:
+                raise
+        alternate.check()
+        target = alternate.deployment()
+        return self._attempt(alternate, target, admit(target, permit), definitions, args, kwargs)
+
+    def _attempt(self, gateway, destination, admitted, definitions, args, kwargs):
+        ordinal, version, names, frame = admitted
         if version:
             kwargs["deployment"] = destination["deployment"]
             kwargs["upstream"] = destination["upstream"]
@@ -102,7 +139,7 @@ class _RunGateway:
             tokens = None
             detail = TokenDetail()
             try:
-                response = self.gateway.complete(*args, **kwargs)
+                response = gateway.complete(*args, **kwargs)
                 tokens = response.usage_total
                 detail = response.detail
                 if publication_error is not None:
@@ -266,6 +303,7 @@ class Worker:
                         run,
                         generation,
                         partial=job.get("partial_output", False),
+                        usage=usage,
                     )
                     if self.gateway
                     else None
