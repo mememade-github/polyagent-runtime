@@ -195,6 +195,34 @@ Select up to 16 files explicitly from the root through the named directory. An e
 
 Register at most 32 skills with unique lowercase names made of letters, digits and single internal hyphens. Each path ends in the registered name followed by `/SKILL.md`. The catalog displays metadata only for skills whose required tools and `workspace_read` are available. Inspect the path, revision and offset at each read approval. The ordinary workspace grants still control every file, including files absent from this catalog. Keep restricted materials out of the workspace. No repository script runs on discovery. Configure the actual tool restrictions in the policy classes. Inspect `run.queued`, `policy.model` and the proposed call together to resolve a conflict. After rotation discard stale proposals and resubmit under the new rules.
 
+### Require checks on workspace patches
+
+Migrate and replace the API and all workers together. Configure the [offline executor](#disposable-kvm-executor) and install a policy. For a subject already allowed to use `workspace_patch`, add the following fields to the policy dictionary before installation. Use a reviewed Python program of up to 8,192 characters, without credentials. The registry can retain earlier versions. Assign approval to another person using a separate credential.
+
+```python
+policy["patch_hooks"] = {
+    "article": {
+        "program": (
+            'import json\n'
+            'from pathlib import Path\n'
+            'change = json.loads(Path("change.json").read_text())\n'
+            'if change["files"].get("article.txt"):\n'
+            '    raise SystemExit(42)\n'
+        ),
+        "paths": ["article.txt"],
+        "seconds": 12,
+    }
+}
+subject["patch_hook"] = "article"
+policy["classes"]["default"]["patch_hooks"] = ["article"]
+```
+
+Replace `default` with the relevant class and grant the alias separately in every applicable class. Register 1 to 32 exact workspace paths. Check the approval's `call.hook` name, policy version, seconds and UTF-8 program SHA-256 against the installed definition. Verify the changed paths, complete diff, image and starting revision. Approving the patch authorizes both inspections of that change. Reject it if any of these inputs is unsuitable.
+
+Each inspection has its own fresh KVM guest. The program reads `change.json` containing `phase` (`before` or `after`) and `files`, the complete contents of each changed path on that side. A missing file is JSON null. The example requires an existing nonempty article on both sides. The second guest sees the proposed result before publication. Reserve exit code 42 for explicit acceptance. Leave both output streams empty. A normal exit with code zero, printed file contents, truncated output or withheld output cannot signal approval. Do not derive the exit code from a file or subprocess. The limit is 1 to 30 seconds per phase including launch, subject to tighter execution and run limits. Cleanup can take longer.
+
+Inspect `GET /runs/{id}/jobs` and the corresponding `hook.started` and `hook.checked` events. A rejected check, timeout, unresolved launch or expired authority prevents publication. A replacement worker can reuse a verified phase of the same approval. Never replay an unresolved launch. Check guest release before submitting new work. Retire a binding by updating the installed policy. Discard old proposals and resubmit affected work. Removing a subject's binding restores ordinary patch rules for **new** work. Remove its patch permission as well to forbid edits. Direct user uploads and other tools do not run these checks.
+
 ### Choose a memory index
 
 Upgrade the API and workers together after migration. An index needs an installed policy. List each memory path under `documents` with its content class. For a project path add an entry such as `"document_projects":{"/memories/red-note.txt":"red"}`. Define `red` as a separate class with the permitted purposes, targets and tools. Add it to the project credential's access and to the corresponding reviewer. A subject can hold at most one project class. Assign separate credential IDs to different projects. Keep project classes and their paths stable. Each logical path belongs to one owner-wide namespace. Use distinct names for different projects. Paths outside this map remain personal to the owner and are subject to their own classification.

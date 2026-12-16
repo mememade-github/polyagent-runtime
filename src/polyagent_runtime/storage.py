@@ -250,6 +250,8 @@ def _sent_history(db, run, messages):
 
 
 def _check_context_version(request, version):
+    if hook := request.get("patch_hook"):
+        _require(hook["policy"] == version, "policy_changed")
     if pin := request.get("procedure"):
         _require(pin["policy"] == version, "policy_changed")
     if "mcp" in request:
@@ -264,14 +266,16 @@ def _changed_guidance(db, session, request):
     if "workspace_image" not in request:
         return False
     guide = request.get("workspace_guide")
+    hook = request.get("patch_hook")
     return db.execute(
         """SELECT 1 FROM sessions s JOIN events q ON q.session_id=s.id
                 JOIN events a ON a.run_id=q.run_id AND a.kind='run.succeeded'
                WHERE s.id=%s AND a.seq>s.history_after AND q.kind='run.queued'
                  AND q.data ? 'workspace_image'
-                 AND (q.data->'workspace_guide') IS DISTINCT FROM %s::jsonb
+                 AND ((q.data->'workspace_guide') IS DISTINCT FROM %s::jsonb
+                   OR (q.data->'patch_hook') IS DISTINCT FROM %s::jsonb)
                LIMIT 1""",
-        (session, Jsonb(guide) if guide else None),
+        (session, Jsonb(guide) if guide else None, Jsonb(hook) if hook else None),
     ).fetchone()
 
 
@@ -553,6 +557,14 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
         _require(authorization.matches(subject, request), "policy_access")
     name = call["name"]
     _require(permissions and name in permissions[1], "policy_tool")
+    if name == "workspace_patch":
+        _require(call.get("hook") == rules.patch_binding(subject, version), "policy_changed")
+        _require(rules.allows_patch(subject, labels), "policy_tool")
+        if hook := call.get("hook"):
+            _require(
+                set(call["changes"]) <= set(rules.patch_hooks[hook["name"]].paths), "policy_tool"
+            )
+            _require(reviewer is None or reviewer != actor, "role_mismatch")
     results = {rules.results[name]}
     if name == mcp_calls.NAME:
         alias = call["server"]
@@ -2281,6 +2293,7 @@ class Store:
                     "memory_index",
                     "workspace_guide",
                     "mcp_policy",
+                    "patch_hook",
                     "continuity_version",
                     "context_plan",
                     "context_summary",
@@ -2424,6 +2437,8 @@ class Store:
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
                 revision, rules = authorization.current(db)
                 subject = rules and rules.subject(owner, recipient)
+                if rules and (hook := rules.patch_binding(subject, revision)):
+                    request["patch_hook"] = hook
                 if subject and subject.workspace_guide:
                     try:
                         request["workspace_guide"] = guidance.build(
@@ -2976,8 +2991,8 @@ class Store:
                 _require(
                     db.execute("SELECT 1 FROM runs WHERE id=%s", (run_id,)).fetchone(), "not_found"
                 )
-            # One allocated guest per session. A run has at most MAX_TOOL_CALLS
-            # commands. Never expose the host container or daemon identifiers.
+            # A patch may launch two guests in sequence. Never expose the
+            # host container or daemon identifiers.
             where = (
                 "g.released_at IS NULL AND g.session_id>%s ORDER BY g.session_id LIMIT %s"
                 if run_id is None
@@ -2986,10 +3001,13 @@ class Store:
             rows = db.execute(
                 sql.SQL("""SELECT g.run_id,g.session_id,g.call_id,s.generation,
                           r.status AS run_status,s.created_at AS dispatched_at,g.released_at,
-                          s.seq AS start_seq,q.data->'call'->>'name' AS tool,
+                          s.seq AS start_seq,CASE WHEN s.kind='hook.started' THEN 'patch_hook.'||(s.data->>'phase')
+                            ELSE q.data->'call'->>'name' END AS tool,
                           (q.data->'call'->>'version')::bigint AS revision,
                           t.data AS terminal,
-                          c.data->'result'->'command'->>'status' AS outcome,
+                          CASE WHEN c.kind='hook.checked' THEN CASE WHEN c.data->'accepted'='true'::jsonb
+                                THEN 'passed' ELSE 'rejected' END
+                              ELSE c.data->'result'->'command'->>'status' END AS outcome,
                           CASE WHEN g.released_at IS NOT NULL THEN 'released'
                                WHEN r.status<>'running' OR s.generation<>r.generation
                                    OR r.lease_until<=statement_timestamp()
@@ -2998,13 +3016,14 @@ class Store:
                                ELSE 'dispatched'
                           END AS state
                    FROM guests g JOIN runs r ON r.id=g.run_id
-                   JOIN events s ON s.run_id=g.run_id AND s.kind='tool.started'
+                   JOIN events s ON s.run_id=g.run_id AND s.kind IN ('tool.started','hook.started')
                        AND s.data->>'call_id'=g.call_id
                    JOIN events q ON q.run_id=g.run_id AND q.kind IN ('approval.requested','approval.revised')
                        AND q.data->>'id'=s.data->>'approval_id'
                    LEFT JOIN events t ON t.run_id=g.run_id AND t.kind='terminal.ready'
                        AND t.data->>'call_id'=g.call_id AND t.generation=s.generation
-                   LEFT JOIN events c ON c.run_id=g.run_id AND c.kind='tool.completed'
+                   LEFT JOIN events c ON c.run_id=g.run_id AND c.kind=CASE WHEN s.kind='hook.started'
+                           THEN 'hook.checked' ELSE 'tool.completed' END
                        AND c.data->>'call_id'=g.call_id
                    WHERE """)
                 + sql.SQL(where),
@@ -3309,10 +3328,12 @@ class Store:
             if "workspace_guide" in request:
                 _, current = authorization.current(db)
                 if current:
-                    grants = authorization.context(
+                    member, labels, _, grants = authorization.context(
                         db, current, run, request.get("recipient"), request
-                    )[-1]
+                    )
                     if grants:
+                        if not current.allows_patch(member, labels):
+                            grants[1].discard("workspace_patch")
                         policy_tools = sorted(grants[1])
             return {
                 **claim,
@@ -3481,7 +3502,7 @@ class Store:
             visual = None
             if rules:
                 request = _event(db, run, "run.queued")
-                if request.get("mcp"):
+                if request.get("mcp") or request.get("patch_hook"):
                     _check_context_version(request, version)
                 _procedure_scope(db, run, request)
                 if request.get("context_plan"):
@@ -3547,6 +3568,13 @@ class Store:
                 if pin := request.get("procedure"):
                     _require(target == pin["target"], "policy_destination")
                     permitted.intersection_update(s["tool"] for s in pin["steps"])
+                if "workspace_patch" in permitted:
+                    _require(
+                        request.get("patch_hook") == rules.patch_binding(subject, version),
+                        "policy_changed",
+                    )
+                    if not rules.allows_patch(subject, labels):
+                        permitted.remove("workspace_patch")
                 if mcp_calls.NAME in permitted and not rules.permits_mcp(subject, labels, alias):
                     permitted.remove(mcp_calls.NAME)
                 guide = request.get("workspace_guide")
@@ -3841,6 +3869,8 @@ class Store:
             elif name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
+                if hook := _event(db, run, "run.queued").get("patch_hook"):
+                    bound["hook"] = hook
             elif name in ("workspace_collect", "workspace_upload"):
                 request = _event(db, run, "run.queued")
                 _require(
@@ -5531,8 +5561,131 @@ class Store:
 
         return handle, observe
 
+    def _check_patch(self, run_id, generation, call, executor):
+        """The before and after views are disposable. Neither guest can commit an edit."""
+        with self._leased(run_id, generation, boundary=True) as (db, run):
+            approval = _approved(db, run)
+            _require(
+                approval
+                and approval["call"] == call
+                and call["name"] == "workspace_patch"
+                and self.workspace_image
+                == executor.image
+                == call["image"]
+                == run["workspace_image"],
+                "conflict",
+            )
+            if _receipt(db, run, approval):
+                return
+            _tool_authority(db, run, call, prior=approval)
+            raw = {k: call[k] for k in ("id", "name", "args", "policy")}
+            bound, tree, updated = self._workspace_target(db, run, raw)
+            _require(bound == call and updated is not None, "conflict")
+            program = authorization.current(db)[1].patch_hooks[call["hook"]["name"]]
+            owner = (run["tenant_id"], run["user_id"])
+
+        def authorized(db, run):
+            _require(_approved(db, run) == approval and not _receipt(db, run, approval), "conflict")
+            _require(not _expired(db, approval), "expired")
+            _tool_authority(db, run, call, prior=approval)
+            _require(
+                _snapshot(db, run["session_id"], body=False)
+                == {"version": call["version"], "digest": call["workspace_sha256"]},
+                "conflict",
+            )
+            _capacity(db, run)
+
+        def phase(name, view):
+            files, argv = program.job(name, call["changes"], view)
+            attempt = _digest([approval["digest"], name])
+            evidence = {
+                "approval_id": approval["id"],
+                "digest": approval["digest"],
+                "phase": name,
+                "call_id": attempt,
+                "input_sha256": sha256(payload(files, argv)).hexdigest(),
+            }
+            with self._leased(run_id, generation, boundary=True) as (db, run):
+                authorized(db, run)
+                log = db.execute(
+                    """SELECT kind,data FROM events WHERE run_id=%s AND
+                    kind IN ('hook.started','hook.checked') AND data->>'call_id'=%s ORDER BY seq""",
+                    (run_id, attempt),
+                ).fetchall()
+                if log:
+                    _require(
+                        [e["kind"] for e in log] == ["hook.started", "hook.checked"]
+                        and log[0]["data"] == evidence
+                        and log[1]["data"] == {**evidence, "accepted": True},
+                        "hook_unresolved",
+                    )
+                    return
+            deadline = time.monotonic() + program.seconds
+
+            def live(db, run):
+                authorized(db, run)
+                _require(time.monotonic() < deadline, "hook_timeout")
+
+            def dispatch(container, daemon):
+                with self._leased(run_id, generation, boundary=True) as (db, run):
+                    live(db, run)
+                    db.execute(
+                        """INSERT INTO guests(run_id,session_id,tenant_id,user_id,call_id,
+                        generation,container_id,daemon_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (run_id, run["session_id"], *owner, attempt, generation, container, daemon),
+                    )
+                    self._append(db, run, "hook.started", evidence)
+
+                def released():
+                    with self._transaction("worker", owner) as db:
+                        db.execute(
+                            """UPDATE guests SET released_at=clock_timestamp()
+                            WHERE run_id=%s AND call_id=%s AND generation=%s AND container_id=%s AND released_at IS NULL""",
+                            (run_id, attempt, generation, container),
+                        )
+
+                return released
+
+            def active():
+                with self._leased(run_id, generation) as (db, run):
+                    live(db, run)
+
+            observed = executor.run(files, argv, before_start=dispatch, check=active)
+            passed = (
+                observed.get("input_sha256") == evidence["input_sha256"]
+                and observed.get("image") == call["image"]
+                and observed.get("status") == "exited"
+                and type(observed.get("code")) is int
+                and observed["code"] == 42
+                and not observed.get("output_withheld")
+                and "export_stdout_sha256" not in observed
+                and observed.get("stdout_truncated") is False
+                and observed.get("stderr_truncated") is False
+                and observed.get("stdout") == observed.get("stderr") == ""
+            )
+            with self._leased(run_id, generation) as (db, run):
+                live(db, run)
+                _require(
+                    db.execute(
+                        """SELECT 1 FROM guests WHERE run_id=%s AND call_id=%s
+                    AND generation=%s AND released_at IS NOT NULL""",
+                        (run_id, attempt, generation),
+                    ).fetchone(),
+                    "hook_unresolved",
+                )
+                self._append(db, run, "hook.checked", {**evidence, "accepted": passed})
+            _require(passed, "hook_rejected")
+
+        try:
+            phase("before", tree)
+            phase("after", updated)
+        except ExecutionError as exc:
+            raise StorageError(str(exc)) from None
+
     def execute_workspace(self, run_id, generation, call, executor: Executor):
         """One atomic observation or edit, or one non-replayable offline launch."""
+        if call.get("hook"):
+            self._check_patch(run_id, generation, call, executor)
         with self._leased(run_id, generation, boundary=True) as (db, run):
             approved = _approved(db, run)
             _require(
@@ -5584,6 +5737,14 @@ class Store:
                             updated,
                             call["version"],
                         )
+                        if call.get("hook"):
+                            stored = _snapshot(db, run["session_id"])
+                            _require(
+                                stored["version"] == call["version"] + 1
+                                and stored["digest"] == call["next_sha256"]
+                                and stored["files"] == updated,
+                                "conflict",
+                            )
                     elif call["name"] == "read_output":
                         result.update(_output_page(db, run, ws.ReadOutput(**call["args"])))
                     else:
@@ -5862,7 +6023,11 @@ class Store:
             answer = {"result": result, **tokens}
             request = _event(db, run, "run.queued")
             _procedure_scope(db, run, request)
-            if "workspace_guide" in request or "continuity_version" in request:
+            if (
+                "workspace_guide" in request
+                or "continuity_version" in request
+                or "patch_hook" in request
+            ):
                 _check_context_version(request, authorization.current(db)[0])
             if request.get("planning"):
                 try:

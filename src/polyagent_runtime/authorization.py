@@ -37,6 +37,7 @@ class Channel(Record):
 
 
 class Subject(Record):
+    patch_hook: Name | None = Field(default=None, exclude_if=lambda v: v is None)
     workspace_guide: guidance.Guide | None = Field(default=None, exclude_if=lambda v: v is None)
     capture: list[Literal["image", "screen", "audio"]] = Field(
         default_factory=list, exclude_if=lambda value: not value
@@ -52,6 +53,7 @@ class Subject(Record):
 
 
 class Class(Record):
+    patch_hooks: list[Name] = Field(default_factory=list, exclude_if=lambda v: not v)
     mcp: list[Name] = Field(default_factory=list, exclude_if=lambda v: not v)
     delivery: list[
         Literal[
@@ -96,6 +98,9 @@ class Source(Record):
 
 
 class Rules(Record):
+    patch_hooks: dict[Name, guidance.PatchHook] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     mcp: dict[Name, mcp_client.Server] = Field(default_factory=dict, exclude_if=lambda v: not v)
     catalog: dict[str, Source] = Field(default_factory=dict, exclude_if=lambda value: not value)
     frames: dict[Literal["image", "screen", "audio", "caption"], Name] = Field(
@@ -150,6 +155,8 @@ class Rules(Record):
                 raise ValueError("invalid_catalog")
         projects = set(self.document_projects.values())
         for s in self.subjects:
+            if s.patch_hook and s.patch_hook not in self.patch_hooks:
+                raise ValueError("unknown_patch_hook")
             if s.workspace_guide and (
                 self.workspace not in s.access
                 or any(not set(entry.requires) <= TOOLS for entry in s.workspace_guide.skills)
@@ -191,12 +198,24 @@ class Rules(Record):
                 raise ValueError("invalid_mcp_registration")
         for item in self.classes.values():
             if (
-                not set(item.mcp) <= self.mcp.keys()
+                not set(item.patch_hooks) <= self.patch_hooks.keys()
+                or not set(item.mcp) <= self.mcp.keys()
                 or not set(item.targets) <= self.targets.keys()
                 or not set(item.tools) <= self.results.keys()
             ):
                 raise ValueError("unknown_permission")
         return self
+
+    def allows_patch(self, subject, labels):
+        return subject and (
+            not subject.patch_hook
+            or all(subject.patch_hook in self.classes[label].patch_hooks for label in labels)
+        )
+
+    def patch_binding(self, subject, version):
+        if subject and subject.patch_hook:
+            name = subject.patch_hook
+            return self.patch_hooks[name].binding(name, version)
 
     def permits_mcp(self, subject, labels, alias):
         server = self.mcp.get(alias)

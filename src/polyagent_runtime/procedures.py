@@ -141,6 +141,7 @@ def propose(store, caller, run_id, spec):
                 "input_revision",
                 "input_digest",
                 "workspace_guide",
+                "patch_hook",
             }
             and _text(spec.instructions)
             and not ws.SECRET.search(spec.instructions)

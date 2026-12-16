@@ -119,3 +119,35 @@ def prefix(bundle, names):
             }
         )
     return messages
+
+
+class PatchHook(Definition):
+    """An operator-supplied program for two isolated checks of one staged edit."""
+
+    program: str = Field(min_length=1, max_length=8192)
+    paths: list[str] = Field(min_length=1, max_length=32)
+    seconds: int = Field(ge=1, le=30)
+
+    @model_validator(mode="after")
+    def bounded(self):
+        if not self.program.strip() or "\0" in self.program or ws.SECRET.search(self.program):
+            raise ValueError("invalid_patch_program")
+        if len(set(self.paths)) != len(self.paths) or any(
+            not FILE.fullmatch(path) or len(path) > 200 or ws.SECRET.search(path)
+            for path in self.paths
+        ):
+            raise ValueError("invalid_patch_paths")
+        return self
+
+    def binding(self, name, version):
+        return {
+            "name": name,
+            "policy": version,
+            "seconds": self.seconds,
+            "program_sha256": sha256(self.program.encode()).hexdigest(),
+        }
+
+    def job(self, phase, paths, files):
+        selected = {path: files.get(path) for path in sorted(paths)}
+        data = json.dumps({"phase": phase, "files": selected}, sort_keys=True, ensure_ascii=False)
+        return {"check.py": self.program, "change.json": data}, ["python", "-I", "-S", "check.py"]
