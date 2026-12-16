@@ -674,8 +674,15 @@ def content(result):
     if "command" in result:
         command = dict(result["command"])
         for key in ("stdout", "stderr"):
-            if len(command.get(key, "")) > 1024:
-                command[key] = command[key][:512] + "\n...\n" + command[key][-512:]
+            text = command.get(key, "")
+            if len(text) > 1024:
+                marker = "..."
+                if key in result.get("output_files", {}):
+                    marker = (
+                        f"[characters 512 through {len(text) - 513} omitted. "
+                        "Use read_output for this range if available.]"
+                    )
+                command[key] = text[:512] + "\n" + marker + "\n" + text[-512:]
                 command[key + "_truncated"] = True
         summary["command"] = command
     data = json.dumps(summary, ensure_ascii=False)

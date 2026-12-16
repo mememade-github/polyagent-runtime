@@ -1526,6 +1526,8 @@ For a workspace run, `workspace_symbols` takes a Python file path and a zero-bas
 
 ### Read a captured command stream
 
+For a paged stream the model sees the first and last omitted character indexes in the preview. Both are zero-based and inclusive. An omitted range can span multiple pages. The marker does not grant access, request a page or establish that the model read it.
+
 A `run_command` receipt with more than 1,024 captured characters on either stream lists the corresponding virtual files in `result.output_files`. Use the original tool step and `stdout` or `stderr`. The model initially sees the first and last 512 characters with an omission marker. The preview's truncation flag describes that shortened view. Check `capture_truncated` separately. When true, the guest also omitted bytes beyond its 8,192-byte stream cap. Even the last available page ends at that capture boundary. The SHA-256 covers the UTF-8 encoding of the captured text.
 
 Owners can read a page directly, for example `GET /runs/{id}/outputs/1/stdout?offset=1024&length=512`. Use a zero-based character offset and a length of 1–2,048 characters. Defaults are 0 and 2,048. Continue at `next` until it is null. Check the source version, binding and hash when joining pages. An unavailable file, including a withheld or short stream, returns 404. An invalid range returns 422. Current session and workspace clearance still apply.

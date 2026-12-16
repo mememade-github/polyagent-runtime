@@ -12,11 +12,30 @@ from test_authorization import OWNER, instance, rules  # noqa: F401
 from test_runtime import auth, person
 from test_workspace import IMAGE, KEY, db, proposal, scripted  # noqa: F401
 
+from polyagent_runtime import workspace
 from polyagent_runtime.api import create_app
 from polyagent_runtime.executor import Executor
 from polyagent_runtime.gateway import Gateway
 from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import StorageError, Store
+
+
+def test_preview_indexes_the_capture_without_changing_the_receipt():
+    short = "가" * 1024
+    long = "가" * 512 + "🔍" + "나" * 512
+    command = {"stdout": short, "stderr": long, "stderr_truncated": False}
+    files = workspace.output_files(command, 2)
+    preview = json.loads(workspace.content({"command": command, "output_files": files}))
+    assert preview["command"]["stdout"] == short
+    assert preview["command"]["stderr"] == (
+        long[:512]
+        + "\n[characters 512 through 512 omitted. Use read_output for this range if available.]\n"
+        + long[513:]
+    )
+    assert preview["command"]["stderr_truncated"]
+    assert not command["stderr_truncated"] and command["stderr"] == long
+    assert files["stderr"]["sha256"] == sha256(long.encode()).hexdigest()
+    assert "read_output" not in workspace.content({"command": command})
 
 
 @pytest.mark.parametrize("approve", [True, False])
@@ -76,6 +95,8 @@ def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F
             assert "FIND-7109" not in str(fake.requests)
             info = json.loads(fake.requests[-1]["messages"][-1]["content"])
             assert info["command"]["code"] == 7 and info["command"]["stdout_truncated"]
+            assert "characters 512 through 1997 omitted" in info["command"]["stdout"]
+            assert "characters 512 through 7679 omitted" in info["command"]["stderr"]
             assert info["output_files"]["stdout"]["capture_truncated"] is False
             assert info["output_files"]["stderr"]["capture_truncated"] is True
             assert c.get(path, headers=auth(other)).status_code == 404
