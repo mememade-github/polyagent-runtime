@@ -589,7 +589,7 @@ def _approval(db, run):
         "call": data["call"],
         "step": data.get("step", 1),
         "effect": data.get("effect", "read"),
-        **{k: data[k] for k in ("replaces", "by", "basis", "authority") if k in data},
+        **{k: data[k] for k in ("replaces", "by", "basis", "authority", "origin") if k in data},
         "expires_at": row["expires_at"].isoformat(),
     }
 
@@ -4491,6 +4491,30 @@ class Store:
             raise StorageError(str(exc)) from None
         return bound, tree["files"], updated
 
+    def pending_check(self, run_id: str, generation: int) -> dict | None:
+        """Only propose untested commands. A failed observation still needs a repair."""
+        with self._leased(run_id, generation) as (db, run):
+            checks = _checks(db, run)
+            pending = [c for c in checks if c["status"] != "passed"]
+            if not pending or any(
+                c["status"] not in ("missing", "stale_revision") for c in pending
+            ):
+                return None
+            request = _event(db, run, "run.queued")
+            if request.get("procedure") or _read_evidence(db, run)["missing"]:
+                return None
+            approval = _approved(db, run)
+            if len(pending) + (approval["step"] if approval else 0) > request.get(
+                "max_tool_calls", 1
+            ):
+                return None
+            return {
+                "id": str(uuid4()),
+                "name": "run_command",
+                "policy": ws.POLICY,
+                "args": {"argv": pending[0]["argv"]},
+            }
+
     def request_approval(
         self,
         run_id: str,
@@ -4501,6 +4525,7 @@ class Store:
         usage: int | None = None,
         usage_partial: bool = False,
         attempts: int = 0,
+        required_check: bool = False,
     ) -> None:
         _duration(ttl_seconds)
         tokens = _usage(usage, usage_partial)
@@ -4542,6 +4567,15 @@ class Store:
         with self._leased(run_id, generation) as (db, run):
             request = _event(db, run, "run.queued")
             _require(request["mode"] in ("demo", "agent"), "conflict")
+            if required_check:
+                _require(
+                    call["name"] == "run_command"
+                    and any(
+                        call["args"] == {"argv": c["argv"]}
+                        for c in request.get("required_checks", [])
+                    ),
+                    "invalid_check",
+                )
             _task_scope(db, run, request, call)
             if request["mode"] == "agent":
                 _capacity(db, run, additional=_followup_requests(request))
@@ -4649,6 +4683,7 @@ class Store:
                 "effect": effect,
                 **tokens,
                 "attempts": attempts,
+                **({"origin": "required_check"} if required_check else {}),
             }
             self._append(db, run, "input.requested" if question else "approval.requested", data)
             db.execute(

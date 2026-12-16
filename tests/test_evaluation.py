@@ -188,6 +188,7 @@ def test_artifact_expectation_requires_successful_build(argv, output, failure):
         ("patch_deny_modified", "unverified_effects"),
         ("handoff", "passed"),
         ("policy", "passed"),
+        ("required_check", "passed"),
         ("policy_without_receipt", "unverified_effects"),
         ("output_page", "passed"),
         ("output_page_wrong_source", "unverified_effects"),
@@ -211,6 +212,11 @@ def test_artifact_expectation_requires_successful_build(argv, output, failure):
 )
 def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     tree, task, events = command()
+    if fault == "required_check":
+        task["request"]["required_checks"] = [
+            ev.ws.Check(**task["steps"][0]["args"], expected_stdout="ok\n").requirement()
+        ]
+        events[1][1]["origin"] = "required_check"
     session = str(uuid4())
     revisions, version = {1: tree}, 1
     if fault and fault.startswith(("build", "export")):
@@ -404,6 +410,10 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     assert ev.evaluate(args, "private") == int(verdict != "passed")
     row = json.loads(args.report.read_text().splitlines()[1])
     assert row["verdict"] == verdict
+    if fault == "required_check":
+        assert row["choices"]["runtime_checks"] == [1]
+        assert row["choices"]["expected"] == row["choices"]["proposed"] == 1
+        assert row["effects_match"] and row["answer_match"]
     if fault == "patch_equivalent":
         assert row["effects_match"] and row["answer_match"]
         assert row["choices"]["arguments_matched"] == 2
