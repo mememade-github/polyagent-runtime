@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from hashlib import sha256
 
+from . import alerts
+
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
 FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*")
 MAX_INPUT = 262144
@@ -16,6 +18,11 @@ MAX_OUTPUT = 180224
 TMPFS = "rw,noexec,nosuid,nodev,size=144m"
 DOCKER = ["/usr/bin/docker", "--host=unix:///var/run/docker.sock"]
 ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
+
+
+def _refused(code, container):
+    alerts.report(code, container=container if re.fullmatch(r"[a-f0-9]{64}", container) else None)
+    return ExecutionError(code)
 
 
 class ExecutionError(ValueError):
@@ -179,14 +186,14 @@ class Executor:
     def reclaim(self, container, daemon):
         """Reconcile an abandoned dispatch on its original trusted control host."""
         if not re.fullmatch(r"[a-f0-9]{64}", container):
-            raise ExecutionError("invalid_container")
+            raise _refused("invalid_container", container)
         try:
             if _daemon() != daemon:
-                raise ExecutionError("wrong_executor_host")
+                raise _refused("wrong_executor_host", container)
             visible = _present(container)
             if not visible:
                 if _daemon() != daemon:
-                    raise ExecutionError("wrong_executor_host")
+                    raise _refused("wrong_executor_host", container)
                 return
             try:
                 spec = json.loads(_docker("inspect", container))[0]
@@ -196,17 +203,17 @@ class Executor:
                     or spec["Image"] != self.image
                     or spec["Config"]["Labels"].get("org.polyagent.executor") != "kvm"
                 ):
-                    raise ExecutionError("wrong_container")
+                    raise _refused("wrong_container", container)
                 _remove(container)
             except subprocess.CalledProcessError:
                 # The launcher also removes the guest when it sees cancellation.
                 # Confirm absence on the recorded daemon. Never retry a removal.
                 if _daemon() != daemon:
-                    raise ExecutionError("wrong_executor_host") from None
+                    raise _refused("wrong_executor_host", container) from None
                 if _present(container):
                     raise
             if _daemon() != daemon:
-                raise ExecutionError("wrong_executor_host")
+                raise _refused("wrong_executor_host", container)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -276,7 +283,7 @@ class Executor:
             self.image,
         )
         if not re.fullmatch(r"[a-f0-9]{64}", container):
-            raise ExecutionError("invalid_container")
+            raise _refused("invalid_container", container)
 
         def inspect():
             spec = json.loads(_docker("inspect", container))[0]
@@ -324,7 +331,7 @@ class Executor:
                 or cfg["NanoCpus"] != 1000000000
                 or cfg["LogConfig"]["Type"] != "none"
             ):
-                raise ExecutionError("unsafe_executor")
+                raise _refused("unsafe_executor", container)
 
         try:
             inspect()
@@ -333,7 +340,7 @@ class Executor:
 
             def check_guest():
                 if _daemon() != daemon:
-                    raise ExecutionError("wrong_executor_host")
+                    raise _refused("wrong_executor_host", container)
                 inspect()
 
             def checked_handle(frame):
@@ -371,5 +378,5 @@ class Executor:
             _remove(container)
             if released:
                 if _daemon() != daemon:
-                    raise ExecutionError("wrong_executor_host")
+                    raise _refused("wrong_executor_host", container)
                 released()

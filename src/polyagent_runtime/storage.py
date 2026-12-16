@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import (
     access,
+    alerts,
     artifacts,
     authorization,
     collection,
@@ -1293,6 +1294,27 @@ def _tasks(db, session_id, plan_id):
     }
 
 
+@contextmanager
+def _ledger(dsn):
+    # One unpooled connection per operation, including the final COMMIT.
+    db = None
+    committing = False
+    try:
+        with psycopg.connect(dsn, row_factory=dict_row) as db:
+            db.pending_event = None
+            db.write_alerted = False
+            yield db
+            committing = True
+    except psycopg.Error:
+        if db is None:
+            alerts.report("database_unavailable")
+        elif not db.write_alerted:
+            run_id, event_id = db.pending_event or (None, None)
+            fault = "event_commit_unconfirmed" if committing and event_id else "transaction_failed"
+            alerts.report(fault, run_id=run_id, event_id=event_id)
+        raise
+
+
 class Store:
     def __init__(
         self,
@@ -1319,7 +1341,7 @@ class Store:
         )
 
     def install_policy(self, rules: authorization.Rules, expected: int) -> int:
-        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+        with _ledger(self.dsn) as db:
             db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
             db.execute("SELECT pg_advisory_xact_lock(hashtext('polyagent.policy'))")
             version, _ = authorization.current(db)
@@ -1359,7 +1381,7 @@ class Store:
         return result
 
     def migrate(self) -> None:
-        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+        with _ledger(self.dsn) as db:
             db.execute("SELECT pg_advisory_xact_lock(hashtext('polyagent.schema'))")
             db.execute(files(__package__).joinpath("schema.sql").read_text(encoding="utf-8"))
             # A pre-upgrade proposal checked only its individual allowance.
@@ -1375,7 +1397,7 @@ class Store:
 
     @contextmanager
     def _transaction(self, role, owner=None, *, snapshot=False):
-        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+        with _ledger(self.dsn) as db:
             if owner is not None and role in ("api", "approver"):
                 # Unpooled connection. Lock before any repeatable-read snapshot.
                 db.execute(
@@ -1851,6 +1873,16 @@ class Store:
                         labels.add(rules.legacy)
                         origins.add("@legacy")
                 authorization.remember(db, run["session_id"], labels, origins)
+        event_id = uuid4()
+        try:
+            return self._insert_event(db, run, kind, data, event_id)
+        except Exception:
+            # A caller can translate an insert failure into a public refusal.
+            db.write_alerted = True
+            alerts.report("event_write_failed", run_id=run["id"], event_id=event_id)
+            raise
+
+    def _insert_event(self, db, run, kind, data, event_id):
         # Compare the session cursor with the actual log, even on the first
         # event of a new run. A failed insert also rolls back this increment.
         row = db.execute(
@@ -1874,12 +1906,13 @@ class Store:
         ):
             # Lock and read as the API, then require the approval role for the write.
             db.execute("SET LOCAL ROLE polyagent_approver")
-        db.execute(
+        inserted = db.execute(
             """INSERT INTO events
-                   (session_id, tenant_id, user_id, run_id, seq, generation, actor,
+                   (id, session_id, tenant_id, user_id, run_id, seq, generation, actor,
                     policy_version, kind, data)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
+                str(event_id),
                 run["session_id"],
                 run["tenant_id"],
                 run["user_id"],
@@ -1893,6 +1926,8 @@ class Store:
             ),
         )
 
+        _require(inserted.rowcount == 1, "conflict")
+        db.pending_event = (run["id"], event_id)
         return row["seq"]
 
     def tasks(self, owner, plan_id):
@@ -3204,7 +3239,7 @@ class Store:
     def emergency_stop(self, owner, session_id, incident, executor=None):
         """Fence first. An unavailable executor cannot roll the stop back."""
         _require(isinstance(incident, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", incident))
-        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+        with _ledger(self.dsn) as db:
             db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
             _require(
                 db.execute("""SELECT 1 FROM pg_class WHERE oid='emergency_stops'::regclass

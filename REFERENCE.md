@@ -901,6 +901,37 @@ In `local` mode, submit a plain question in `prompt`. This path never requests o
 
 The API and model workers require `RUNTIME_GATEWAY_KEY` in `local` and `agent` modes. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. Once a policy exists, each service model probe requires a registered proxy URL, alias and wire protocol. Replacing a target can stop an old worker at startup and return 503 on readiness. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
 
+## Local failure alerts
+
+On Linux, run a separate receiver under a trusted service account. Use a short absolute path to a private local directory on durable storage with space reserved independently of PostgreSQL. Keep that directory and its parents under trusted control. Use one directory per installation. Keep it out of workspaces and guests. Supply the same path to the API, worker, supervisor and operator processes under the same effective UID. The example assumes the installed package and a new directory under a private home directory.
+
+```sh
+export RUNTIME_ALERT_DIRECTORY="$HOME/runtime-alerts"
+mkdir -m 700 "$RUNTIME_ALERT_DIRECTORY"
+python -m polyagent_runtime.alerts receive
+```
+
+Supervise this process independently. It needs no model or database credentials. It owns the Unix socket and a SQLite database in WAL mode. Monitor free space, receiver availability and standard error from the sender and receiver. Use a separate process to forward alarms to the operator. Read up to 100 receipts at a time. Start without a cursor. Save the last alert ID only after handling every preceding record. A missing cursor requires investigation. Keep the directory across restarts. Use SQLite's backup facility for a live copy. Plan retention separately.
+
+```sh
+python -m polyagent_runtime.alerts pending
+python -m polyagent_runtime.alerts pending --after "$last_id"
+python -m polyagent_runtime.alerts inspect "$alert_id"
+```
+
+The first two commands work during a PostgreSQL outage. For an event comparison with `inspect`, set `DATABASE_URL` to a trusted worker login on the matching live database. Check the execution and event IDs. `present` means the exact event is visible. `not_observed` cannot establish that a remote effect did not happen. Reconcile with the recipient before retrying. Protect even these metadata records.
+
+| Fault | Operator action |
+| --- | --- |
+| `event_write_failed` | Check the session cursor, insert, constraints and role. A denied write also raises this alert. |
+| `event_commit_unconfirmed` | The transaction containing an event failed at commit or lost its acknowledgement. Check the last inserted event reference, then the entire transaction. |
+| `database_unavailable`, `transaction_failed` | Check the runtime store connection or SQL error. A run ID may be unavailable. |
+| `unsafe_executor`, `wrong_container`, `invalid_container`, `wrong_executor_host` | Isolate the launcher, inspect the recorded daemon, identity and execution profile and verify guest cleanup. A refused check alone cannot establish an escape. |
+
+The sender attempts one packet on the first failure, with a 200 ms timeout per socket operation. The receiver records the sender PID and the time just before insertion. It can commit up to 16 ready packets together. Each retains its own ID and acknowledgement. A matching reply confirms the local commit. A `runtime_alert unconfirmed` hint can precede a late receipt. Match by ID. Without the directory setting only a `local_only` hint is attempted. Standard error hints are best effort. A full pipe or socket can lose them. A pipe must also be reopenable via /proc/self/fd/2 by the service UID. Keep regular files and terminals responsive. Read the receipt log even without a hint. The bundled Compose stack does not configure this receiver.
+
+The original failure still reaches the caller. There is no automatic resend, isolation monitor between inspections, or guarantee under saturation or disk loss. A killed or stalled process can fail silently. Monitor service heartbeats and host availability from outside this host. Apply data handling rules to any downstream notification.
+
 ## Local traces
 
 Tracing is off by default. `RUNTIME_TRACE=loopback` sends OTLP/HTTP to `127.0.0.1:4318`. `RUNTIME_TRACE=otlp` sends it to the traces URL in `RUNTIME_OTLP_ENDPOINT`, which follows the rule for the model base URL; a refused value stops the process at startup. Set the variable for each process that runs a worker.
