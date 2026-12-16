@@ -67,7 +67,7 @@ class FakeInference:
     key None it plays the inference service itself, which accepts any request.
     """
 
-    def __init__(self, key, model="local-agent", replies=()):
+    def __init__(self, key, model="local-agent", replies=(), *, path="/v1/chat/completions"):
         self.key, self.model = key, model
         self.replies = list(replies)
         self.requests = []
@@ -124,7 +124,7 @@ class FakeInference:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
-                if self.path != "/v1/chat/completions":
+                if self.path != path:
                     return self.reply(404, {"error": {"message": "not found"}})
                 if not self.authorized():
                     return

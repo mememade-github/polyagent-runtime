@@ -1,4 +1,4 @@
-"""One choice from a keyed Chat Completions gateway: text, or at most one strict tool call."""
+"""Text or one strict tool call through a keyed Chat Completions or Messages gateway."""
 
 import json
 import re
@@ -320,7 +320,7 @@ def _accumulate(
     return Completion(text, call, seen.get("total"), finish, seen.get("detail", TokenDetail()))
 
 
-def _live_events(blocks: Iterator[bytes], received: bytearray) -> Iterator[str]:
+def _live_events(blocks: Iterator[bytes], received: bytearray, parser=_events) -> Iterator:
     """Keep complete SSE frames across arbitrary HTTP, CRLF and UTF-8 boundaries."""
     start = scan = 0
     separator = re.compile(rb"\r?\n\r?\n")
@@ -328,7 +328,7 @@ def _live_events(blocks: Iterator[bytes], received: bytearray) -> Iterator[str]:
         received.extend(block)
         while match := separator.search(received, scan):
             end = match.end()
-            yield from _events(received[start:end].decode("utf-8"))
+            yield from parser(received[start:end].decode("utf-8"))
             start = scan = end
         scan = max(start, len(received) - 3)
     if start != len(received) or not received:
@@ -413,6 +413,13 @@ def _message(message, tools: bool) -> bool:
     )
 
 
+def _messages_origin(value):
+    url = _service_url(value)
+    if not url or str(url) != value or url.path != "/" or value.endswith("/"):
+        raise GatewayError("invalid_gateway_url")
+    return value
+
+
 class Gateway:
     """The server selects the keyed endpoint and model. No retries or fallback."""
 
@@ -423,7 +430,11 @@ class Gateway:
         api_key: str,
         *,
         transport: httpx.BaseTransport | None = None,
+        wire: str = "chat",
     ):
+        if wire not in ("chat", "messages"):
+            raise GatewayError("invalid_gateway_wire")
+        self.wire = wire
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
             raise GatewayError("invalid_model")
@@ -436,7 +447,11 @@ class Gateway:
     @property
     def destination(self):
         """Non-secret routing configuration. Credentials stay with the gateway."""
-        return {"url": str(self._url), "model": self.model}
+        return {
+            "url": str(self._url),
+            "model": self.model,
+            **({"wire": "messages"} if self.wire == "messages" else {}),
+        }
 
     def _request(
         self,
@@ -447,8 +462,13 @@ class Gateway:
         expected: dict | None = None,
         on_text: Callable[[str], None] | None = None,
         max_tokens: int | None = None,
+        can_call: bool = False,
     ) -> str | Completion:
         headers = {"Authorization": f"Bearer {self._key}"} if auth else {}
+        if path == "messages":
+            from . import messages as native
+
+            headers["anthropic-version"] = "2023-06-01"
         if body is not None:
             headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
         deadline = monotonic() + _DEADLINE_SECONDS
@@ -483,6 +503,22 @@ class Gateway:
                     mismatch = expected and any(
                         response.headers.get_list(key) != [value] for key, value in expected.items()
                     )
+                    if path == "messages" and not mismatch:
+                        stream = blocks()
+                        try:
+                            return native.decode(
+                                _live_events(stream, result, native.frames),
+                                expected["x-litellm-model-id"],
+                                max_tokens,
+                                can_call,
+                                on_text,
+                            )
+                        except GatewayError:
+                            # No further text delivery after rejection. Continue
+                            # the bounded read for any final usage report.
+                            for block in stream:
+                                result.extend(block)
+                            raise
                     if on_text and not mismatch:
                         return _accumulate(
                             _live_events(blocks(), result), False, max_tokens, {}, on_text
@@ -501,7 +537,9 @@ class Gateway:
         except (httpx.HTTPError, httpx.InvalidURL, OSError, UnicodeError):
             code = "transport_error"
         if body is not None:
-            raise GatewayError(code, *_received_usage(result))
+            raise GatewayError(
+                code, *(native.received(result) if path == "messages" else _received_usage(result))
+            )
         raise GatewayError(code)
 
     def check(self) -> None:
@@ -538,7 +576,8 @@ class Gateway:
             or not isinstance(params, dict)
             or not isinstance(info, dict)
             or info.get("db_model") is not False
-            or params.get("custom_llm_provider") != "openai"
+            or params.get("custom_llm_provider")
+            != ("anthropic" if self.wire == "messages" else "openai")
             or params.get("num_retries") != 0
             or not isinstance(info.get("id"), str)
             or not re.fullmatch("[0-9a-f]{64}", info["id"])
@@ -550,7 +589,9 @@ class Gateway:
         return {
             **self.destination,
             "deployment": info["id"],
-            "upstream": str(_endpoint(params["api_base"])),
+            "upstream": _messages_origin(params["api_base"])
+            if self.wire == "messages"
+            else str(_endpoint(params["api_base"])),
             "profile": params["model"],
         }
 
@@ -573,6 +614,8 @@ class Gateway:
             raise GatewayError("invalid_messages")
         if not all(_message(m, tools is not None) for m in messages):
             raise GatewayError("invalid_messages")
+        if self.wire == "messages" and (not deployment or not upstream or frame is not None):
+            raise GatewayError("invalid_deployment")
         if frame is not None:
             from .vision import png_url
 
@@ -623,6 +666,10 @@ class Gateway:
                 request["tool_choice"] = tool_choice
         elif tool_choice is not None:
             raise GatewayError("invalid_tool_choice")
+        if self.wire == "messages":
+            from .messages import encode
+
+            request = encode(request)
         try:
             body = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
         except ValueError:
@@ -639,9 +686,20 @@ class Gateway:
                 "x-litellm-attempted-retries": "0",
                 "x-litellm-attempted-fallbacks": "0",
             }
+        if on_text is not None and (
+            not expected or frame is not None or (tools is not None and tool_choice != "none")
+        ):
+            raise GatewayError("invalid_partial_request")
+        if self.wire == "messages":
+            return self._request(
+                "messages",
+                body,
+                expected=expected,
+                on_text=on_text,
+                max_tokens=max_tokens,
+                can_call=bool(tools and tool_choice != "none"),
+            )
         if on_text is not None:
-            if not expected or frame is not None or (tools is not None and tool_choice != "none"):
-                raise GatewayError("invalid_partial_request")
             return self._request(
                 "chat/completions", body, expected=expected, on_text=on_text, max_tokens=max_tokens
             )

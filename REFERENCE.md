@@ -701,7 +701,7 @@ Errors include 401 for missing or invalid authentication, 403 for insufficient a
 
 Upgrade every service together. Stop earlier workers and run `migrate` as the database owner. A database with no policy retains its original single-route behaviour for synthetic use. Install a policy before admitting governed work. Installation applies to every owner in that database. Service roles can read the policy and cannot install one. Keep keys, raw samples and confidential marker values out of this file.
 
-Use the [keyed gateway](#model-gateway) with the supplied static LiteLLM configuration. Run `polyagent-runtime inspect-deployment` with the worker's model settings. Independently verify the proxy address, its single alias, deployment ID, upstream URL and served profile against the approved deployment. Copy those five fields into a target and set `external` from the operator's inventory. An offline policy rejects external targets. Never enroll a changed route solely because the proxy lists it.
+Use the [keyed gateway](#model-gateway) with the supplied static LiteLLM configuration for Chat Completions. For [Messages](#use-a-messages-deployment), also verify and copy the returned `wire` field. Run `polyagent-runtime inspect-deployment` with the worker's model settings. Independently verify the proxy address, its single alias, deployment ID, upstream URL and served profile against the approved deployment. Copy those five fields into a target and set `external` from the operator's inventory. An offline policy rejects external targets. Never enroll a changed route solely because the proxy lists it.
 
 Disable retries and fallbacks at the proxy. Preserve exactly one copy of each response header through any intermediary. These headers are `x-litellm-model-id`, `x-litellm-model-api-base`, `x-litellm-attempted-retries` and `x-litellm-attempted-fallbacks`. On `deployment_mismatch` treat the request as possibly delivered. Inspect the proxy and its upstream before submitting any new work.
 
@@ -825,9 +825,17 @@ For every class involved, explicitly set `delivery` to the allowed channels. Opt
 
 For a [paired transfer](#transfer-a-workstation-run), install identical rules on both services and register both operators, the receiver and each permitted deployment. Review the server policy version, selection and manifest together. If either service changes policy, obtain the current signed target and check for any prior acceptance before trying again. A change to a sealed manifest requires reconciliation. A source policy change cannot recall a packet already issued. Keep both policies current and expire outstanding packets before relying on a source-only change. Keep the original synthetic-only restriction and separate approval.
 
+### Use a Messages deployment
+
+Use a separate trusted LiteLLM proxy for this optional text and tool route. Install a [policy](#govern-model-and-tool-calls) before use. Do not enable vision. Workers in one database can claim the same mode. To pin every turn to a single deployment, run only workers configured for that deployment there.
+
+1. In a private copy of [the proxy configuration](deploy/litellm.yaml) set `custom_llm_provider` to `anthropic` and `model` to the exact served profile. Use an approved upstream origin for `api_base`, without a path or trailing slash. Keep upstream credentials only on the proxy. Disable retries, fallback and parameter dropping. Verify network access and provider retention before enabling a recipient. Use synthetic inputs.
+2. Keep the runtime's proxy URL ending in `/v1` and the configured alias. Set `RUNTIME_WIRE=messages` on the API and workers. Verify `inspect-deployment` against the approved inventory. Include `"wire":"messages"` in this target. Other targets default to Chat Completions. Set `external` from the actual destination.
+3. Inspect both `/v1/messages` requests at a controlled upstream. Check the full strict definitions, automatic single-call choice, matching tool result and disabled final choice. In the loopback test with LiteLLM 1.113.3, conversion from Chat Completions lost `strict`. Use the native endpoint. Run the [live trial](#live-tool-trial) separately against the exact authorized service before relying on tool generation. Streaming text and a single client tool are supported. Unexpected blocks, partial tool calls and contradictory completions fail the request.
+
 ### Configure the proxy
 
-The `local` and `agent` modes reach a model only through a keyed LiteLLM proxy in front of the [inference service](https://github.com/mememade-github/polyagent-inference/tree/d944578a7465524eb61074b809f7feec0462e4d1). Start the inference service with a text profile such as `example-chat` and note its base URL, which ends in `/v1`. Its model listing must contain the profile name.
+The default Chat Completions route in `local` and `agent` uses a keyed LiteLLM proxy in front of the [inference service](https://github.com/mememade-github/polyagent-inference/tree/d944578a7465524eb61074b809f7feec0462e4d1). Start the inference service with a text profile such as `example-chat` and note its base URL, which ends in `/v1`. Its model listing must contain the profile name.
 
 Run the proxy with the [proxy configuration](deploy/litellm.yaml) in a separate environment without database or user credentials. Review the proxy distribution and terms, including enterprise extras, before using it. The example has a single local destination.
 

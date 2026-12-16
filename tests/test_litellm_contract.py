@@ -402,3 +402,70 @@ def test_agent_and_local_runs_through_the_proxy(fake, litellm, store):
     assert Worker(store, Gateway(litellm, ALIAS, MASTER), "local").once()
     assert store.get_run(owner, text_run)["result"] == "Hello back."
     assert "tools" not in fake.requests[-1] and fake.requests[-1]["max_tokens"] == 512
+
+
+def test_native_messages_tool_and_result(tmp_path):
+    from test_messages import events
+
+    def stream(tool):
+        chunks = []
+        for event in events(tool):
+            if event["type"] == "message_start":
+                event["message"].update(
+                    id="msg_01", model=profile, stop_reason=None, stop_sequence=None
+                )
+            chunks.append(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n")
+        return "".join(chunks)
+
+    config = tmp_path / "messages.yaml"
+    profile = "claude-sonnet-4-5-20250929"
+    config.write_text(
+        CONFIG.read_text()
+        .replace("custom_llm_provider: openai", "custom_llm_provider: anthropic")
+        .replace("model: os.environ/INFERENCE_MODEL", "model: " + profile)
+    )
+    with (
+        FakeInference(None, replies=[stream(True), stream(False)], path="/v1/messages") as upstream,
+        proxy(config, upstream.url.removesuffix("/v1")) as url,
+    ):
+        client = Gateway(url, ALIAS, MASTER, wire="messages")
+        client.check()
+        destination = client.deployment()
+        params = {k: destination[k] for k in ("upstream", "deployment")}
+        assert destination["profile"] == profile and destination["wire"] == "messages"
+        proposal = client.complete(
+            MESSAGES, max_tokens=512, tools=[TOOL], tool_choice="auto", **params
+        )
+        assert proposal.call["name"] == "read_document" and proposal.usage_total == 31
+        history = [
+            *MESSAGES,
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "bound",
+                        "type": "function",
+                        "function": {
+                            "name": "read_document",
+                            "arguments": proposal.call["arguments"],
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "content": DOC, "tool_call_id": "bound"},
+        ]
+        answer = client.complete(
+            history, max_tokens=512, tools=[TOOL], tool_choice="none", **params
+        )
+        assert answer.text == "중간 결과" and answer.usage_total == 31
+        first, last = upstream.requests
+        for item in (first, last):
+            assert item["model"] == profile
+            (tool,) = item["tools"]
+            assert tool["strict"] is True and tool["input_schema"] == TOOL["function"]["parameters"]
+        assert first["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+        assert last["tool_choice"] == {"type": "none"}
+        assert last["messages"][-1]["content"] == [
+            {"type": "tool_result", "tool_use_id": "bound", "content": DOC}
+        ]

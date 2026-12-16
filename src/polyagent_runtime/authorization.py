@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import desktop, guidance, mcp_calls, mcp_client
 from . import workspace as ws
-from .gateway import _endpoint, _internal, _service_url
+from .gateway import _endpoint, _internal, _messages_origin, _service_url
 
 Name = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
 TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user", mcp_calls.NAME}
@@ -19,6 +19,7 @@ class Record(BaseModel):
 
 
 class Target(Record):
+    wire: Literal["messages"] | None = Field(default=None, exclude_if=lambda v: v is None)
     vision: bool = Field(default=False, exclude_if=lambda value: not value)
     url: str
     model: str = Field(min_length=1, max_length=128)
@@ -215,7 +216,13 @@ class Rules(Record):
         for target in self.targets.values():
             if (
                 str(_endpoint(target.url)) != target.url
-                or str(_endpoint(target.upstream)) != target.upstream
+                or (target.wire and target.vision)
+                or (
+                    _messages_origin(target.upstream)
+                    if target.wire
+                    else str(_endpoint(target.upstream))
+                )
+                != target.upstream
                 or (self.network == "offline" and target.external)
             ):
                 raise ValueError("invalid_destination")
