@@ -2684,6 +2684,7 @@ print(data.decode(), file=sys.stderr)
     viewer = identity("view", artifact_only=True)
     alternate = identity("other", artifact_only=True)
     foreign = identity("view", "foreign", artifact_only=True)
+    outsider = identity("owner", "foreign")
     user = identity("user")
 
     def auth(p):
@@ -2691,7 +2692,7 @@ print(data.decode(), file=sys.stderr)
 
     app = create_app(
         store,
-        [approver, viewer, alternate, foreign, user],
+        [approver, viewer, alternate, foreign, user, outsider],
         object(),
         mode="agent",
         embedded_worker=False,
@@ -2734,6 +2735,37 @@ print(data.decode(), file=sys.stderr)
         assert c.post(grant_url, json=body).status_code == 404
         latest = build("three", True)
         assert latest["id"] != ref["id"]
+        history = f"/sessions/{sid}/artifacts"
+        assert c.get(history, headers=auth(viewer)).status_code == 403
+        assert c.get(history, headers=auth(outsider)).status_code == 404
+        for params in ({"limit": 101}, {"before": 0}, {"name": "../result.txt"}):
+            assert c.get(history, params=params).status_code == 422
+        assert c.get(history, params={"name": "other.txt"}).json() == {"items": [], "next": None}
+        page = c.get(history, params={"name": "result.txt", "limit": 1}).raise_for_status()
+        assert page.headers["Cache-Control"] == "no-store"
+        (item,) = page.json()["items"]
+        assert item["ref"] == latest and item["state"] == "retained"
+        assert page.json()["next"] == item["seq"]
+        prior = c.get(history, params={"before": item["seq"]}).raise_for_status().json()
+        (earlier,) = prior["items"]
+        assert prior["next"] is None and earlier["seq"] < item["seq"]
+        assert earlier["ref"] == ref and earlier["state"] == "retired"
+        assert earlier["workspace_version"] == item["workspace_version"] == 1
+        for entry in (earlier, item):
+            assert entry["run_status"] == "succeeded"
+            assert set(entry) == {
+                "seq",
+                "run_id",
+                "event_id",
+                "ref",
+                "workspace_version",
+                "state",
+                "run_status",
+            }
+            events = store.events(owner, entry["run_id"])
+            (event,) = [e for e in events if e["id"] == entry["event_id"]]
+            assert event["seq"] == entry["seq"]
+            assert event["data"]["result"]["command"]["artifact"] == entry["ref"]
         path = c.post("/artifacts/" + latest["id"] + "/grants", json=body).json()["path"]
         assert c.get(path, headers=auth(viewer)).content == raw
         with psycopg.connect(store.dsn) as dbadmin:
@@ -2742,7 +2774,9 @@ print(data.decode(), file=sys.stderr)
                 (latest["id"],),
             )
         assert c.get(path, headers=auth(viewer)).status_code == 404
+        assert c.get(history).json()["items"][0]["state"] == "expired"
         assert store.expire_one("worker", "agent")
+        assert c.get(history).json()["items"][0]["state"] == "retired"
         with store._transaction("api", owner) as conn:
             rows = conn.execute("SELECT body,retired_at,retired_by FROM artifacts").fetchall()
             assert len(rows) == 2 and all(not r["body"] and r["retired_at"] for r in rows)

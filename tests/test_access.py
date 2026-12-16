@@ -15,6 +15,30 @@ from test_authorization import ANSWER, DOC, NOTE, OWNER, READ, decide, instance,
 from polyagent_runtime.api import Principal, create_app
 
 
+def test_artifact_listing_requires_current_delivery_and_workspace_access(instance):  # noqa: F811
+    store, fake, worker = instance
+    actor = Principal(id="sender", tenant=OWNER[0], user=OWNER[1], token=token_urlsafe())
+    path = f"/sessions/{store.create_session(OWNER)}/artifacts"
+    settings = rules(fake.url)
+    for label in settings.classes.values():
+        label.delivery = ["artifact"]
+    store.install_policy(settings, 0)
+    app = create_app(store, [actor], worker.gateway, mode="agent", embedded_worker=False)
+    headers = {"Authorization": "Bearer " + actor.token.get_secret_value()}
+    with TestClient(app, headers=headers) as api:
+        assert api.get(path).json() == {"items": [], "next": None}
+        settings.classes["internal"].delivery = []
+        store.install_policy(settings, 1)
+        assert api.get(path).status_code == 403
+        settings.classes["internal"].delivery = ["artifact"]
+        settings.subjects[0].access = ["default"]
+        store.install_policy(settings, 2)
+        assert api.get(path).status_code == 403
+        settings.subjects[0].access.append("internal")
+        store.install_policy(settings, 3)
+        assert api.get(path).status_code == 200
+
+
 def test_owner_credentials_do_not_share_clearance(instance):  # noqa: F811
     store, fake, worker = instance
     high = Principal(id="sender", tenant=OWNER[0], user=OWNER[1], token=token_urlsafe())

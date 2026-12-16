@@ -125,6 +125,7 @@ runtime_request "$base/runs/$rid/events"
 | `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the [model gateway](#model-gateway). Readiness does not send a prompt or probe external workers. |
 | `POST /runs` | [Open a session with its first run](#submit-once-from-the-cli-or-api). Returns the run and session IDs with 202. |
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
+| `GET /sessions/{id}/artifacts` | List [file versions](#selected-build-outputs) and their originating events. Requires an owner credential. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
@@ -1813,6 +1814,10 @@ Upload `wheels.lock` at the workspace root using the manifest format. Only owner
 Compare input, launcher image, lock and observed artifact hashes on independent fresh runs. Keep builds with different hashes separate. A digest identifies the bytes read at collection time. It provides no guarantee of reproducibility, package use or freedom from background writers.
 
 ### Selected build outputs
+
+Use `GET /sessions/{id}/artifacts?name=report.txt&limit=20` as the owner to find an earlier export or browser download. Omit `name` to list all names. The current policy must permit workspace access and artifact delivery. A download-only credential cannot list files. The response lists matching completion events newest first. Choose a limit from 1 to 100. While `next` is non-null, pass it as `before` with the same filter to read older entries.
+
+Use the session and `seq` to distinguish versions, even when names, bytes or workspace versions repeat. Each item gives the originating run, status, event ID, workspace version, file reference and storage state. An expired file can still await cleanup. A retired file keeps its metadata. Inspect the run and approval before selecting the exact `ref.id` and digest. Even a retained file needs a separate grant and a successful run. Retiring one ID leaves other versions alone.
 
 Use synthetic data only. Migrate the database, rebuild the [wheel-enabled image](#offline-python-builds) and update API and workers together. Older launchers lack the export label. Use a distinct credential with `"artifact_only":true` for the receiving client. Keep tokens out of URLs and documents. Give a new recipient a new ID. Replacing a token under the same ID keeps its grants. Use a dedicated download client or separate download origin. Keep untrusted attachments away from application pages.
 

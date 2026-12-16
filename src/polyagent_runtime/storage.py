@@ -5509,6 +5509,37 @@ class Store:
         _require(ready, "conflict")
         return ready["data"]
 
+    def artifact_history(self, owner, session_id, name=None, before=None, limit=20):
+        """List file references by immutable session sequence, including retired versions."""
+        _require(name is None or isinstance(name, str) and artifacts.NAME.fullmatch(name))
+        _require(before is None or type(before) is int and 0 < before < 2**63)
+        _require(type(limit) is int and 1 <= limit <= 100)
+        with self._transaction("api", owner, snapshot=True) as db:
+            _require(
+                db.execute("SELECT 1 FROM sessions WHERE id=%s", (session_id,)).fetchone(),
+                "not_found",
+            )
+            rows = db.execute(
+                """SELECT e.seq, a.event_id, a.run_id, r.status AS run_status,
+                          e.data->'result'->'version' AS workspace_version, a.ref,
+                          CASE WHEN a.retired_at IS NOT NULL THEN 'retired'
+                               WHEN a.expires_at <= now() THEN 'expired'
+                               ELSE 'retained' END AS state
+                   FROM events e JOIN artifacts a ON a.event_id=e.id AND a.run_id=e.run_id
+                   JOIN runs r ON r.id=a.run_id
+                   WHERE e.session_id=%s AND a.session_id=e.session_id AND e.kind='tool.completed'
+                     AND e.data->'result'->'command'->'artifact'=a.ref
+                     AND (%s::text IS NULL OR a.ref->>'name'=%s)
+                     AND (%s::bigint IS NULL OR e.seq<%s)
+                   ORDER BY e.seq DESC LIMIT %s""",
+                (session_id, name, name, before, before, limit + 1),
+            ).fetchall()
+            _require(access.permitted(db, content=rows, workspace=True), "policy_access")
+            return {
+                "items": rows[:limit],
+                "next": rows[limit - 1]["seq"] if len(rows) > limit else None,
+            }
+
     def _artifact(self, db, artifact_id):
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))", (artifact_id,))
         return db.execute(

@@ -861,6 +861,16 @@ def create_app(
     def reconcile_submission(identifier: UUID, caller: Caller):
         return submissions.reconcile(caller, str(identifier))
 
+    @app.get("/sessions/{session_id}/artifacts")
+    def artifact_history(
+        session_id: UUID,
+        caller: Caller,
+        name: str | None = None,
+        before: int | None = None,
+        limit: int = 20,
+    ):
+        return store.artifact_history(caller.owner, str(session_id), name, before, limit)
+
     @app.post("/artifacts/{artifact_id}/grants", status_code=201)
     def grant_artifact(artifact_id: UUID, body: Grant, caller: Caller):
         if not caller.approve:

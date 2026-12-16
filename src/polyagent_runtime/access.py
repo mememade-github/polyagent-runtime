@@ -47,7 +47,7 @@ def audience(access):
         return "share"
     if "/previews" in route:
         return "preview"
-    if route.startswith("/artifacts/"):
+    if route.startswith("/artifacts/") or route == "/sessions/{session_id}/artifacts":
         return "artifact"
     if "/submissions" in route:
         return "form"
