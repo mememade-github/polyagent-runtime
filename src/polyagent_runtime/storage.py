@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from hashlib import sha256
 from importlib.resources import files
+from threading import Lock
 from uuid import uuid4
 
 import psycopg
@@ -1315,6 +1316,56 @@ def _ledger(dsn):
         raise
 
 
+class AdmissionCounts:
+    """One API process. Include unsuccessful attempts even after a rollback."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._started = time.time()
+        self._attempts = 0
+        self._outcomes = dict.fromkeys(
+            (
+                "accepted",
+                "replayed",
+                "nested",
+                "queue_full",
+                "tenant_budget",
+                "conflict",
+                "refused",
+                "unconfirmed",
+            ),
+            0,
+        )
+
+    @contextmanager
+    def observe(self, nested):
+        with self._lock:
+            self._attempts += 1
+        existing = False
+
+        def replay():
+            nonlocal existing
+            existing = True
+
+        outcome = "unconfirmed"
+        try:
+            yield replay
+        except StorageError as exc:
+            reason = str(exc)
+            outcome = reason if reason in ("queue_full", "tenant_budget", "conflict") else "refused"
+            raise
+        else:
+            # A procedure or schedule may still roll back its outer transaction.
+            outcome = "nested" if nested else "replayed" if existing else "accepted"
+        finally:
+            with self._lock:
+                self._outcomes[outcome] += 1
+
+    def snapshot(self):
+        with self._lock:
+            return self._started, self._attempts, self._outcomes.copy()
+
+
 class Store:
     def __init__(
         self,
@@ -1327,6 +1378,7 @@ class Store:
     ):
         _require(_text(policy))
         self.dsn = dsn
+        self.admissions = AdmissionCounts()
         self.policy = policy
         _require(workspace_image is None or IMAGE.fullmatch(workspace_image))
         self.workspace_image = workspace_image
@@ -2296,11 +2348,10 @@ class Store:
         _require(isinstance(limits, Limits))
         if limits != DEFAULT_LIMITS:
             request["limits"] = limits.model_dump()
-        with (
-            nullcontext(admission)
-            if admission is not None
-            else self._transaction("api", owner) as db
-        ):
+        transaction = (
+            nullcontext(admission) if admission is not None else self._transaction("api", owner)
+        )
+        with self.admissions.observe(admission is not None) as replay, transaction as db:
             if partial_output:
                 _require(authorization.current(db)[1], "policy_access")
             speech = channel and channel.get("speech")
@@ -2392,6 +2443,7 @@ class Store:
                         input_digest=before["input_digest"],
                     )
                 _require(existing["request_digest"] == _digest(request), "conflict")
+                replay()
                 return existing["id"]
             _require(not opening or created, "conflict")
             if mcp:

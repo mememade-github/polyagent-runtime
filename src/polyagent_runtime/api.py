@@ -244,6 +244,7 @@ def create_app(
     receivers: tuple[Receiver, ...] = (),
     workstation: str | None = None,
     pair: Pair | None = None,
+    admission_key: str | None = None,
 ) -> FastAPI:
     credentials = {p.token.get_secret_value(): p for p in principals}
     if (
@@ -328,6 +329,39 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
+
+    if admission_key is not None:
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", admission_key)
+            or admission_key in credentials
+            or any(admission_key == principal.id for principal in principals)
+        ):
+            raise ValueError("Use a separate admission monitor key")
+        expected = ("Bearer " + admission_key).encode("ascii")
+
+        # Register only this operator endpoint outside the owner routes.
+        @app.get("/metrics/admissions", include_in_schema=False)
+        async def admission_metrics(request: Request):
+            headers = request.headers.getlist("authorization")
+            if len(headers) != 1 or not compare_digest(headers[0].encode("latin-1"), expected):
+                return Response(status_code=401)
+            started, attempts, outcomes = store.admissions.snapshot()
+            lines = [
+                "# TYPE polyagent_admission_started_seconds gauge",
+                f"polyagent_admission_started_seconds {started}",
+                "# TYPE polyagent_admission_attempts_total counter",
+                f"polyagent_admission_attempts_total {attempts}",
+                "# TYPE polyagent_admission_outcomes_total counter",
+            ]
+            for outcome, count in outcomes.items():
+                lines.append(f'polyagent_admission_outcomes_total{{outcome="{outcome}"}} {count}')
+            return Response(
+                "\n".join(lines) + "\n",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+                },
+            )
 
     app.router.route_class = RequestRoute
     app.state.workstation = workstation

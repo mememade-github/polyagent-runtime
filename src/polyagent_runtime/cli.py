@@ -224,6 +224,12 @@ def main():
     args = parser.parse_args()
     if args.action == "serve" and args.workstation is not None and args.host != "127.0.0.1":
         raise SystemExit("Workstations require IPv4 loopback")
+    if (
+        args.action == "serve"
+        and "RUNTIME_ADMISSION_KEY" in os.environ
+        and args.host != "127.0.0.1"
+    ):
+        raise SystemExit("Admission monitoring requires IPv4 loopback")
     if args.action.startswith("station-"):
         try:
             if args.action == "station-transfer":
@@ -566,6 +572,7 @@ def main():
                 gateway,
                 mode=mode,
                 workstation=args.workstation,
+                admission_key=os.getenv("RUNTIME_ADMISSION_KEY"),
                 pair=Pair.model_validate(
                     json.loads(required("RUNTIME_TRANSFER_PAIR"), object_pairs_hook=unique_fields)
                 )

@@ -2,6 +2,7 @@
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from secrets import token_urlsafe
 from threading import Barrier
 
 import psycopg
@@ -253,3 +254,91 @@ def test_owner_ceiling_race_and_reduction(queue):
     with pytest.raises(StorageError, match="queue_full"):
         enqueue(queue, owner, key="fresh")
     print("two places for eight sessions, peer admitted, replay and cancel after reduction")
+
+
+def test_observe_after_rollback_replay_and_recovery(queue):
+    from test_budgets import allocate, install
+
+    key = token_urlsafe()
+    a = person("team", "sensitive-name")
+    b = person("team", "peer", approve=True)
+    path = "/metrics/admissions"
+    monitor = {"Authorization": "Bearer " + key}
+    install(queue)
+    allocate(queue)
+    with TestClient(create_app(queue, [a, b], embedded_worker=False)) as client:
+        assert client.get(path, headers=monitor).status_code == 404
+    for value in (a.id, b.token.get_secret_value(), "", "x" * 130):
+        with pytest.raises(ValueError):
+            create_app(queue, [a, b], admission_key=value)
+    app = create_app(queue, [a, b], admission_key=key, embedded_worker=False)
+    with TestClient(app) as client:
+        for headers in ({}, auth(a), auth(b), list(monitor.items()) * 2):
+            assert client.get(path, headers=headers).status_code == 401
+        assert client.post("/sessions", headers=monitor).status_code == 401
+
+        def send(user, prompt="sensitive-prompt"):
+            return client.post(
+                "/runs",
+                headers={**auth(user), "Idempotency-Key": "sensitive-key"},
+                json={"mode": "demo", "request": {"prompt": prompt}},
+            )
+
+        first = send(a).raise_for_status().json()
+        assert send(b).json()["detail"] == "queue_full"
+        assert send(a).json() == first
+        assert send(a, "changed").status_code == 409
+        assert client.post("/runs/" + first["id"] + "/cancel", headers=auth(a)).status_code == 204
+        allocate(queue, 0, 0, 0)
+        assert send(b).json()["detail"] == "tenant_budget"
+        allocate(queue)
+        assert send(b).status_code == 202
+        with psycopg.connect(queue.dsn) as db:
+            assert db.execute("SELECT count(*) FROM polyagent.runs").fetchone() == (2,)
+        response = client.get(path, headers=monitor).raise_for_status()
+        assert response.headers["Cache-Control"] == "no-store"
+        for value in (
+            "sensitive",
+            a.id,
+            b.id,
+            first["id"],
+            first["session_id"],
+            key,
+            a.token.get_secret_value(),
+        ):
+            assert value not in response.text
+        assert "polyagent_admission_attempts_total 6" in response.text.splitlines()
+        for label, count in {
+            "accepted": 2,
+            "replayed": 1,
+            "queue_full": 1,
+            "tenant_budget": 1,
+            "conflict": 1,
+        }.items():
+            line = f'polyagent_admission_outcomes_total{{outcome="{label}"}} {count}'
+            assert line in response.text.splitlines()
+        print("2 persisted, 1 exact replay, 1 conflict, 1 full queue and 1 budget refusal")
+        print("no owner, prompt, submission key, session, run or credential in the scrape")
+
+
+def test_admission_commit_failure_and_nested_rollback(queue):
+    owner = ("one", "test")
+    with psycopg.connect(queue.dsn) as db:
+        db.execute("""CREATE FUNCTION fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'test'; END $$;
+        CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON polyagent.runs
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_commit()""")
+    with pytest.raises(psycopg.errors.RaiseException):
+        enqueue(queue, owner)
+    with pytest.raises(RuntimeError, match="abort"), queue._transaction("api", owner) as db:
+        with pytest.raises(StorageError, match="invalid"):
+            queue.enqueue(owner, None, "new", "hello", "demo", admission=db)
+        assert queue.admissions.snapshot()[1] == 1
+        queue.enqueue(owner, None, "new", "hello", "demo", recipient="caller", admission=db)
+        raise RuntimeError("abort")
+    with psycopg.connect(queue.dsn) as db:
+        assert db.execute("SELECT count(*) FROM polyagent.runs").fetchone() == (0,)
+    _, attempts, outcomes = queue.admissions.snapshot()
+    assert attempts == 2 and outcomes["accepted"] == 0
+    assert outcomes["nested"] == outcomes["unconfirmed"] == 1
+    print("deferred failure and outer rollback left no runs, accepted=0")

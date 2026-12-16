@@ -1094,6 +1094,35 @@ Check the exit status before consuming the file. Investigate a filtered reader, 
 
 For a burst trial on a dedicated installation, send the same scheduled and interactive tasks both spaced out and together. Keep a separate client record of arrivals, refusals, retries with the same key, approvals and successful reads. Compare missed slots with signed history. Check that an existing decision can finish and reconcile each effect and delivery before and after recovery. Pre-admission refusals, client outages, pending slots and actual display delays require evidence outside this report.
 
+## Admission counters
+
+Give each loopback `serve` process a private `RUNTIME_ADMISSION_KEY` separate from user, gateway and [ledger exporter](#ledger-metrics) credentials. Generate 32 random bytes and encode them as unpadded URL-safe base64. The CLI requires `--host 127.0.0.1` with this setting. Without the key the route is absent. Exclude the route from client forwards and reverse proxies. Store the same operator key in a private `admission.key` beside the local Prometheus configuration. Use a distinct scrape job for each key. For example, add this entry under `scrape_configs` for two trusted local processes sharing the monitor key.
+
+```yaml
+  - job_name: polyagent-admissions
+    metrics_path: /metrics/admissions
+    authorization:
+      credentials_file: admission.key
+    follow_redirects: false
+    static_configs:
+      - targets: ["127.0.0.1:8787", "127.0.0.1:8788"]
+```
+
+Check for 401 without the monitoring credential and verify both targets have `up` equal to 1. Scrape each process directly. Check `polyagent_admission_started_seconds` for resets. Compare changes per target over intervals with continuous coverage before summing across targets. A restart can lose observations since the last scrape.
+
+`polyagent_admission_attempts_total` counts entries into storage admission after input checks. One request can generate several attempts. Requests lost or refused earlier are outside this count. Subtract the sum of the following `polyagent_admission_outcomes_total` values from attempts in the same snapshot to find calls still in progress.
+
+| Outcome | Meaning |
+|---|---|
+| `accepted` | A new run committed in this call. Delivery of the response can still fail. |
+| `replayed` | An existing run was returned for the same key and content. |
+| `nested` | A schedule or procedure returned to its enclosing transaction. Check the ledger for the final outcome. |
+| `queue_full`, `tenant_budget` | An outstanding-work limit or monthly allowance refused admission. |
+| `conflict`, `refused` | A storage conflict or another storage refusal. |
+| `unconfirmed` | A database or unexpected failure. Check for a possible commit before retrying. |
+
+A retry after a refusal that left no run can count as a new acceptance. Use client records to identify retries. The counters retain no submission keys or user IDs. Collect [scheduler](#admit-signed-events-and-schedules) `tick` results separately from those API processes. Compare committed arrivals, completions and missing receipts in the [hourly report](#hourly-latency). The counters cannot establish durable demand or task completion.
+
 ## Ledger metrics
 
 Use only on a trusted control host. This optional service reads across the installation. Keep the database login, collector passwords, time series, alerts and backups under operator control. Neither the API nor the worker needs access.
