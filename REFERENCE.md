@@ -1242,6 +1242,8 @@ The process receives OTLP on `127.0.0.1:4317` and `127.0.0.1:4318`, serves queri
 
 ## Container stack
 
+When replacing the inference service, drain model requests first. Keep the service name and wait for the old connections to close. The proxy sets `AIOHTTP_TTL_DNS_CACHE=0` so that new connections resolve the name again. Existing connections and the resolver's own cache can still affect a cutover. Before resuming, send a synthetic request through the running worker's keyed proxy route and verify the answer and upstream identity. A fresh DNS lookup or the proxy's liveness response alone cannot establish that the route works.
+
 The [`Dockerfile`](Dockerfile) builds the CLI image, and [`deploy/compose.yaml`](deploy/compose.yaml) runs a single-host trial stack: `db`, `migrate`, `api`, `worker`, `litellm` and, under the `traces` profile, `jaeger`. Every service joins the internal network `app`. Only the API also joins `edge`, which publishes it on the host's `127.0.0.1`. Only `litellm` joins the existing network that reaches the inference service, so the worker, which runs the harness, reaches the model only through the gateway. Services have resource limits and do not restart by themselves. When the database volume is created, a bootstrap script makes a schema owner for `migrate` and one login each for the API and the worker with the roles in the [table above](#persistent-database). It runs only then, so keep the passwords.
 
 The default Compose project is `polyagent-runtime`. For parallel stacks on the same host, pass a distinct `-p NAME` to every Compose command for each stack and choose a separate `RUNTIME_API_PORT`. Keep the project name stable to reuse the database volume.

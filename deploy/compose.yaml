@@ -138,6 +138,8 @@ services:
       INFERENCE_BASE_URL: ${INFERENCE_BASE_URL:?Set the inference URL as seen on the model network}
       INFERENCE_MODEL: ${INFERENCE_MODEL:?Set the served profile name}
       INFERENCE_API_KEY: ${INFERENCE_API_KEY:-unused-placeholder}
+      # Resolve the service name on each new connection after a gateway replacement.
+      AIOHTTP_TTL_DNS_CACHE: "0"
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Generate a LiteLLM master key}
       DATABASE_URL: postgresql://gateway_login:${DB_PROXY_PASSWORD:?Generate a hex password for the gateway login}@db:5432/gateway
       LITELLM_OFFLINE_MODE: "true"
