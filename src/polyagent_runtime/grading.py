@@ -16,11 +16,114 @@ from .api import unique_fields
 from .executor import ExecutionError, Executor, payload
 from .storage import _digest
 
+# This program runs inside the offline guest. Load the standard library before
+# adding the submitted worktree. Keep the reviewed test module out of that tree.
+_UNITTEST = """
+import json, os, sys, types, unittest
+
+module_name, source, plan = sys.argv[1:]
+sys.argv = [module_name]
+expected = sorted(json.loads(plan))
+module = types.ModuleType(module_name)
+sys.modules[module_name] = module
+sys.path.append(os.getcwd())
+
+
+class Observations(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.passed = []
+
+    def addSuccess(self, test):
+        self.passed.append(test.id())
+        super().addSuccess(test)
+
+
+def check():
+    try:
+        exec(compile(source, module_name + '.py', 'exec'), module.__dict__)
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromModule(module)
+        if loader.errors:
+            return 81
+        if not suite.countTestCases():
+            return 82
+    except unittest.SkipTest:
+        return 77
+    except BaseException:
+        return 81
+    result = Observations()
+    try:
+        suite.run(result)
+    except BaseException:
+        return 83
+    if result.errors:
+        return 83
+    if result.failures:
+        return 84
+    if result.skipped:
+        return 77
+    if result.expectedFailures:
+        return 85
+    if result.unexpectedSuccesses:
+        return 86
+    if result.testsRun != len(expected) or sorted(result.passed) != expected:
+        return 87
+    return 88
+
+
+sys.exit(check())
+"""
+
+_UNIT_FAILURES = {
+    77: "skipped",
+    81: "collection_error",
+    82: "empty_suite",
+    83: "test_error",
+    84: "test_failure",
+    85: "expected_failure",
+    86: "unexpected_success",
+    87: "test_mismatch",
+}
+
 
 class Case(ws.Check):
     include: list[str] = Field(min_length=1, max_length=128)
     fixtures: dict[str, str] = Field(default_factory=dict)
     skip: bool = False
+    expected_tests: list[str] | None = Field(default=None, min_length=1, max_length=128)
+
+    def command(self, selected, reference):
+        direct = self.argv[0].split("/")[-1] in ("python", "python3", "python3.11") and self.argv[
+            1:3
+        ] == ["-m", "unittest"]
+        if self.expected_tests is None:
+            if direct:
+                reference["unittest"] = "unverified"
+            return self.argv
+        if not direct or len(self.argv) != 4 or self.argv[0] != "python":
+            raise ValueError("Expected python -m unittest MODULE")
+        module = self.argv[3]
+        name = module + ".py"
+        if (
+            not module.isidentifier()
+            or name not in self.fixtures
+            or len(set(self.expected_tests)) != len(self.expected_tests)
+            or any(not test.startswith(module + ".") for test in self.expected_tests)
+        ):
+            raise ValueError("Invalid test selection")
+        reference["unittest"] = "reviewed"
+        return [
+            "python",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            _UNITTEST,
+            module,
+            selected.pop(name),
+            json.dumps(self.expected_tests),
+        ]
 
     def select(self, files):
         if len(set(self.include)) != len(self.include) or self.fixtures.keys() & set(self.include):
@@ -85,10 +188,12 @@ def _collect(raw, files, basis):
                 row.update(verdict="skipped")
             else:
                 selected = case.select(files)
-                digest = sha256(payload(selected, case.argv)).hexdigest()
+                argv = case.command(selected, reference)
+                row["check"] = reference.get("unittest", "command_output")
+                digest = sha256(payload(selected, argv)).hexdigest()
                 grant = _digest([basis, index, digest])
                 row.update(approval=grant, verdict="pending")
-                tasks.append((row, selected, case.argv, reference, digest))
+                tasks.append((row, selected, argv, reference, digest))
                 continue
         except KeyError:
             row.update(verdict="missing_input")
@@ -113,9 +218,17 @@ def _judge(result, expected, image, digest):
         )
     ):
         return "verifier_error"
+    if result["status"] == "exited" and expected.get("unittest") == "reviewed":
+        # An early exit(0) is not evidence that the runner finished.
+        code = result.get("code")
+        if code != 88:
+            return _UNIT_FAILURES.get(code, "verifier_error")
+        result = {**result, "code": 0}
     if result["status"] == "exited" and result.get("code") == 77:
         return "skipped"
     verdict = ws.assess(expected["stdout_sha256"], result)
+    if verdict == "passed" and expected.get("unittest") == "unverified":
+        return "unverified_tests"
     if (
         verdict == "passed"
         and "artifact_sha256" in expected

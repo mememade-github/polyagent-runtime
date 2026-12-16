@@ -1726,6 +1726,28 @@ An execution exits zero only when every case passed. Examine the report for skip
 
 Separate the recorded run status and reported model usage from the case verdicts and elapsed times. A cancelled or failed run can leave a useful partial result. A pass describes only the selected observations. It does not certify a model, verify an arbitrary test framework's own claims or change the run's status.
 
+#### Grade a Python unittest module
+
+For a Python 3.11 check, put the reviewed test module in `fixtures`. Select only the submission files it needs. Set `argv` to exactly `["python","-m","unittest","MODULE"]` and list every expected test ID once. Keep a nonempty exact stdout observation as an independent condition.
+
+```json
+[
+  {
+    "include": ["calc.py"],
+    "fixtures": {"test_add.py":"import unittest\nfrom calc import add\nclass Addition(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(add(2,3),5)\n        print('sum',add(2,3))"},
+    "argv": ["python","-m","unittest","test_add"],
+    "expected_tests": ["test_add.Addition.test_ok"],
+    "expected_stdout": "sum 5\n"
+  }
+]
+```
+
+Review the plan and grant the new digest. For this mode the verifier supplies a driver and the reviewed module as guest arguments, outside the submitted file tree. The test source and the ID list must each fit one 8 KiB argument. The driver starts isolated Python without site initialization and loads the standard library before adding the submission directory. The guest runs the tests. The control host checks the runner outcome, input receipt and captured output.
+
+Check for `empty_suite`, `collection_error`, `test_error`, `test_failure`, `skipped`, `expected_failure`, `unexpected_success` and `test_mismatch`. A pass requires exactly the named successes and matching output. The driver uses exit 88 for completed success so early exit zero cannot count. A direct `python -m unittest` command without a list that would pass on output alone returns `unverified_tests`. Regrade earlier matching runs before relying on test coverage. Ordinary commands, wrappers and other frameworks establish only their explicit output and artifact checks.
+
+Use this for cooperative submissions. Test and submission code share a guest interpreter. Neither a list of IDs nor a guest exit code can establish integrity against a submission that manipulates its own runner. For independent behavioral evidence use separate private inputs and compare the resulting values on the control host.
+
 ### Offline Python builds
 
 Use an isolated staging copy of `deploy/executor`. Leave its `wheelhouse` empty for the standard library profile. For a package profile, place only reviewed, zip-importable pure Python wheels from an approved source and a UTF-8 `wheelhouse/SHA256SUMS` in the copy. Obtain the hashes independently of the downloads, for example from a reviewed lockfile. Each line has a lowercase SHA-256, two spaces and a flat filename. For the opt-in fixture use the following entry from [uv.lock](uv.lock).

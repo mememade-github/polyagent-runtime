@@ -120,3 +120,81 @@ def test_grade_does_not_trust_the_programs_own_score(review, changes, expected):
         "input_sha256": "input",
     }
     assert grading._judge({**receipt, **changes}, requirement, executor.image, "input") == expected
+
+
+def test_unittest_requires_a_reviewed_fixture_and_distinct_names(review):
+    _, case, _ = review
+    spec = {
+        **case,
+        "argv": ["python", "-m", "unittest", "test_add"],
+        "fixtures": {"test_add.py": "import unittest"},
+        "expected_tests": ["test_add.Addition.test_ok"],
+    }
+    files = {"x": "input", "test_add.py": "submission"}
+    bad = [
+        {"fixtures": {}},
+        {"include": ["test_add.py"]},
+        {"argv": ["python", "-m", "unittest", "other"]},
+        {"expected_tests": spec["expected_tests"] * 2},
+        {"expected_tests": []},
+        {"expected_tests": ["another.Suite.test_ok"]},
+        {"argv": case["argv"]},
+    ]
+    raw = json.dumps([{**spec, **change} for change in bad] + [spec]).encode()
+    tasks = grading._collect(raw, files, {})
+    assert all(row["verdict"] == "collection_error" for row, *_ in tasks[:-1])
+    row, selected, argv, _, digest = tasks[-1]
+    assert row["verdict"] == "pending"
+    assert selected == {"x": "input"}
+    assert argv[:5] == ["python", "-I", "-S", "-B", "-c"]
+    assert argv[-2] == spec["fixtures"]["test_add.py"]
+    assert json.loads(argv[-1]) == spec["expected_tests"]
+    changed = {**spec, "expected_tests": ["test_add.Addition.test_more"]}
+    other = grading._collect(json.dumps([changed]).encode(), files, {})[0]
+    assert other[-1] != digest and other[0]["approval"] != row["approval"]
+
+
+def test_unittest_skips_are_not_verified_by_matching_stdout():
+    import os
+
+    from polyagent_runtime.executor import Executor
+
+    image = os.environ.get("RUNTIME_TEST_KVM_IMAGE")
+    if not image:
+        pytest.skip("Requires the standard KVM job image")
+    executor = Executor(image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    source = """import unittest
+from calc import add
+class Addition(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(add(2, 3), 5)
+        print("sum", add(2, 3))
+"""
+    second = """    @unittest.skip("deferred")
+    def test_negative(self):
+        self.assertEqual(add(-2, 1), -1)
+"""
+    one = ["test_add.Addition.test_ok"]
+    both = [*one, "test_add.Addition.test_negative"]
+    files = {"calc.py": "def add(a,b): return a+b", "unittest.py": "raise ImportError()"}
+    for module, names, verdict in (
+        (source, one, "passed"),
+        (source + second, both, "skipped"),
+        (source + second, None, "unverified_tests"),
+        (source, both, "test_mismatch"),
+        ("import unittest", one, "empty_suite"),
+        ("import missing_fixture", one, "collection_error"),
+        (source.replace("3), 5", "3), 6"), one, "test_failure"),
+    ):
+        case = {
+            "include": list(files) if names else ["calc.py"],
+            "fixtures": {"test_add.py": module},
+            "argv": ["python", "-m", "unittest", "test_add"],
+            "expected_tests": names,
+            "expected_stdout": "sum 5\n",
+        }
+        (task,) = grading._collect(json.dumps([case]).encode(), files, {})
+        row, tree, argv, expected, digest = task
+        assert row["verdict"] == "pending"
+        result = executor.run(tree, argv)
+        assert grading._judge(result, expected, image, digest) == verdict
