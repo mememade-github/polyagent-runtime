@@ -19,7 +19,7 @@ x-runtime-env: &runtime-env
   RUNTIME_MODE: ${RUNTIME_MODE:-agent}
   RUNTIME_BASE_URL: http://litellm:4000/v1
   RUNTIME_MODEL: local-model
-  RUNTIME_GATEWAY_KEY: ${LITELLM_MASTER_KEY:?Generate a LiteLLM master key}
+  RUNTIME_GATEWAY_KEY_FILE: /run/runtime-key/current
   RUNTIME_TRACE: ${RUNTIME_TRACE:-off}
   RUNTIME_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
 
@@ -35,6 +35,7 @@ services:
       DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?Generate a password for the schema owner}
       DB_API_PASSWORD: ${DB_API_PASSWORD:?Generate a password for the API login}
       DB_WORKER_PASSWORD: ${DB_WORKER_PASSWORD:?Generate a password for the worker login}
+      DB_PROXY_PASSWORD: ${DB_PROXY_PASSWORD:?Generate a hex password for the gateway login}
     configs:
       - source: roles
         target: /docker-entrypoint-initdb.d/roles.sh
@@ -76,6 +77,8 @@ services:
       DATABASE_URL: host=db port=5432 dbname=runtime user=runtime_api
       PGPASSWORD: ${DB_API_PASSWORD:?Generate a password for the API login}
       RUNTIME_IDENTITIES: ${RUNTIME_IDENTITIES:?Set the API identities as a JSON array}
+    volumes:
+      - gateway-key:/run/runtime-key:ro
     ports:
       - "127.0.0.1:${RUNTIME_API_PORT:-8787}:8787"
     networks: [app, edge]
@@ -105,6 +108,8 @@ services:
       <<: *runtime-env
       DATABASE_URL: host=db port=5432 dbname=runtime user=runtime_worker
       PGPASSWORD: ${DB_WORKER_PASSWORD:?Generate a password for the worker login}
+    volumes:
+      - gateway-key:/run/runtime-key:ro
     networks: [app]
     depends_on:
       migrate: {condition: service_completed_successfully}
@@ -123,6 +128,10 @@ services:
       dockerfile_inline: |
         FROM ghcr.io/berriai/litellm:v1.113.3@sha256:64fa7b0363586fbf7bb4498d602cc41fe1b9419d2dda0851a3ff269ff11a3dbb
         COPY litellm.yaml /etc/litellm/config.yaml
+        COPY gateway_key.py /etc/litellm/gateway_key.py
+        USER root
+        RUN mkdir /run/runtime-key && chown 65532:10001 /run/runtime-key && chmod 2750 /run/runtime-key
+        USER 65532:65532
     command: ["--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
     restart: "no"
     environment:
@@ -130,11 +139,16 @@ services:
       INFERENCE_MODEL: ${INFERENCE_MODEL:?Set the served profile name}
       INFERENCE_API_KEY: ${INFERENCE_API_KEY:-unused-placeholder}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Generate a LiteLLM master key}
+      DATABASE_URL: postgresql://gateway_login:${DB_PROXY_PASSWORD:?Generate a hex password for the gateway login}@db:5432/gateway
       LITELLM_OFFLINE_MODE: "true"
       LITELLM_LOCAL_MODEL_COST_MAP: "True"
       DO_NOT_TRACK: "1"
       LITELLM_TELEMETRY: "false"
     networks: [app, model]
+    volumes:
+      - gateway-key:/run/runtime-key
+    depends_on:
+      db: {condition: service_healthy}
     healthcheck:
       test:
         - CMD
@@ -172,7 +186,12 @@ configs:
     content: |
       psql -v ON_ERROR_STOP=1 --no-psqlrc -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
         -v owner="$$DB_OWNER_PASSWORD" -v api="$$DB_API_PASSWORD" \
-        -v worker="$$DB_WORKER_PASSWORD" <<'SQL'
+        -v worker="$$DB_WORKER_PASSWORD" -v proxy="$$DB_PROXY_PASSWORD" <<'SQL'
+      CREATE ROLE gateway_login LOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS PASSWORD :'proxy';
+      CREATE DATABASE gateway OWNER gateway_login;
+      REVOKE CONNECT ON DATABASE gateway FROM PUBLIC;
+      REVOKE CONNECT ON DATABASE runtime FROM PUBLIC;
+      GRANT CONNECT ON DATABASE gateway TO gateway_login;
       CREATE ROLE runtime_owner LOGIN NOSUPERUSER CREATEROLE NOBYPASSRLS PASSWORD :'owner';
       ALTER DATABASE runtime OWNER TO runtime_owner;
       CREATE ROLE polyagent_api NOLOGIN NOSUPERUSER NOBYPASSRLS;
@@ -186,6 +205,7 @@ configs:
           PASSWORD :'worker';
       GRANT polyagent_api, polyagent_approver TO runtime_api;
       GRANT polyagent_worker TO runtime_worker;
+      GRANT CONNECT ON DATABASE runtime TO runtime_owner, runtime_api, runtime_worker;
       SQL
   jaeger:
     # Spans stay in memory and disappear when the container stops.
@@ -229,3 +249,4 @@ networks:
 
 volumes:
   state:
+  gateway-key:

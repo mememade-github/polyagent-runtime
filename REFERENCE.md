@@ -951,7 +951,7 @@ The configuration serves the alias `local-model` through LiteLLM's generic OpenA
 
 For an upstream that buffers a complete Chat Completions response, send the content or single tool call first with a null `finish_reason`. Send the actual finish reason in the next choice with an empty delta, then a separate usage event when available, the service report and `[DONE]`. Test both text and tool proposals through the keyed proxy. Combining the payload and finish in one choice can move the finish behind an empty report in LiteLLM 1.113.3. The runtime rejects this order with `invalid_stream`. Check the upstream count independently. Keep an unreported reservation until reconciled.
 
-Keep the database and identity settings, set `RUNTIME_GATEWAY_KEY` to the proxy's master key and restart the runtime.
+Only for the standalone disposable proxy above, keep the database and identity settings, set `RUNTIME_GATEWAY_KEY` to the trial master key and restart the runtime. For a shared service use the [virtual key procedure](#rotate-or-revoke-the-stack-key).
 
 ```sh
 export RUNTIME_MODE=local
@@ -962,7 +962,7 @@ uv run --locked polyagent-runtime serve
 
 In `local` mode, submit a plain question in `prompt`. This path never requests or executes tools. In `agent` mode the model may propose a read that waits for approval as in the [HTTP example](#http-example). With the pinned inference commit such a run fails with `strict_unsupported` ([tool generation](ARCHITECTURE.md#tool-generation-decision)).
 
-The API and model workers require `RUNTIME_GATEWAY_KEY` in `local` and `agent` modes. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. Once a policy exists, each service model probe requires a registered proxy URL, alias and wire protocol. Replacing a target can stop an old worker at startup and return 503 on readiness. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
+The API and model workers in `local` and `agent` modes need exactly one of `RUNTIME_GATEWAY_KEY` or `RUNTIME_GATEWAY_KEY_FILE` for the primary route. The latter must be an absolute path in a trusted directory. Mount the directory read-only in the runtime. Use a regular file with mode 0600 or 0640 readable by the runtime, up to 8192 bytes of printable ASCII without spaces, optionally ending with one LF. The gateway reads the file anew before each authenticated request. A missing or invalid file fails that request. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. Once a policy exists, each service model probe requires a registered proxy URL, alias and wire protocol. Replacing a target can stop an old worker at startup and return 503 on readiness. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
 
 ## Local failure alerts
 
@@ -1219,7 +1219,7 @@ The build creates one runtime image for `migrate`, `api` and `worker`, plus a se
 env_file="$HOME/polyagent-runtime.env"
 export RUNTIME_TOKEN="$(openssl rand -hex 32)"
 (umask 077; {
-  for name in POSTGRES_PASSWORD DB_OWNER_PASSWORD DB_API_PASSWORD DB_WORKER_PASSWORD; do
+  for name in POSTGRES_PASSWORD DB_OWNER_PASSWORD DB_API_PASSWORD DB_WORKER_PASSWORD DB_PROXY_PASSWORD; do
     echo "$name=$(openssl rand -hex 32)"
   done
   echo "LITELLM_MASTER_KEY=sk-$(openssl rand -hex 32)"
@@ -1230,7 +1230,12 @@ export RUNTIME_TOKEN="$(openssl rand -hex 32)"
   echo "MODEL_NETWORK=inference-net"
 } > "$env_file")
 docker compose -f deploy/compose.yaml --env-file "$env_file" build
-docker compose -f deploy/compose.yaml --env-file "$env_file" up -d --no-build --wait
+stack() {
+  docker compose -f deploy/compose.yaml --env-file "$env_file" "$@"
+}
+stack up -d --no-build --wait db litellm
+stack exec -T litellm python -I /etc/litellm/gateway_key.py issue 30
+stack up -d --no-build --wait
 docker compose -f deploy/compose.yaml --env-file "$env_file" ps
 ```
 
@@ -1238,7 +1243,8 @@ docker compose -f deploy/compose.yaml --env-file "$env_file" ps
 | --- | --- |
 | `POSTGRES_PASSWORD` | Required. The bootstrap superuser, used only inside the database container. |
 | `DB_OWNER_PASSWORD`, `DB_API_PASSWORD`, `DB_WORKER_PASSWORD` | Required. The logins of `migrate`, the API and the worker. |
-| `LITELLM_MASTER_KEY` | Required. The proxy's master key, which is also the runtime's gateway key. |
+| `DB_PROXY_PASSWORD` | Required. A fresh hex password for the gateway database login. |
+| `LITELLM_MASTER_KEY` | Required. Supply the administrative key only to LiteLLM. Keep the environment file and Docker access under operator control. |
 | `RUNTIME_IDENTITIES` | Required. The [identities](#identities-and-startup) as JSON in single quotes, with an `id` on every entry. |
 | `INFERENCE_BASE_URL`, `INFERENCE_MODEL` | Required. The inference service as the proxy sees it and its profile name. |
 | `MODEL_NETWORK` | Required. An existing Docker network that reaches the inference service. |
@@ -1250,6 +1256,22 @@ docker compose -f deploy/compose.yaml --env-file "$env_file" ps
 The worker has no health check. It checks its roles and the gateway at startup and exits if either fails, which `--wait` does not catch, so confirm in `ps` that it is still running. Use the [HTTP example](#http-example) on the Docker host with the port above. The default `agent` mode against [inference d944578](ARCHITECTURE.md#tool-generation-decision) ends with `failed` and `strict_unsupported` after one request. Do not wait for approval. Set `RUNTIME_MODE=demo` before startup to exercise approval with a scripted read, or `local` for a text request. With a compatible `agent` service, inspect a proposed call only if the model actually makes one.
 
 With `--profile traces` before `up` and `RUNTIME_TRACE=otlp` in the environment file, Jaeger joins the stack. It keeps spans in memory until the container stops, and its UI is not published. Query `http://jaeger:16686/api/v3/traces` with the [parameters above](#local-traces) from a container on the stack's `app` network. `docker compose -f deploy/compose.yaml --env-file "$env_file" down` stops the stack and keeps the database volume.
+
+### Rotate or revoke the stack key
+
+Use a fresh stack or have the database owner apply the gateway database, login and connection grants from [the bootstrap script](deploy/compose.yaml) before upgrading. Existing volumes skip initialization. Check other authorized runtime database logins before revoking public connect access. Preserve the ledger. The proxy uses its own database on the same server. Include its storage and connections in capacity planning. Review its spending records and retention before using real workloads.
+
+Use the [issuer](deploy/gateway_key.py) inside one running proxy. The example lifetime is 30 minutes. Verify the printed deployment ID against the approved destination and record the expiry. The [LiteLLM virtual key](https://docs.litellm.ai/docs/proxy/virtual_keys) covers the `llm_api` route group and the single deployment by alias and ID. Both are needed for startup and governed calls. The API performs readiness probes and the worker makes model calls. Both mount the key volume read-only. Protect its contents and backups. This shared key cannot distinguish users or enforce the organization's network policy.
+
+Before expiry, issue a replacement and verify the new key through readiness and a model request. Then retire the previous one. Use the same Compose project throughout.
+
+```sh
+stack exec -T litellm python -I /etc/litellm/gateway_key.py issue 30
+# Confirm the deployment, readiness and actual upstream receipt before retiring.
+stack exec -T litellm python -I /etc/litellm/gateway_key.py retire
+```
+
+For emergency withdrawal use `stack exec -T litellm python -I /etc/litellm/gateway_key.py revoke`. Check readiness, the previous credential and actual recipient counts. Stop admission if the proxy is unavailable. Revocation cannot retract a dispatched request. Reconcile the proxy's key inventory after an interrupted operation, volume loss or database restore. A lost creation reply can leave an unrecorded key. Resolve outstanding keys before reissuing. Keep debug logging off and independently constrain upstream network access.
 
 ### Commission a disconnected host
 
@@ -1293,17 +1315,18 @@ python3 deploy/offline.py install "$bundle" --sha256 "$approved_manifest_hash"
 
 Before using the workspace variant, check that the operator trusts the worker with full control of the disposable host. Even a read-only socket mount grants that authority. Do not use this variant on a shared daemon. Require x86-64 KVM and sufficient memory for the guest and services. Keep the API and guest free of daemon access. Verify that the daemon is local and uses the dedicated socket at `/var/run/docker.sock`. Set `COLD_KVM_GID` and `COLD_DOCKER_GID` in the private environment file below to the positive numeric groups with read and write access to `/dev/kvm` and that socket respectively. Do not grant world access. The device group applies to the launcher and the socket group to the worker.
 
-Stop on any failure. Discard a partially populated test host after collecting evidence. Generate new passwords, gateway key and API identities locally using the variables in the [stack table](#container-stack). Use separate submitter and reviewer IDs and keys. Keep the environment file outside the bundle with owner-only permissions. Use a clean environment. Leave the project name, networks, upstream, mode and tracing settings as supplied. The two internal bridges are `cold_app` and `cold_model`.
+Stop on any failure. Discard a partially populated test host after collecting evidence. Generate new passwords, proxy master key and API identities locally using the variables in the [stack table](#container-stack). Use separate submitter and reviewer IDs and keys. Keep the environment file outside the bundle with owner-only permissions. Use a clean environment. Leave the project name, networks, upstream, mode and tracing settings as supplied. The two internal bridges are `cold_app` and `cold_model`.
 
 ```sh
 cold_stack() {
   docker compose --env-file "$env_file" -f "$bundle/stack.json" "$@"
 }
 cold_stack up --no-build --pull never -d --wait db jaeger litellm
+cold_stack exec -T litellm python -I /etc/litellm/gateway_key.py issue 30
 cold_stack run --rm -T --no-deps migrate
 ```
 
-Attach only the approved inference service to `cold_model` using the name in the inventory. Verify all members of both networks. Inspect the deployment with the worker configuration before enrolling it.
+Use the matching trusted `deploy/offline.py` and adjacent `deploy/gateway_key.py` for import and verification. The importer checks the issuer inside the proxy image against this copy. Follow the [key procedure](#rotate-or-revoke-the-stack-key) with `cold_stack` in place of `stack`. Attach only the approved inference service to `cold_model` using the name in the inventory. Verify all members of both networks. Inspect the deployment with the worker configuration before enrolling it.
 
 ```sh
 cold_stack run --rm -T --no-deps --entrypoint polyagent-runtime worker inspect-deployment

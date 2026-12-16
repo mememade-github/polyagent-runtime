@@ -65,10 +65,12 @@ def route() -> tuple[str, Gateway | None]:
             required("RUNTIME_ALTERNATE_KEY"),
             wire=os.getenv("RUNTIME_ALTERNATE_WIRE", "chat"),
         )
+    key_file = os.getenv("RUNTIME_GATEWAY_KEY_FILE")
     gateway = Gateway(
         required("RUNTIME_BASE_URL"),
         required("RUNTIME_MODEL"),
-        required("RUNTIME_GATEWAY_KEY"),
+        required("RUNTIME_GATEWAY_KEY") if key_file is None else os.getenv("RUNTIME_GATEWAY_KEY"),
+        key_file=key_file,
         alternate=alternate,
         wire=os.getenv("RUNTIME_WIRE", "chat"),
     )

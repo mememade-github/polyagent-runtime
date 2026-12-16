@@ -15,7 +15,8 @@ HERE = Path(__file__).resolve().parent
 ROLES = ("db", "jaeger", "runtime", "litellm")
 PRICES = """import hashlib, importlib.util, pathlib
 base = pathlib.Path(importlib.util.find_spec('litellm').origin).parent
-for p in [base/'model_prices_and_context_window_backup.json',pathlib.Path('/etc/litellm/config.yaml')]:
+for p in [base/'model_prices_and_context_window_backup.json',pathlib.Path('/etc/litellm/config.yaml'),
+          pathlib.Path('/etc/litellm/gateway_key.py')]:
     print(hashlib.sha256(p.read_bytes()).hexdigest())
 """
 
@@ -109,10 +110,12 @@ def configure_launcher(services, images, cli_hash, browser):
         "start_period": "120s",
     }
     services["api"]["depends_on"]["worker"] = {"condition": "service_healthy"}
-    worker["volumes"] = [
-        bind("./docker", "/usr/bin/docker"),
-        bind("/var/run/docker.sock", "/var/run/docker.sock"),
-    ]
+    worker.setdefault("volumes", []).extend(
+        [
+            bind("./docker", "/usr/bin/docker"),
+            bind("/var/run/docker.sock", "/var/run/docker.sock"),
+        ]
+    )
 
 
 def pack(args):
@@ -169,8 +172,8 @@ def pack(args):
             raise ValueError(f"assign a persistent staging tag before export: {ref}")
     out = args.directory / ("pr-off-" + secrets.token_hex(6))
     out.mkdir(mode=0o700)
-    prices, config = material(args.proxy)
-    if config != digest(HERE / "litellm.yaml"):
+    prices, config, issuer = material(args.proxy)
+    if config != digest(HERE / "litellm.yaml") or issuer != digest(HERE / "gateway_key.py"):
         raise ValueError("proxy configuration mismatch")
     images = {role: snapshot(out, role, ref) for role, ref in refs.items()}
     for k in list(spec):
@@ -272,7 +275,7 @@ def check_loaded(images, prices, config):
     )
     if actual != {f"{item['tag']} {item['id']}" for item in images.values()}:
         raise ValueError("unexpected loaded images")
-    if material(images["litellm"]["id"]) != [prices, config]:
+    if material(images["litellm"]["id"]) != [prices, config, digest(HERE / "gateway_key.py")]:
         raise ValueError("proxy contents changed")
     print("Verified offline images and local pricing data")
 

@@ -48,6 +48,58 @@ def complete(stream, **options):
     return endpoint.complete(MESSAGES, max_tokens=8, **options)
 
 
+def test_file_key_changes_on_existing_gateway(tmp_path):
+    path = tmp_path / "current"
+    seen = []
+
+    def respond(request):
+        seen.append(request.headers.get("authorization"))
+        if seen[-1] is None:
+            return httpx.Response(401)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": MODEL}]})
+        return httpx.Response(200, headers=HEADERS, text=TEXT + STOP + USAGE + DONE)
+
+    service = Gateway(URL, MODEL, None, key_file=str(path), transport=httpx.MockTransport(respond))
+    path.write_text(KEY)
+    path.chmod(0o640)
+    service.check()
+    new = tmp_path / "new"
+    new.write_text("second\n")
+    new.chmod(0o600)
+    new.replace(path)
+    service.complete(MESSAGES, max_tokens=8)
+    path.unlink()
+    with pytest.raises(GatewayError, match="invalid_api_key"):
+        service.complete(MESSAGES, max_tokens=8)
+    assert seen == [None, "Bearer " + KEY, "Bearer second"]
+
+
+def test_key_source_is_exclusive_and_bounded(tmp_path):
+    path = tmp_path / "current"
+    with pytest.raises(GatewayError, match="invalid_api_key"):
+        Gateway(URL, MODEL, KEY, key_file=str(path))
+    with pytest.raises(GatewayError, match="invalid_api_key"):
+        Gateway(URL, MODEL, None, key_file="current")
+    service = Gateway(
+        URL, MODEL, None, key_file=str(path), transport=httpx.MockTransport(lambda _: pytest.fail())
+    )
+    for bad in (b"", b"a\nb", b"x" * 8193, b"\xff"):
+        path.write_bytes(bad)
+        path.chmod(0o600)
+        with pytest.raises(GatewayError, match="invalid_api_key"):
+            service.deployment()
+    path.write_text(KEY)
+    path.chmod(0o644)
+    with pytest.raises(GatewayError, match="invalid_api_key"):
+        service.deployment()
+    path.chmod(0o600)
+    path.rename(tmp_path / "other")
+    path.symlink_to("other")
+    with pytest.raises(GatewayError, match="invalid_api_key"):
+        service.deployment()
+
+
 def test_requests_and_split_stream(caplog):
     messages = [
         {"role": "system", "content": "Answer briefly"},

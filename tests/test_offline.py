@@ -136,6 +136,8 @@ def test_cold_optional_launcher_only_grants_the_worker_daemon_access():
         for index, role in enumerate(("runtime", "launcher"))
     }
     services["api"]["depends_on"] = {"db": {"condition": "service_healthy"}}
+    key = {"target": "/run/runtime-key", "type": "volume", "read_only": True}
+    services["worker"]["volumes"] = [key]
     configure(services, images, "c" * 64, False)
     for name in ("migrate", "litellm"):
         assert services[name] == {"environment": {}}
@@ -149,8 +151,10 @@ def test_cold_optional_launcher_only_grants_the_worker_daemon_access():
     assert worker["environment"]["RUNTIME_COLD_IMAGES"].splitlines() == sorted(
         item["tag"] + " " + item["id"] for item in images.values()
     )
-    assert [v["target"] for v in worker["volumes"]] == ["/usr/bin/docker", "/var/run/docker.sock"]
-    assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in worker["volumes"])
+    mounted, *binds = worker["volumes"]
+    assert mounted == key
+    assert [v["target"] for v in binds] == ["/usr/bin/docker", "/var/run/docker.sock"]
+    assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in binds)
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o4555, 0o2555])

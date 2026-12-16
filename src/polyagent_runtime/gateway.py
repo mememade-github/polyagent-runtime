@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from ipaddress import ip_address
@@ -461,6 +463,29 @@ def _messages_origin(value):
     return value
 
 
+def _bearer(value):
+    if not isinstance(value, str) or not value or not all("!" <= c <= "~" for c in value):
+        raise GatewayError("invalid_api_key")
+    return value
+
+
+def _read_key(path):
+    # The issuer atomically replaces a single file on a trusted read-only mount.
+    try:
+        with open(
+            path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)
+        ) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o037:
+                raise GatewayError("invalid_api_key")
+            data = stream.read(8193)
+            if len(data) <= 8192:
+                return _bearer(data.decode("ascii").removesuffix("\n"))
+    except (OSError, ValueError):
+        pass
+    raise GatewayError("invalid_api_key")
+
+
 class Gateway:
     """The server selects the keyed endpoint and model. No retries or fallback."""
 
@@ -468,8 +493,9 @@ class Gateway:
         self,
         base_url: str,
         model: str,
-        api_key: str,
+        api_key: str | None,
         *,
+        key_file: str | None = None,
         transport: httpx.BaseTransport | None = None,
         wire: str = "chat",
         alternate: "Gateway | None" = None,
@@ -481,10 +507,11 @@ class Gateway:
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
             raise GatewayError("invalid_model")
-        if not isinstance(api_key, str) or not api_key or not all("!" <= c <= "~" for c in api_key):
+        if key_file is not None and (api_key is not None or not os.path.isabs(key_file)):
             raise GatewayError("invalid_api_key")
         self.model = model
-        self._key = api_key
+        self._key_file = key_file
+        self._key = _bearer(api_key) if key_file is None else None
         self._transport = transport
 
     @property
@@ -530,7 +557,10 @@ class Gateway:
         max_tokens: int | None = None,
         can_call: bool = False,
     ) -> str | Completion:
-        headers = {"Authorization": f"Bearer {self._key}"} if auth else {}
+        headers = {}
+        if auth:
+            key = _read_key(self._key_file) if self._key_file else self._key
+            headers["Authorization"] = f"Bearer {key}"
         if path == "messages":
             from . import messages as native
 
