@@ -456,6 +456,37 @@ Times are absolute seconds. The IANA zone renders local times with offsets, incl
 
 Use the slot's `message` from history with the signed query and receipt methods. Deduplicate terminal delivery by event ID. Resolve a held occurrence with `Resolve(kind="release", revision=1, slot=0)` or use `skip`. Slots start at zero. A replacement or `Retire(kind="retire", revision=2)` supersedes remaining pending and held occurrences. Cancel already admitted runs separately. Remove the service subject from policy to revoke its enrollment. Restoring an enrollment cannot reactivate pending or held slots across that gap. Inspect the signed history for `revoked` and sign a new revision if work should resume. A policy edit that leaves the enrollment in place still rechecks the current purpose and clearance at admission.
 
+### Contact a remote agent
+
+Migrate and upgrade the API and workers together. In agent mode on the server, use a separate remote registration for each requester. This profile supports one text skill per registration, HTTP+JSON 1.0, bounded subscriptions and an authenticated notification receiver. It requires no MCP configuration. Use synthetic data until the destination, credentials, network policy, timeouts and charges have been reviewed.
+
+1. Review the exact agent card at `/.well-known/agent-card.json` outside the runtime. Require one interface at the registered origin with a trailing slash, binding `HTTP+JSON`, protocol version `1.0`, streaming and push notifications. Both default mode lists must contain only `text/plain`. Verify the service identity independently. Confirm that the peer accepts caller-generated context IDs and keeps contexts separate. Use HTTPS origins with no path, query, fragment or user information. HTTP is limited to loopback tests. Offline registrations require internal names or loopback addresses. External registrations require hybrid mode and HTTPS.
+2. Give the remote server a dedicated inbound bearer credential over a separate channel. Its runtime principal must have the same owner, a distinct ID, `notice_only` set to true and no other permission. Leave that ID out of the policy subjects. Route only the registered return path to the API. Configure the server to authenticate there. The send request carries a URL, never the inbound secret. The peer learns the return origin and exchange ID. Do not put secrets in the URL. Limit callbacks at ingress.
+3. Prepare the policy using the reviewed card dictionary, the authorized tenant, user and requester, and the notification credential ID. Add the alias separately to every applicable class, including the result class. For example, use the following for one class.
+
+```python
+from polyagent_runtime.authorization import Peer
+from polyagent_runtime.mcp_client import fingerprint
+
+alias = "tally"
+peer = Peer(
+    tenant=tenant, user=user, actor=requester, notifier=notice_id,
+    endpoint="https://tally/", callback="https://runtime/",
+    external=False, skill="sum", card=fingerprint(card), result="default",
+)
+policy["peers"] = {alias: peer.model_dump()}
+policy["classes"]["default"]["peers"] = [alias]
+identity = fingerprint([alias, peer.model_dump()])
+```
+
+4. Supply the API with a separate outbound secret file through `RUNTIME_AGENT_CREDENTIALS`. Use a private regular JSON file outside the repository, owned by the process user with mode 0600. Each alias maps to an object with the computed `identity` and a dedicated `token` of at least 32 bearer characters. Protect the token from logs. Keep this credential separate from model, MCP and callback credentials. Install the policy and restart with the intended service identities.
+5. As the original requester of a successful agent run, POST `{"peer":"tally","text":"19"}` to `/runs/{run_id}/remote`. The response contains the exchange ID. Repeating the same proposal under the same policy returns that ID. GET `/remote/{id}` to inspect the source, pending text, destination, policy, digest, decisions, current observation and step history.
+6. Have another person with approval rights for that owner and the required clearance inspect the proposal. POST `{"digest":"<current digest>","approve":true}` to `/remote/{id}/review`. A refusal is final for this proposal. Check the full list of earlier inputs together with the proposed follow-up. The same peer can combine them and may forward them beyond the observable service. Restrict the permitted classes accordingly. Approval lasts ten minutes. The requester then posts `{"digest":"<current digest>","action":"send"}` to `/remote/{id}/actions`. Use the latest exchange digest for every action. Refresh the view after each step.
+7. On `INPUT_REQUIRED`, inspect the untrusted message. Use action `answer` with a `text` field. Only a fresh review and send release it. For active work use `get` even if no notice arrives. Use `subscribe` for one finite stream and a separate lookup. For a cancellation use `cancel` and verify `CANCELED`. A peer may already have acted. Any accepted notification at `/remote/{id}/notice` must carry a matching task or status update. This endpoint accepts only the dedicated credential. The flag prompts a lookup and carries no result.
+8. If `state.unknown` is set, inspect the receiver before acting. Never repeat a send. With an existing task ID, use `get` to reconcile the task. A still-open question cannot confirm a lost answer. A cancellation needs a canceled receipt. If initial delivery has no task ID, reconcile externally using the original message ID, which equals the reviewed digest. Policy rotation blocks further use of the old exchange. Record open effects before replacing credentials or changing networks.
+
+Each exchange admits up to eight sends in 24 hours and 128 journal steps. Use text of up to 4,096 characters per send. Limit each remote response to 64 KiB, each subscription to 64 events and each snapshot to 16 text artifacts totaling 16,384 characters. Omit history, file parts, approval metadata and extensions. Use stable IDs and append-only text. Restart a missing or interrupted subscription with a fresh snapshot. Review the final text independently before sharing a summary.
+
 ### Publish a reusable procedure
 
 Migrate and restart the API and workers together. Use a governed agent and a new session. A procedure repeats a fixed sequence of versioned document reads and offline verification commands. It takes a new question after publication. It cannot import a script, select a different deployment or change the test oracle. Inspect the program and inputs even when a command has passed before.

@@ -1,13 +1,14 @@
 """Operator-owned classifications. Only the intersection of current grants can be used."""
 
 import json
+from ipaddress import ip_address
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import desktop, guidance, mcp_calls, mcp_client
 from . import workspace as ws
-from .gateway import _endpoint, _service_url
+from .gateway import _endpoint, _internal, _service_url
 
 Name = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
 TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user", mcp_calls.NAME}
@@ -36,6 +37,35 @@ class Channel(Record):
     public_key: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class Peer(Record):
+    tenant: Name
+    user: Name
+    actor: Name
+    notifier: Name
+    endpoint: str
+    callback: str
+    external: bool
+    skill: Name
+    card: str = Field(pattern="^[a-f0-9]{64}$")
+    result: Name
+
+    @model_validator(mode="after")
+    def valid(self):
+        for root in (self.endpoint, self.callback):
+            u = _service_url(root)
+            if (
+                not u
+                or str(u.copy_with(path="/")) != root
+                or (u.scheme == "http" and not ip_address(u.host).is_loopback)
+                or (self.external and u.scheme != "https")
+                or (not self.external and not _internal(u.host))
+            ):
+                raise ValueError("invalid_peer_address")
+        if self.notifier == self.actor:
+            raise ValueError("invalid_peer_binding")
+        return self
+
+
 class Subject(Record):
     patch_hook: Name | None = Field(default=None, exclude_if=lambda v: v is None)
     workspace_guide: guidance.Guide | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -53,6 +83,7 @@ class Subject(Record):
 
 
 class Class(Record):
+    peers: list[Name] = Field(default_factory=list, exclude_if=lambda v: not v)
     patch_hooks: list[Name] = Field(default_factory=list, exclude_if=lambda v: not v)
     mcp: list[Name] = Field(default_factory=list, exclude_if=lambda v: not v)
     delivery: list[
@@ -98,6 +129,7 @@ class Source(Record):
 
 
 class Rules(Record):
+    peers: dict[Name, Peer] = Field(default_factory=dict, exclude_if=lambda v: not v)
     patch_hooks: dict[Name, guidance.PatchHook] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )
@@ -187,6 +219,18 @@ class Rules(Record):
                 or (self.network == "offline" and target.external)
             ):
                 raise ValueError("invalid_destination")
+        for alias, peer in self.peers.items():
+            author = self.subject((peer.tenant, peer.user), peer.actor)
+            if (
+                not author
+                or author.channel
+                or peer.result not in self.classes
+                or peer.external
+                and self.network == "offline"
+                or alias not in self.classes[author.initial].peers
+                or self.subject((peer.tenant, peer.user), peer.notifier) is not None
+            ):
+                raise ValueError("invalid_peer")
         for alias, server in self.mcp.items():
             subject = self.subject((server.tenant, server.user), server.actor)
             if (
@@ -198,7 +242,8 @@ class Rules(Record):
                 raise ValueError("invalid_mcp_registration")
         for item in self.classes.values():
             if (
-                not set(item.patch_hooks) <= self.patch_hooks.keys()
+                not set(item.peers) <= self.peers.keys()
+                or not set(item.patch_hooks) <= self.patch_hooks.keys()
                 or not set(item.mcp) <= self.mcp.keys()
                 or not set(item.targets) <= self.targets.keys()
                 or not set(item.tools) <= self.results.keys()

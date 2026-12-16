@@ -226,8 +226,12 @@ def fingerprint(value):
 
 
 def credential(alias):
+    return load_credential("RUNTIME_MCP_CREDENTIALS", alias)
+
+
+def load_credential(variable, alias):
     try:
-        path = os.environ["RUNTIME_MCP_CREDENTIALS"]
+        path = os.environ[variable]
         with open(
             path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)
         ) as stream:

@@ -546,6 +546,52 @@ ALTER TABLE memories ADD COLUMN IF NOT EXISTS author text;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS change_id text;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS sources text[] NOT NULL DEFAULT '{}';
 
+CREATE TABLE IF NOT EXISTS remote_tasks (
+    id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    run_id text NOT NULL,
+    session_id text NOT NULL,
+    proposal jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (id,tenant_id,user_id),
+    FOREIGN KEY (run_id,session_id,tenant_id,user_id) REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS remote_steps (
+    task text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    seq integer NOT NULL,
+    kind text NOT NULL,
+    data jsonb NOT NULL,
+    binding text UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (task,seq),
+    FOREIGN KEY (task,tenant_id,user_id) REFERENCES remote_tasks(id,tenant_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS remote_notices (
+    task text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    seq integer NOT NULL,
+    PRIMARY KEY(task,seq),
+    FOREIGN KEY (task,tenant_id,user_id) REFERENCES remote_tasks(id,tenant_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS remote_reviews (
+    task text NOT NULL,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    digest text NOT NULL,
+    reviewer text NOT NULL,
+    approved boolean NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(task,digest),
+    FOREIGN KEY (task,tenant_id,user_id) REFERENCES remote_tasks(id,tenant_id,user_id)
+);
+
 CREATE TABLE IF NOT EXISTS procedures (
     id text PRIMARY KEY,
     tenant_id text NOT NULL,
@@ -709,7 +755,7 @@ DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories','procedures','procedure_trials','procedure_reviews','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
+    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories','remote_tasks','remote_steps','remote_notices','remote_reviews','procedures','procedure_trials','procedure_reviews','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
@@ -861,6 +907,9 @@ GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revis
     TO polyagent_approver;
 GRANT SELECT ON memories TO polyagent_api, polyagent_worker;
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS handling text[] NOT NULL DEFAULT '{}';
+GRANT SELECT,INSERT ON remote_tasks,remote_steps,remote_notices TO polyagent_api;
+GRANT SELECT ON remote_reviews TO polyagent_api;
+GRANT INSERT ON remote_reviews TO polyagent_approver;
 GRANT SELECT,INSERT ON procedures,procedure_trials,memory_changes TO polyagent_api;
 GRANT SELECT ON procedure_reviews TO polyagent_api;
 GRANT INSERT ON procedure_reviews TO polyagent_approver;

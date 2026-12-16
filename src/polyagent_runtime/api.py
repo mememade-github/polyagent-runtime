@@ -17,7 +17,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
-from . import access, channels, memory, procedures, sharing
+from . import access, channels, memory, procedures, remote, sharing
 from .artifacts import Grant
 from .authorization import Channel
 from .continuity import Continuity
@@ -100,6 +100,10 @@ class RequestRoute(FramedRoute):
         if self.path.startswith("/health/"):
             return await handle(request)
         caller = request.app.state.identify(request)
+        if caller.notice_only or self.path == "/remote/{key}/notice":
+            if not caller.notice_only or self.path != "/remote/{key}/notice":
+                raise HTTPException(403, "role_mismatch")
+            return await handle(request)
         if (caller.channel is not None) != (self.path == "/channel"):
             raise HTTPException(403, "role_mismatch")
         with access.bind(caller, request, self.path):
@@ -117,6 +121,7 @@ class Principal(Input):
     approve: bool = False
     revise: bool = False
     channel: Channel | None = None
+    notice_only: bool = False
     preview_only: bool = False
     artifact_only: bool = False
     review_owner: str | None = Field(default=None, pattern=r"^[\w.-]{1,64}$")
@@ -127,6 +132,7 @@ class Principal(Input):
     def restricted(self):
         return (
             self.channel is not None
+            or self.notice_only
             or self.preview_only
             or self.artifact_only
             or self.review_owner is not None
@@ -246,7 +252,13 @@ def create_app(
             (p.approve or p.revise)
             and p.restricted
             or sum(
-                [p.preview_only, p.artifact_only, p.review_owner is not None, p.channel is not None]
+                [
+                    p.notice_only,
+                    p.preview_only,
+                    p.artifact_only,
+                    p.review_owner is not None,
+                    p.channel is not None,
+                ]
             )
             > 1
             for p in principals
@@ -396,6 +408,40 @@ def create_app(
         @app.post("/channel")
         def channel(body: channels.Envelope, caller: Caller):
             return channels.handle(store, caller, body)
+
+    if mode == "agent" and not workstation:
+
+        @app.post("/runs/{run_id}/remote", status_code=201)
+        def remote_proposal(run_id: UUID, body: remote.Proposal, caller: Caller):
+            return remote.propose(
+                store,
+                caller,
+                str(run_id),
+                body,
+                {p.id for p in principals if p.owner == caller.owner and p.notice_only},
+            )
+
+        @app.get("/remote/{key}")
+        def remote_view(key: remote.Digest, caller: Caller):
+            return remote.inspect(store, caller, key)
+
+        @app.post("/remote/{key}/review", status_code=204)
+        def remote_decision(key: remote.Digest, body: remote.Decision, caller: Caller):
+            remote.decide(store, caller, key, body)
+
+        @app.post("/remote/{key}/actions")
+        def remote_action(key: remote.Digest, body: remote.Action, caller: Caller):
+            return remote.perform(
+                store,
+                caller,
+                key,
+                body,
+                {p.id for p in principals if p.owner == caller.owner and p.notice_only},
+            )
+
+        @app.post("/remote/{key}/notice", status_code=204)
+        def remote_notice(key: remote.Digest, body: dict, caller: Caller):
+            remote.notify(store, caller, key, body)
 
     @app.post("/sessions", status_code=201)
     def create_session(caller: Caller):
