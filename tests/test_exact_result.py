@@ -3,10 +3,13 @@
 import psycopg
 import pytest
 from fake_inference import text
+from fastapi.testclient import TestClient
 from test_authorization import DOC, OWNER, decide, instance, rules  # noqa: F401
 from test_mcp import completed, connected, due, peer  # noqa: F401
+from test_runtime import auth, person
 
 from polyagent_runtime import authorization
+from polyagent_runtime.api import create_app
 from polyagent_runtime.runner import Worker
 from polyagent_runtime.storage import ExactDocument, ExactTool, Limits, StorageError, Store
 
@@ -196,3 +199,30 @@ def test_preserve_unrelated_history(instance):  # noqa: F811
     assert worker.once() and store.get_run(OWNER, run)["untrusted"]
     store.put_memory(OWNER, DOC, "updated", 1)
     assert store.history(OWNER, sid, "agent") == history
+
+
+def test_argument_precision(connected):  # noqa: F811
+    store, fake, worker, server = connected
+    allow(store, fake, remote=True)
+    sender = person(*OWNER, id="sender")
+    review = person(*OWNER, id="review", approve=True)
+    app = create_app(store, [sender, review], worker.gateway, mode="agent", embedded_worker=False)
+    headers = {**auth(sender), "Idempotency-Key": "same", "content-type": "application/json"}
+    payload = (
+        '{"mode":"agent","request":{"prompt":"lookup","mcp":"project","exact_result":'
+        '{"tool":"mcp_request","name":"lookup","arguments":{"item":0.1},"field":"item"}}}'
+    )
+    with TestClient(app, headers=headers) as client:
+        valid = client.post("/runs", content=payload)
+        assert valid.status_code == 202, valid.text
+        lossy = client.post("/runs", content=payload.replace("0.1", "0.10000000000000001"))
+        assert lossy.status_code == 422
+        power = payload.replace("0.1", "1e23")
+        headers = {"Idempotency-Key": "power"}
+        large = client.post("/runs", content=power, headers=headers)
+        integer = client.post(
+            "/runs", content=payload.replace("0.1", "1" + "0" * 23), headers=headers
+        )
+        assert large.status_code == integer.status_code == 202
+        assert large.json()["id"] == integer.json()["id"]
+        assert not server.writes and not fake.requests

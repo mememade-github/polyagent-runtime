@@ -17,7 +17,7 @@ from psycopg import Error as DatabaseError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
-from . import access, channels, memory, procedures, remote, sharing
+from . import access, channels, mcp_client, memory, procedures, remote, sharing
 from .artifacts import Grant
 from .authorization import Channel
 from .continuity import Continuity
@@ -91,7 +91,15 @@ class FramedRoute(APIRoute):
                     raise HTTPException(400, "incomplete_request")
                 if data:
                     try:
-                        value = json.loads(data.decode(), object_pairs_hook=unique_fields)
+                        # Check the original JSON token before FastAPI converts MCP arguments.
+                        number = (
+                            mcp_client._number
+                            if self.path in ("/runs", "/sessions/{session_id}/runs")
+                            else float
+                        )
+                        value = json.loads(
+                            data.decode(), object_pairs_hook=unique_fields, parse_float=number
+                        )
                         json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
                     except (ValueError, RecursionError):
                         raise HTTPException(422, "invalid_request") from None

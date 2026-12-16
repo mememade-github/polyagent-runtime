@@ -5,6 +5,7 @@ import re
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from decimal import Decimal
 from hashlib import sha256
 from importlib.resources import files
 from threading import Lock
@@ -15,7 +16,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import (
     access,
@@ -81,6 +82,15 @@ class ExactTool(mcp_client.Record):
         Annotated[int, Field(ge=0, lt=4096)]
         | Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$")]
     )
+
+    @field_validator("arguments")
+    @classmethod
+    def canonical_arguments(cls, values):
+        # PostgreSQL jsonb expands positive exponents and discards the sign of zero.
+        return {
+            key: int(Decimal(str(v))) if isinstance(v, float) and v.is_integer() else v
+            for key, v in values.items()
+        }
 
 
 ExactResult = Annotated[ExactDocument | ExactTool, Field(discriminator="tool")]
@@ -757,16 +767,19 @@ def _match_exact(request, call):
     target = request["exact_result"]
     _require(call["name"] == target["tool"], "exact_mismatch")
     if call["name"] == "read_document":
-        matches = call["path"] == target["path"] and call["version"] == target["version"]
-    else:
-        matches = (
-            call["server"] == request["mcp"]
-            and call["version"] == request["mcp_policy"]
-            and call["args"]["kind"] == "tools"
-            and call["args"]["name"] == target["name"]
-            and _digest(call["arguments"]) == _digest(target["arguments"])
+        _require(
+            call["path"] == target["path"] and call["version"] == target["version"],
+            "exact_mismatch",
         )
-    _require(matches, "exact_mismatch")
+        return
+    _require(
+        call["server"] == request["mcp"]
+        and call["version"] == request["mcp_policy"]
+        and call["args"]["kind"] == "tools"
+        and call["args"]["name"] == target["name"]
+        and _digest(call["arguments"]) == _digest(target["arguments"]),
+        "exact_mismatch",
+    )
 
 
 def _exact_receipt(db, run, request):
@@ -819,6 +832,15 @@ def _exact_value(db, run, request):
     _require(isinstance(value, str), "exact_missing")
     _require(not ws.SECRET.search(value), "sensitive_content")
     return value
+
+
+def _exact_events(db, run, request, rows):
+    for row in rows:
+        if row["kind"] == "run.succeeded":
+            _require(row["data"]["result"] == _exact_value(db, run, request), "conflict")
+        if row["kind"] in ("tool.completed", "answer.deferred"):
+            # Only the selected value may leave, and only at terminal delivery.
+            row["data"].pop("result", None)
 
 
 def _output_page(db, run, page):
@@ -3250,14 +3272,7 @@ class Store:
             ).fetchall()
             request = _event(db, run, "run.queued")
             if "exact_result" in request:
-                for row in rows:
-                    if row["kind"] == "run.succeeded":
-                        _require(
-                            row["data"]["result"] == _exact_value(db, run, request), "conflict"
-                        )
-                    elif row["kind"] in ("tool.completed", "answer.deferred"):
-                        # Only the selected value may leave, and only at terminal delivery.
-                        row["data"].pop("result", None)
+                _exact_events(db, run, request, rows)
             if any(r["kind"] == "model.partial" for r in rows):
                 actor = access.active.get()
                 current, rules = authorization.current(db)
