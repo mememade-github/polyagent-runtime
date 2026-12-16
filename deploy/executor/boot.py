@@ -2,6 +2,7 @@
 
 import json
 import os
+import resource
 import secrets
 import shutil
 import signal
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 MAX_INPUT = 262144
@@ -83,6 +85,7 @@ def boot():
                 stdout=output,
                 check=True,
             )
+        staged = sum(path.stat().st_size for path in root.iterdir())
         command = [
             "qemu-system-x86_64",
             "-machine",
@@ -114,7 +117,7 @@ def boot():
             "console=ttyS0 panic=-1 quiet loglevel=0 init=/init",
         ]
         if "terminal" in json.loads(request):
-            return terminal(command, nonce.encode() + b" ")
+            return terminal(command, nonce.encode() + b" "), staged
         proc = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
@@ -126,8 +129,44 @@ def boot():
         matches = [line for line in proc.stdout.splitlines() if line.startswith(prefix)]
         if len(matches) != 1:
             raise RuntimeError("Guest did not produce a unique receipt")
-        return json.loads(matches[0][len(prefix) :])
+        return json.loads(matches[0][len(prefix) :]), staged
+
+
+def counters(staged):
+    # The guest never supplies these fields. The launcher runs exactly one job.
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    values = {
+        "child_cpu_us": round((children.ru_utime + children.ru_stime) * 1_000_000),
+        "child_max_rss_kib": children.ru_maxrss,
+        "staged_bytes": staged,
+        "memory_peak_bytes": None,
+        "read_bytes": None,
+        "written_bytes": None,
+    }
+    group = Path("/sys/fs/cgroup")
+    try:
+        values["memory_peak_bytes"] = int((group / "memory.peak").read_text())
+    except (OSError, ValueError):
+        pass  # Older kernels may not expose memory.peak.
+    try:
+        lines = (group / "io.stat").read_text().splitlines()
+        devices = [dict(field.split("=") for field in line.split()[1:]) for line in lines]
+        if devices:
+            read = sum(int(d["rbytes"]) for d in devices)
+            written = sum(int(d["wbytes"]) for d in devices)
+            values.update(read_bytes=read, written_bytes=written)
+    except (OSError, ValueError, KeyError):
+        pass  # Leave both unknown if the controller lacks complete device counters.
+    return values
 
 
 if __name__ == "__main__":
-    print(json.dumps(boot(), ensure_ascii=True))
+    start = time.monotonic_ns()
+    guest, staged = boot()
+    elapsed = time.monotonic_ns() - start
+    print(
+        json.dumps(
+            {"guest": guest, "resources": {**counters(staged), "boot_ns": elapsed}},
+            ensure_ascii=True,
+        )
+    )

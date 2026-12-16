@@ -189,7 +189,7 @@ class Site:
                 _check(self._current(db, True) == target, "generation_changed")
                 db.execute("UPDATE release_site SET guest=%s WHERE singleton", (container,))
 
-            def clear():
+            def clear(_reading=None):
                 db.execute(
                     "UPDATE release_site SET guest=NULL WHERE singleton AND guest=%s", (container,)
                 )

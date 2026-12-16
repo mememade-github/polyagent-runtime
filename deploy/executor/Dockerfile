@@ -7,6 +7,6 @@ COPY guest.py cells.py compute.py preview.py init pack.py ./
 COPY wheelhouse/ wheelhouse/
 RUN python -E -s -B pack.py
 COPY boot.py ./
-LABEL org.polyagent.export="1"
+LABEL org.polyagent.export="1" org.polyagent.resources="1"
 USER 65532:65532
 ENTRYPOINT ["python", "-I", "-B", "/executor/boot.py"]

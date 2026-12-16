@@ -93,6 +93,38 @@ def _remove(container):
         raise ExecutionError("guest_cleanup_failed")
 
 
+def _resources(data):
+    required = {"child_cpu_us", "child_max_rss_kib", "staged_bytes", "boot_ns"}
+    optional = {"memory_peak_bytes", "read_bytes", "written_bytes"}
+    if (
+        not isinstance(data, dict)
+        or data.keys() != required | optional
+        or any(
+            not (value is None and key in optional)
+            and (type(value) is not int or not 0 <= value < 2**63)
+            for key, value in data.items()
+        )
+        or (data["read_bytes"] is None) != (data["written_bytes"] is None)
+    ):
+        raise ExecutionError("invalid_receipt")
+    return data
+
+
+def _exit_state(container):
+    # Inspect a lost exchange before removing the launcher. Never copy diagnostics.
+    try:
+        state = json.loads(_docker("inspect", "--format", "{{json .State}}", container))
+        if (
+            state.get("Status") == "exited"
+            and type(state.get("ExitCode")) is int
+            and type(state.get("OOMKilled")) is bool
+        ):
+            return {"exit_code": state["ExitCode"], "oom_killed": state["OOMKilled"]}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def _exchange(container, data, check, handle=None, control_guard=None):
     # The Docker CLI can detach from the output stream on input EOF. Keep stdin
     # open until we receive a complete reply. Bound both directions and elapsed time.
@@ -278,6 +310,7 @@ class Executor:
             f"--memory={memory}m",
             f"--memory-swap={memory}m",
             "--cpus=1",
+            "--cgroupns=private",
             "--pids-limit=32",
             "--device=/dev/kvm:/dev/kvm:rw",
             self.image,
@@ -288,6 +321,7 @@ class Executor:
         def inspect():
             spec = json.loads(_docker("inspect", container))[0]
             cfg = spec["HostConfig"]
+            profile = spec["Config"]["Labels"].get("org.polyagent.resources")
             if (
                 spec["Id"] != container
                 or spec["Image"] != self.image
@@ -310,6 +344,9 @@ class Executor:
                 and spec["Config"]["Labels"].get("org.polyagent.collection") != "1"
                 or interactions
                 and spec["Config"]["Labels"].get("org.polyagent.controls") != "1"
+                or profile not in (None, "1")
+                or profile
+                and cfg.get("CgroupnsMode") != "private"
                 or cfg["PidMode"]
                 or cfg["IpcMode"] != "private"
                 or cfg["MemorySwap"] != memory << 20
@@ -333,8 +370,12 @@ class Executor:
             ):
                 raise _refused("unsafe_executor", container)
 
+            return profile
+
+        reading = {"status": "unconfirmed", "resources": None}
+        started = None
         try:
-            inspect()
+            profile = inspect()
             if handle or before_start:
                 daemon = _daemon()
 
@@ -355,9 +396,15 @@ class Executor:
 
             if before_start:
                 released = before_start(container, daemon)
+            started = time.monotonic_ns()
             result = _exchange(
                 container, data, check, checked_handle if handle else None, control_guard
             )
+            if profile:
+                if not isinstance(result, dict) or result.keys() != {"guest", "resources"}:
+                    raise ExecutionError("invalid_receipt")
+                reading["resources"] = _resources(result["resources"])
+                result = result["guest"]
             statuses = (
                 ("observed", "browser_error", "timeout")
                 if browser
@@ -372,11 +419,20 @@ class Executor:
             )
             if not isinstance(result, dict) or result.get("status") not in statuses:
                 raise ExecutionError("invalid_receipt")
+            reading["status"] = result["status"]
             return {**result, "image": self.image, "input_sha256": sha256(data).hexdigest()}
+        except ExecutionError as exc:
+            if str(exc) in ("executor_timeout", "invalid_receipt"):
+                reading["status"] = str(exc)
+            raise
         finally:
+            if released and started is not None:
+                reading["exchange_ns"] = time.monotonic_ns() - started
+                if reading["status"] in ("unconfirmed", "executor_timeout", "invalid_receipt"):
+                    reading["launcher_exit"] = _exit_state(container)
             # Only the complete ID returned by our own successful create.
             _remove(container)
             if released:
                 if _daemon() != daemon:
                     raise _refused("wrong_executor_host", container)
-                released()
+                released(reading)

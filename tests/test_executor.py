@@ -506,3 +506,22 @@ def test_guest_export_selection_and_size(executor):
     assert extract("r.txt", maximum) == b"a" * MAX_BYTES
     existing = executor.run({**tree, "r.txt": "old"}, ["python-export", "r.txt", "-c", script])
     assert existing["reason"] == "preexisting_output" and "code" not in existing
+
+
+def test_resource_reading_requires_a_closed_set_of_counts():
+    from polyagent_runtime.executor import _resources
+
+    sample = dict.fromkeys(("child_cpu_us", "child_max_rss_kib", "staged_bytes", "boot_ns"), 1000)
+    sample.update(memory_peak_bytes=None, read_bytes=None, written_bytes=None)
+    assert _resources(sample) == sample
+    for wrong in (
+        {"staged_bytes": -1},
+        {"read_bytes": 3},
+        {"boot_ns": None},
+        {"child_cpu_us": True},
+        {"child_max_rss_kib": 2**63},
+        {"memory_peak_bytes": "raw"},
+        {"extra": 1},
+    ):
+        with pytest.raises(ExecutionError, match="invalid_receipt"):
+            _resources({**sample, **wrong})

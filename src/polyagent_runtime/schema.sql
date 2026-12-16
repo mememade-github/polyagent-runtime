@@ -241,6 +241,10 @@ CREATE TABLE IF NOT EXISTS guests (
         REFERENCES runs(id,session_id,tenant_id,user_id)
 );
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS last_check timestamptz;
+-- Leave pre-upgrade registration times unknown.
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS registered_at timestamptz;
+ALTER TABLE guests ALTER COLUMN registered_at SET DEFAULT clock_timestamp();
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS reading jsonb;
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_guest ON guests(session_id) WHERE released_at IS NULL;
 DO $$
 BEGIN
@@ -938,7 +942,7 @@ GRANT UPDATE(generation, approval_until, deadline, followup, mcp_poll_at, mcp_ca
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens, prompt_tokens, completion_tokens, cached_tokens, invalid_detail) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;
-GRANT SELECT, INSERT, UPDATE(released_at,last_check) ON guests TO polyagent_worker;
+GRANT SELECT, INSERT, UPDATE(released_at,last_check,reading) ON guests TO polyagent_worker;
 GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at) ON guests TO polyagent_api;
 GRANT SELECT, INSERT ON workspace_revisions TO polyagent_api, polyagent_worker;
 GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revisions

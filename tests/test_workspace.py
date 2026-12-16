@@ -672,6 +672,12 @@ store.execute_workspace(rid,generation,call,executor)
             assert not fake.requests
         state = store.get_run(owner, run)
         assert not backend._present(cid) and not state["guest_allocated"]
+        with store._transaction("worker", owner) as conn:
+            record = conn.execute(
+                "SELECT registered_at, released_at, reading FROM guests WHERE run_id=%s", (run,)
+            ).fetchone()
+        assert record["registered_at"] <= record["released_at"]
+        assert record["reading"] == {"status": "reclaimed", "resources": None}
         assert state["error"] == "command_unresolved" and state["unconfirmed_command"]
         if interactive == "service":
             with pytest.raises(StorageError, match="conflict"):
@@ -2768,3 +2774,41 @@ def test_collection_limit_change_blocks_approval_and_dispatch(
         else:
             store.decide(owner, a["id"], a["digest"], True, "reviewer")
     assert not any(e["kind"] == "tool.started" for e in store.events(owner, run))
+
+
+def test_guest_resource_reading_is_separate_from_model_and_api(db):
+    from polyagent_runtime import executor as backend
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, _ = db
+    image = store.workspace_image
+    profile = json.loads(backend._docker("image", "inspect", image))[0]["Config"]["Labels"].get(
+        "org.polyagent.resources"
+    )
+    run, generation = setup_run(db)
+    call = proposal("run_command", {"argv": ["python", "-c", "print(987654321)"]})
+    job = grant(db, run, generation, call)
+    executor = Executor(image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    result = store.execute_workspace(run, job["generation"], job["approved"], executor)
+    assert result["command"]["stdout"] == "987654321\n"
+    assert "child_cpu_us" not in json.dumps(store.events(owner, run))
+    with store._transaction("worker", owner) as conn:
+        row = conn.execute("SELECT * FROM guests WHERE run_id=%s", (run,)).fetchone()
+    assert row["generation"] == job["generation"] and row["call_id"] == call["id"]
+    assert row["registered_at"] <= row["released_at"] and not backend._present(row["container_id"])
+    data = row["reading"]
+    assert data["status"] == "exited" and data["exchange_ns"] > 0
+    costs = data["resources"]
+    if profile:
+        assert costs["child_max_rss_kib"] > 0 and costs["staged_bytes"] > 0
+        assert 0 < costs["boot_ns"] <= data["exchange_ns"]
+        assert costs["child_cpu_us"] > 0 and costs["child_cpu_us"] != 987654321
+    else:
+        assert costs is None
+    print("released", data)
+    with (
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+        store._transaction("api", owner) as conn,
+    ):
+        conn.execute("SELECT reading FROM guests WHERE run_id=%s", (run,))

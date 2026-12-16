@@ -1529,7 +1529,9 @@ class Store:
                     )
                     db.execute("SELECT run_id, session_id, released_at FROM guests LIMIT 0")
                 elif role == "worker":
-                    db.execute("SELECT * FROM guests LIMIT 0")
+                    db.execute(
+                        "SELECT * FROM guests WHERE registered_at IS NULL AND reading IS NULL LIMIT 0"
+                    )
                 db.execute("SELECT id,expires_at,retired_at FROM artifacts LIMIT 0")
                 if role != "worker":
                     db.execute("SELECT id,expires_at,revoked_at FROM artifact_grants LIMIT 0")
@@ -1555,7 +1557,7 @@ class Store:
                             (has_table_privilege('procedures','INSERT') AND has_table_privilege('procedure_trials','INSERT')))
                           AND (current_user<>'polyagent_approver' OR has_table_privilege('procedure_reviews','INSERT'))
                           AND (current_user<>'polyagent_worker' OR
-                               has_column_privilege('runs','followup','UPDATE'))
+                               (has_column_privilege('runs','followup','UPDATE') AND has_column_privilege('guests','reading','UPDATE')))
                           AND (current_user='polyagent_api' OR
                                has_column_privilege('runs','background_approval','UPDATE'))
                           AND has_table_privilege(to_regclass('pauses'),'SELECT')
@@ -5480,7 +5482,7 @@ class Store:
         except ExecutionError as exc:
             raise StorageError(str(exc)) from None
         updated = db.execute(
-            """UPDATE guests SET released_at=clock_timestamp()
+            """UPDATE guests SET released_at=clock_timestamp(),reading='{"status":"reclaimed","resources":null}'
                    WHERE run_id=%s AND call_id=%s""",
             (slot["run_id"], slot["call_id"]),
         )
@@ -6026,12 +6028,18 @@ class Store:
                     )
                     self._append(db, run, "hook.started", evidence)
 
-                def released():
+                def released(reading=None):
                     with self._transaction("worker", owner) as db:
                         db.execute(
-                            """UPDATE guests SET released_at=clock_timestamp()
+                            """UPDATE guests SET released_at=clock_timestamp(),reading=%s
                             WHERE run_id=%s AND call_id=%s AND generation=%s AND container_id=%s AND released_at IS NULL""",
-                            (run_id, attempt, generation, container),
+                            (
+                                Jsonb(reading) if reading else None,
+                                run_id,
+                                attempt,
+                                generation,
+                                container,
+                            ),
                         )
 
                 return released
@@ -6171,14 +6179,20 @@ class Store:
                 )
                 _require(not _expired(db, approved), "expired")
 
-            def released():
+            def released(reading=None):
                 # A late cleanup can free this slot after cancellation. It
                 # cannot advance the run or authorize another operation.
                 with self._transaction("worker", owner) as db:
                     db.execute(
-                        """UPDATE guests SET released_at=clock_timestamp() WHERE run_id=%s
+                        """UPDATE guests SET released_at=clock_timestamp(),reading=%s WHERE run_id=%s
                           AND call_id=%s AND generation=%s AND container_id=%s AND released_at IS NULL""",
-                        (run_id, call["id"], generation, container),
+                        (
+                            Jsonb(reading) if reading else None,
+                            run_id,
+                            call["id"],
+                            generation,
+                            container,
+                        ),
                     )
                     db.execute(
                         "UPDATE previews SET body=NULL WHERE run_id=%s AND call_id=%s",
