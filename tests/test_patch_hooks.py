@@ -9,6 +9,7 @@ import pytest
 from fake_inference import text, tool_call
 from test_authorization import OWNER, decide, instance, rules  # noqa: F401
 
+from polyagent_runtime.authorization import Rules
 from polyagent_runtime.executor import Executor
 from polyagent_runtime.guidance import PatchHook
 from polyagent_runtime.planning import Assignment, PlanRevision
@@ -54,6 +55,21 @@ def setup(bundle, mode):
     if mode != "no_scope":
         policy.classes["default"].patch_hooks = ["quality"]
     policy.subjects[0].patch_hook = "quality"
+    if mode.startswith("group_"):
+        second_program = PROGRAM.replace("attempted write", "guest only")
+        if mode in ("group_before", "group_after"):
+            phase = mode.removeprefix("group_")
+            second_program = second_program.replace(
+                "raise SystemExit(42)", f'assert data["phase"]!="{phase}"\nraise SystemExit(42)'
+            )
+        policy.patch_hooks["review"] = PatchHook(
+            program=second_program,
+            paths=["private.txt" if mode == "group_path" else "article.txt"],
+            seconds=24,
+        )
+        policy.subjects[0].patch_hook = ["quality", "review"]
+        if mode != "group_scope":
+            policy.classes["default"].patch_hooks.append("review")
     if mode in ("mixed", "deny_class"):
         policy.workspace = "internal"
         second = policy.classes["internal"]
@@ -82,23 +98,29 @@ def setup(bundle, mode):
     worker = Worker(store, agent.gateway, "agent", executor=executor)
     assert worker.once()
     view = store.get_run(OWNER, run)
-    if mode in ("no_scope", "other_path", "move", "deny_class"):
+    if mode in ("no_scope", "other_path", "move", "deny_class", "group_scope", "group_path"):
         assert view["status"] == "failed"
         assert not view["approval"] and not store.jobs(OWNER, run_id=run)["items"]
-        if mode == "no_scope":
+        if mode in ("no_scope", "group_scope"):
             assert "workspace_patch" not in str(fake.requests[0]["tools"])
         if mode == "deny_class":
             assert not fake.requests and view["error"] == "policy_tools", view["error"]
     else:
         assert view["status"] == "awaiting_approval", view["error"]
         hook = view["approval"]["call"]["hook"]
+        if mode.startswith("group_"):
+            assert hook == {
+                "policy": 1,
+                "checks": [policy.patch_hooks[n].binding(n, 1) for n in ("quality", "review")],
+            }
+            hook = hook["checks"][0]
         assert (
             hook["program_sha256"] == sha256(program.encode()).hexdigest()
             and hook["name"] == "quality"
         )
         with pytest.raises(StorageError, match="role_mismatch"):
             decide(store, run, "sender")
-        if mode != "pending":
+        if mode not in ("pending", "group_order"):
             decide(store, run)
     return store, worker, run, view["session_id"], policy, files
 
@@ -363,3 +385,116 @@ def test_different_stored_files_roll_back(instance, monkeypatch):  # noqa: F811
     assert store.workspace(OWNER, session)["files"] == files
     assert store.workspace(OWNER, session)["version"] == 1
     assert [j["outcome"] for j in store.jobs(OWNER, run_id=run)["items"]] == ["passed", "passed"]
+
+
+def test_combined_policy():
+    policy = rules("http://inference/v1")
+    policy.patch_hooks = {
+        str(i): PatchHook(program=PROGRAM, paths=["article.txt"], seconds=30) for i in range(6)
+    }
+    subject = policy.subjects[0]
+    for selected, reason in [
+        ([], "too_short"),
+        (["0"], "too_short"),
+        (["0", "0"], "duplicate_patch_hook"),
+        (["0", "absent"], "unknown_patch_hook"),
+        (list(policy.patch_hooks), "patch_hook_budget"),
+    ]:
+        subject.patch_hook = selected
+        with pytest.raises(ValueError, match=reason):
+            Rules.model_validate(policy.model_dump())
+    subject.patch_hook = list(policy.patch_hooks)[:5]
+    assert Rules.model_validate(policy.model_dump()) == policy
+
+
+@pytest.mark.parametrize(
+    "mode", ["scope", "path", "before", "after", "order", "resume", "lost", "rotate", "allow"]
+)
+def test_combined_checks(instance, mode, monkeypatch):  # noqa: F811
+    store, worker, run, session, policy, files = setup(instance, "group_" + mode)
+    if mode in ("scope", "path"):
+        assert store.workspace(OWNER, session)["files"] == files
+        return
+    if mode == "order":
+        policy.subjects[0].patch_hook.reverse()
+        store.install_policy(policy, 1)
+        with pytest.raises(StorageError, match="policy_changed"):
+            decide(store, run)
+        assert not store.jobs(OWNER, run_id=run)["items"]
+        return
+    if mode in ("resume", "lost", "rotate"):
+        execute = Executor.run
+        launches = 0
+
+        def interrupt(*args, **kwargs):
+            nonlocal launches
+            if mode == "resume" and launches == 1:
+                raise SystemExit
+            result = execute(*args, **kwargs)
+            launches += 1
+            if mode == "lost" and launches == 2:
+                raise SystemExit
+            return result
+
+        original = store._check_patch
+
+        def rotate(*args):
+            original(*args)
+            policy.patch_hooks["later"] = policy.patch_hooks["quality"]
+            policy.subjects[0].patch_hook.append("later")
+            policy.classes["default"].patch_hooks.append("later")
+            store.install_policy(policy, 1)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Executor, "run", interrupt)
+            if mode == "rotate":
+                patch.setattr(store, "_check_patch", rotate)
+                assert worker.once()
+            else:
+                with pytest.raises(SystemExit):
+                    worker.once()
+                assert len(store.jobs(OWNER, run_id=run)["items"]) == launches
+                with psycopg.connect(store.dsn) as db:
+                    db.execute(
+                        "UPDATE polyagent.runs SET lease_until=clock_timestamp() WHERE id=%s",
+                        (run,),
+                    )
+                worker = Worker(
+                    Store(store.dsn, workspace_image=worker.executor.image),
+                    worker.gateway,
+                    "agent",
+                    executor=worker.executor,
+                )
+    if mode != "rotate":
+        assert worker.once()
+    view = store.get_run(OWNER, run)
+    tree = store.workspace(OWNER, session)
+    events = store.events(OWNER, run)
+    jobs = store.jobs(OWNER, run_id=run)["items"]
+    expected = [
+        "patch_hook." + phase + "." + n
+        for phase in ("before", "after")
+        for n in ("quality", "review")
+    ]
+    count = 2 if mode in ("before", "lost") else 4
+    assert [j["tool"] for j in jobs] == expected[:count], (view["error"], jobs)
+    assert len({j["call_id"] for j in jobs}) == count and all(
+        j["state"] == "released" for j in jobs
+    )
+    checks = [e["data"] for e in events if e["kind"] == "hook.checked"]
+    assert [c["call_id"] for c in checks] == [
+        j["call_id"] for j in jobs[: count - (mode == "lost")]
+    ]
+    assert [c["check"] for c in checks] == ["quality", "review", "quality", "review"][: len(checks)]
+    assert all(c["accepted"] for c in checks[:-1])
+    assert checks[-1]["accepted"] == (mode not in ("before", "after"))
+    if mode in ("allow", "resume"):
+        assert view["status"] == "succeeded", view["error"]
+        assert tree["version"] == 2 and tree["files"] == {**files, "article.txt": "new"}
+        assert sum(e["kind"] == "tool.completed" for e in events) == 1
+    else:
+        assert view["error"] == {"lost": "hook_unresolved", "rotate": "policy_changed"}.get(
+            mode, "hook_rejected"
+        )
+        assert tree["version"] == 1 and tree["files"] == files
+        assert not any(e["kind"] == "tool.completed" for e in events)

@@ -12,6 +12,7 @@ from . import workspace as ws
 from .gateway import _endpoint, _internal, _messages_origin, _service_url
 
 Name = Annotated[str, Field(pattern=r"^[\w.-]{1,64}$")]
+APPROVAL_SECONDS = 300
 TOOLS = set(ws.TOOLS) | set(desktop.TOOLS) | {"read_document", "ask_user", mcp_calls.NAME}
 
 
@@ -82,7 +83,9 @@ class Peer(Record):
 
 
 class Subject(Record):
-    patch_hook: Name | None = Field(default=None, exclude_if=lambda v: v is None)
+    patch_hook: Name | Annotated[list[Name], Field(min_length=2)] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     workspace_guide: guidance.Guide | None = Field(default=None, exclude_if=lambda v: v is None)
     capture: list[Literal["image", "screen", "audio"]] = Field(
         default_factory=list, exclude_if=lambda value: not value
@@ -95,6 +98,12 @@ class Subject(Record):
     initial: Name
     access: list[Name]
     approve: bool = False
+
+    @property
+    def patch_names(self) -> tuple[str, ...]:
+        if isinstance(self.patch_hook, str):
+            return (self.patch_hook,)
+        return tuple(self.patch_hook or ())
 
 
 class Class(Record):
@@ -226,8 +235,13 @@ class Rules(Record):
                 raise ValueError("invalid_catalog")
         projects = set(self.document_projects.values())
         for s in self.subjects:
-            if s.patch_hook and s.patch_hook not in self.patch_hooks:
+            names = s.patch_names
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate_patch_hook")
+            if not set(names) <= self.patch_hooks.keys():
                 raise ValueError("unknown_patch_hook")
+            if 2 * sum(self.patch_hooks[name].seconds for name in names) > APPROVAL_SECONDS:
+                raise ValueError("patch_hook_budget")
             if s.workspace_guide and (
                 self.workspace not in s.access
                 or any(not set(entry.requires) <= TOOLS for entry in s.workspace_guide.skills)
@@ -313,15 +327,16 @@ class Rules(Record):
         return self
 
     def allows_patch(self, subject, labels):
-        return subject and (
-            not subject.patch_hook
-            or all(subject.patch_hook in self.classes[label].patch_hooks for label in labels)
+        return subject and all(
+            set(subject.patch_names) <= set(self.classes[label].patch_hooks) for label in labels
         )
 
     def patch_binding(self, subject, version):
         if subject and subject.patch_hook:
-            name = subject.patch_hook
-            return self.patch_hooks[name].binding(name, version)
+            checks = [self.patch_hooks[name].binding(name, version) for name in subject.patch_names]
+            if len(checks) == 1:
+                return checks[0]
+            return {"policy": version, "checks": checks}
 
     def permits_mcp(self, subject, labels, alias):
         server = self.mcp.get(alias)

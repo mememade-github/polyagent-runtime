@@ -9,6 +9,7 @@ from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
 from . import desktop, mcp_calls, mcp_client, mcp_tasks
+from .authorization import APPROVAL_SECONDS
 from .executor import Executor
 from .gateway import Gateway, GatewayError, Overload, TokenDetail
 from .harness import Usage, invoke
@@ -339,7 +340,7 @@ class Worker:
                         run,
                         generation,
                         response,
-                        300,
+                        APPROVAL_SECONDS,
                         usage=usage.total,
                         usage_partial=usage.partial,
                         attempts=attempts,

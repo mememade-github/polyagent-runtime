@@ -580,10 +580,9 @@ def _tool_authority(db, run, call, *, prior=None, reviewer=None):
     if name == "workspace_patch":
         _require(call.get("hook") == rules.patch_binding(subject, version), "policy_changed")
         _require(rules.allows_patch(subject, labels), "policy_tool")
-        if hook := call.get("hook"):
-            _require(
-                set(call["changes"]) <= set(rules.patch_hooks[hook["name"]].paths), "policy_tool"
-            )
+        if call.get("hook"):
+            for alias in subject.patch_names:
+                _require(set(call["changes"]) <= set(rules.patch_hooks[alias].paths), "policy_tool")
             _require(reviewer is None or reviewer != actor, "role_mismatch")
     results = {rules.results[name]}
     if name == mcp_calls.NAME:
@@ -3145,7 +3144,7 @@ class Store:
             rows = db.execute(
                 sql.SQL("""SELECT g.run_id,g.session_id,g.call_id,s.generation,
                           r.status AS run_status,s.created_at AS dispatched_at,g.released_at,
-                          s.seq AS start_seq,CASE WHEN s.kind='hook.started' THEN 'patch_hook.'||(s.data->>'phase')
+                          s.seq AS start_seq,CASE WHEN s.kind='hook.started' THEN 'patch_hook.'||(s.data->>'phase')||coalesce('.'||(s.data->>'check'),'')
                             ELSE q.data->'call'->>'name' END AS tool,
                           (q.data->'call'->>'version')::bigint AS revision,
                           t.data AS terminal,
@@ -5973,7 +5972,9 @@ class Store:
             raw = {k: call[k] for k in ("id", "name", "args", "policy")}
             bound, tree, updated = self._workspace_target(db, run, raw)
             _require(bound == call and updated is not None, "conflict")
-            program = authorization.current(db)[1].patch_hooks[call["hook"]["name"]]
+            programs = authorization.current(db)[1].patch_hooks
+            hook = call["hook"]
+            checks = hook.get("checks", [hook])
             owner = (run["tenant_id"], run["user_id"])
 
         def authorized(db, run):
@@ -5987,9 +5988,14 @@ class Store:
             )
             _capacity(db, run)
 
-        def phase(name, view):
+        def phase(name, view, alias):
+            program = programs[alias]
             files, argv = program.job(name, call["changes"], view)
-            attempt = _digest([approval["digest"], name])
+            # Retain the identity of an existing single check across a worker upgrade.
+            identity = [approval["digest"], name]
+            if len(checks) > 1:
+                identity.append(alias)
+            attempt = _digest(identity)
             evidence = {
                 "approval_id": approval["id"],
                 "digest": approval["digest"],
@@ -5997,6 +6003,8 @@ class Store:
                 "call_id": attempt,
                 "input_sha256": sha256(payload(files, argv)).hexdigest(),
             }
+            if len(checks) > 1:
+                evidence["check"] = alias
             with self._leased(run_id, generation, boundary=True) as (db, run):
                 authorized(db, run)
                 log = db.execute(
@@ -6075,8 +6083,9 @@ class Store:
             _require(passed, "hook_rejected")
 
         try:
-            phase("before", tree)
-            phase("after", updated)
+            for name, view in (("before", tree), ("after", updated)):
+                for check in checks:
+                    phase(name, view, check["name"])
         except ExecutionError as exc:
             raise StorageError(str(exc)) from None
 
