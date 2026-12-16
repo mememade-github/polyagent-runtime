@@ -188,15 +188,23 @@ class Executor:
                 if _daemon() != daemon:
                     raise ExecutionError("wrong_executor_host")
                 return
-            spec = json.loads(_docker("inspect", container))[0]
-            if (
-                visible != container
-                or spec["Id"] != container
-                or spec["Image"] != self.image
-                or spec["Config"]["Labels"].get("org.polyagent.executor") != "kvm"
-            ):
-                raise ExecutionError("wrong_container")
-            _remove(container)
+            try:
+                spec = json.loads(_docker("inspect", container))[0]
+                if (
+                    visible != container
+                    or spec["Id"] != container
+                    or spec["Image"] != self.image
+                    or spec["Config"]["Labels"].get("org.polyagent.executor") != "kvm"
+                ):
+                    raise ExecutionError("wrong_container")
+                _remove(container)
+            except subprocess.CalledProcessError:
+                # The launcher also removes the guest when it sees cancellation.
+                # Confirm absence on the recorded daemon. Never retry a removal.
+                if _daemon() != daemon:
+                    raise ExecutionError("wrong_executor_host") from None
+                if _present(container):
+                    raise
             if _daemon() != daemon:
                 raise ExecutionError("wrong_executor_host")
         except (

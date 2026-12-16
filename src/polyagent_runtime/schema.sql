@@ -751,11 +751,49 @@ CREATE TABLE IF NOT EXISTS station_transfers (
         REFERENCES runs(id,session_id,tenant_id,user_id)
 );
 
+-- The schema owner fences a session. Service roles cannot create or undo a stop.
+CREATE TABLE IF NOT EXISTS emergency_stops (
+    stop_id text PRIMARY KEY,
+    tenant_id text NOT NULL,
+    user_id text NOT NULL,
+    stopped_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    operator_name text NOT NULL DEFAULT session_user,
+    incident text NOT NULL,
+    active_run text,
+    prior_lease timestamptz,
+    FOREIGN KEY (stop_id,tenant_id,user_id) REFERENCES sessions(id,tenant_id,user_id),
+    FOREIGN KEY (active_run,stop_id,tenant_id,user_id)
+        REFERENCES runs(id,session_id,tenant_id,user_id)
+);
+GRANT SELECT ON emergency_stops TO polyagent_api,polyagent_worker,polyagent_approver;
+
 DO $$
 DECLARE
     t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['sessions', 'runs', 'events', 'approvals', 'memories','remote_tasks','remote_steps','remote_notices','remote_reviews','procedures','procedure_trials','procedure_reviews','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
+    -- Retain the ledger for operator reconciliation and worker cleanup. Deny
+    -- normal session access even through direct event, grant and result paths.
+    FOREACH t IN ARRAY ARRAY['sessions','runs','events','approvals','workspace_revisions',
+        'workspace_branches','guests','pauses','previews','model_attempts','delivery_receipts',
+        'artifacts','submissions','station_transfers','result_shares','remote_tasks',
+        'speech_turns','visual_inputs']
+    LOOP
+        BEGIN
+            EXECUTE format($policy$
+                CREATE POLICY session_live ON %I AS RESTRICTIVE
+                TO polyagent_api, polyagent_approver
+                USING (NOT EXISTS (SELECT FROM emergency_stops e WHERE e.stop_id=%I.%I))
+            $policy$,t,t,CASE WHEN t='sessions' THEN 'id' ELSE 'session_id' END);
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END;
+    END LOOP;
+END $$;
+
+DO $$
+DECLARE
+    t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['emergency_stops', 'sessions', 'runs', 'events', 'approvals', 'memories','remote_tasks','remote_steps','remote_notices','remote_reviews','procedures','procedure_trials','procedure_reviews','memory_changes','memory_decisions', 'model_attempts', 'workspace_revisions', 'guests', 'delivery_receipts', 'previews', 'pauses', 'workspace_branches', 'submissions', 'artifacts', 'artifact_grants', 'station_transfers', 'result_shares','schedules','occurrences','visual_inputs','speech_turns']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);

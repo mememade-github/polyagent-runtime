@@ -845,12 +845,12 @@ def test_late_answer_cannot_complete_the_run(store):
     sid = store.create_session(owner)
     run = store.enqueue(owner, sid, "slow", "question", "local", limits=Limits(seconds=1))
 
-    class SlowModel:
+    class SlowModel(Gateway):
         def complete(self, *args, **kwargs):
             time.sleep(1.1)
             return Completion("late", None, 13, "stop")
 
-    assert Worker(store, SlowModel(), "local").once()
+    assert Worker(store, SlowModel("http://127.0.0.1:4000/v1", MODEL, KEY), "local").once()
     state = store.get_run(owner, run)
     assert state["error"] == "time_limit" and state["result"] is None
     assert state["model_usage"]["reported_tokens"] == 13

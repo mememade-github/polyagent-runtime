@@ -142,6 +142,24 @@ def _run(db, run_id, missing="not_found"):
     return row
 
 
+def _unfenced(db, run_id):
+    """Keep an operator stop behind a bounded worker exchange, even after cancellation."""
+    run = db.execute("SELECT * FROM runs WHERE id=%s", (run_id,)).fetchone()
+    if not run:
+        return None
+    owner = (run["tenant_id"], run["user_id"])
+    _scope(db, owner)
+    db.execute(
+        "SELECT pg_advisory_xact_lock_shared(hashtext('polyagent.owner'),hashtext(%s))",
+        (_digest(owner),),
+    )
+    if db.execute(
+        "SELECT 1 FROM emergency_stops WHERE stop_id=%s", (run["session_id"],)
+    ).fetchone():
+        return None
+    return run
+
+
 def _owns_lease(db, run, generation):
     # Check the database clock *after* acquiring the row lock.
     _require(type(generation) is int)
@@ -1358,6 +1376,13 @@ class Store:
     @contextmanager
     def _transaction(self, role, owner=None, *, snapshot=False):
         with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+            if owner is not None and role in ("api", "approver"):
+                # Unpooled connection. Lock before any repeatable-read snapshot.
+                db.execute(
+                    "SELECT pg_catalog.pg_advisory_lock_shared(pg_catalog.hashtext('polyagent.owner'),pg_catalog.hashtext(%s))",
+                    (_digest(owner),),
+                )
+                db.commit()
             if snapshot and access.active.get():
                 # A repeatable-read snapshot must start AFTER any queued policy
                 # writer. This unpooled connection releases the lock on close.
@@ -1381,20 +1406,17 @@ class Store:
         """Hold the policy and session classification through a single OTLP attempt."""
         with self._transaction("worker") as db:
             db.execute("SET LOCAL lock_timeout = '1s'")
-            current, rules = authorization.current(db)
-            if current != version or (rules and rules.collector != endpoint):
+            run = _unfenced(db, run_id)
+            if not run or run["session_id"] != session_id:
                 yield False
                 return
-            run = db.execute(
-                "SELECT * FROM runs WHERE id=%s AND session_id=%s", (run_id, session_id)
-            ).fetchone()
-            if not run:
+            current, rules = authorization.current(db)
+            if current != version or (rules and rules.collector != endpoint):
                 yield False
                 return
             if not rules:
                 yield True
                 return
-            _scope(db, (run["tenant_id"], run["user_id"]))
             db.execute("SELECT id FROM sessions WHERE id=%s FOR SHARE", (session_id,))
             request = _event(db, run, "run.queued")
             subject, labels, _, permissions = authorization.context(
@@ -1411,6 +1433,7 @@ class Store:
         roles = (("api", "approver") if api else ()) + (("worker",) if worker else ())
         for role in roles:
             with self._transaction(role) as db:
+                db.execute("SELECT stop_id,prior_lease FROM emergency_stops LIMIT 0")
                 db.execute("SELECT version,body FROM model_policies LIMIT 0")
                 db.execute(
                     "SELECT s.seq, s.opening, s.history_after, s.handling, s.origins, r.status, e.schema_version, a.digest, m.version,m.handling,m.retired "
@@ -2282,14 +2305,16 @@ class Store:
                     DO NOTHING RETURNING id""",
                     lookup,
                 ).fetchone()
-                session_id = (
+                opened = (
                     created
                     or db.execute(
                         """SELECT id FROM sessions
                      WHERE tenant_id=%s AND user_id=%s AND opening=%s""",
                         lookup,
                     ).fetchone()
-                )["id"]
+                )
+                _require(opened, "not_found")
+                session_id = opened["id"]
                 if created and initial_files is not None:
                     _publish(db, owner, session_id, initial_files, 0, git_source)
             session = db.execute(
@@ -3176,6 +3201,108 @@ class Store:
             (run_id, tag),
         )
 
+    def emergency_stop(self, owner, session_id, incident, executor=None):
+        """Fence first. An unavailable executor cannot roll the stop back."""
+        _require(isinstance(incident, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", incident))
+        with psycopg.connect(self.dsn, row_factory=dict_row) as db:
+            db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
+            _require(
+                db.execute("""SELECT 1 FROM pg_class WHERE oid='emergency_stops'::regclass
+                    AND pg_get_userbyid(relowner)=current_user""").fetchone(),
+                "policy_access",
+            )
+            # Serialize with opening-key retries, branches and owner reads. A
+            # worker instead holds the affected run lock when it admits an effect.
+            db.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('polyagent.owner'),hashtext(%s))",
+                (_digest(owner),),
+            )
+            _scope(db, owner)
+            # The table owner might inherit the API's restrictive policy.
+            db.execute("SET LOCAL ROLE polyagent_worker")
+            _require(
+                db.execute(
+                    "SELECT 1 FROM sessions WHERE id=%s AND tenant_id=%s AND user_id=%s",
+                    (session_id, *owner),
+                ).fetchone(),
+                "not_found",
+            )
+            previous = db.execute(
+                "SELECT * FROM emergency_stops WHERE stop_id=%s", (session_id,)
+            ).fetchone()
+            if not previous:
+                db.execute("SET LOCAL ROLE polyagent_api")
+                active = db.execute(
+                    """SELECT * FROM runs WHERE session_id=%s AND
+                      status IN ('queued','running','awaiting_approval') FOR UPDATE""",
+                    (session_id,),
+                ).fetchone()
+                if active:
+                    _release(db, active, "cancelled")
+                    self._append(
+                        db, {**active, "worker": None}, "run.cancelled", {"emergency": True}
+                    )
+                db.execute("RESET ROLE")
+                db.execute(
+                    """INSERT INTO emergency_stops(stop_id,tenant_id,user_id,incident,active_run,prior_lease)
+                             VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (
+                        session_id,
+                        *owner,
+                        incident,
+                        active and active["id"],
+                        active and active["lease_until"],
+                    ),
+                )
+
+        # Never take a container ID from the operator. A racing worker can
+        # report an independently completed release before this lock is acquired.
+        with self._transaction("worker", owner) as db:
+            stop = db.execute(
+                """SELECT *,prior_lease > clock_timestamp() AS unexpired
+                               FROM emergency_stops WHERE stop_id=%s""",
+                (session_id,),
+            ).fetchone()
+            _require(stop, "conflict")
+            result = {
+                "session_id": session_id,
+                "fenced": True,
+                "incident": stop["incident"],
+                "stopped_at": stop["stopped_at"].isoformat(),
+                "operator": stop["operator_name"],
+                "cancelled": stop["active_run"],
+                "worker": "unconfirmed"
+                if stop["unexpired"]
+                else "lease_elapsed"
+                if stop["prior_lease"]
+                else "no_lease",
+                "guest": "none_pending",
+                "mcp_tasks_to_check": db.execute(
+                    """SELECT count(*) AS pending FROM runs
+                    WHERE session_id=%s AND status='cancelled' AND mcp_poll_at IS NOT NULL""",
+                    (session_id,),
+                ).fetchone()["pending"],
+            }
+            guest = db.execute(
+                """SELECT g.*,r.workspace_image FROM guests g JOIN runs r ON r.id=g.run_id
+                WHERE g.session_id=%s AND g.released_at IS NULL FOR UPDATE OF g""",
+                (session_id,),
+            ).fetchone()
+            if guest:
+                result.update(guest="unconfirmed", guest_run=guest["run_id"])
+                if not executor or executor.image != guest["workspace_image"]:
+                    result["error"] = "executor_required"
+                    return result
+                try:
+                    self._reclaim(db, executor, guest)
+                except StorageError as exc:
+                    if str(exc) == "conflict":
+                        raise
+                    result["error"] = str(exc)
+                    return result
+                result["guest"] = "reclaimed"
+            return result
+
     def cancel(self, owner: Owner, run_id: str) -> bool:
         """Fence further work and return whether guest cleanup remains unconfirmed."""
         with self._transaction("api", owner) as db:
@@ -3485,9 +3612,11 @@ class Store:
         _require(changed.rowcount == 1, "conflict")
 
     @contextmanager
-    def model_probe(self, destination, *, role="worker", version=None):
+    def model_probe(self, destination, *, role="worker", version=None, run_id=None):
         """Keep policy replacement behind this bounded metadata exchange."""
         with self._transaction(role) as db:
+            if run_id is not None:
+                _require(_unfenced(db, run_id), "conflict")
             current, rules = authorization.current(db)
             if version is not None and current != version:
                 raise GatewayError("policy_changed")
@@ -3496,13 +3625,18 @@ class Store:
             yield bool(rules)
 
     @contextmanager
-    def _mcp_connection(self, server, version):
+    def _mcp_connection(self, server, version, run_id=None):
         # An external HTTP client must close before an offline policy can commit.
         # The run and its lease have already been checked outside this lock.
-        if not server.external:
+        if not server.external and run_id is None:
             yield
             return
         with self._transaction("worker") as db:
+            if run_id is not None and not _unfenced(db, run_id):
+                raise mcp_client.Unavailable("mcp_policy_changed")
+            if not server.external:
+                yield
+                return
             current, rules = authorization.current(db)
             if not rules or current != version or rules.network != "hybrid":
                 raise mcp_client.Unavailable("mcp_policy_changed")
@@ -4566,7 +4700,7 @@ class Store:
             mcp_client.credential(alias),
             rules.network,
             authorize,
-            connection=lambda: self._mcp_connection(rules.mcp[alias], version),
+            connection=lambda: self._mcp_connection(rules.mcp[alias], version, run_id),
         )
 
     def mcp_input(self, owner, run_id, by, body):
@@ -5043,7 +5177,7 @@ class Store:
                 mcp_client.credential(alias),
                 rules.network,
                 authorize,
-                connection=lambda: self._mcp_connection(rules.mcp[alias], call["version"]),
+                connection=lambda: self._mcp_connection(rules.mcp[alias], call["version"], run_id),
             )
             client.review()
         except (StorageError, mcp_client.Unavailable):
@@ -5234,21 +5368,25 @@ class Store:
             ).fetchone()
             if not locked:
                 return False
-            try:
-                executor.reclaim(slot["container_id"], slot["daemon_id"])
-            except ExecutionError as exc:
-                raise StorageError(str(exc)) from None
-            updated = db.execute(
-                """UPDATE guests SET released_at=clock_timestamp()
-                       WHERE run_id=%s AND call_id=%s""",
-                (slot["run_id"], slot["call_id"]),
-            )
-            _require(updated.rowcount == 1, "conflict")
-            db.execute(
-                "UPDATE previews SET body=NULL WHERE run_id=%s AND call_id=%s",
-                (slot["run_id"], slot["call_id"]),
-            )
+            self._reclaim(db, executor, slot)
             return True
+
+    @staticmethod
+    def _reclaim(db, executor, slot):
+        try:
+            executor.reclaim(slot["container_id"], slot["daemon_id"])
+        except ExecutionError as exc:
+            raise StorageError(str(exc)) from None
+        updated = db.execute(
+            """UPDATE guests SET released_at=clock_timestamp()
+                   WHERE run_id=%s AND call_id=%s""",
+            (slot["run_id"], slot["call_id"]),
+        )
+        _require(updated.rowcount == 1, "conflict")
+        db.execute(
+            "UPDATE previews SET body=NULL WHERE run_id=%s AND call_id=%s",
+            (slot["run_id"], slot["call_id"]),
+        )
 
     def _live_terminal(self, db, run, generation, call_id):
         _require(

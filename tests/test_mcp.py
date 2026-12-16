@@ -1117,3 +1117,25 @@ def test_peer_sampling(connected, case, monkeypatch):
         with pytest.raises(ValueError):
             compare_history(history, interaction)
         event["data"][key] = old
+
+
+@pytest.mark.parametrize("connected", [True], indirect=True)
+@pytest.mark.parametrize("ordinary_first", [False, True])
+def test_emergency_blocks_even_remote_cleanup(connected, ordinary_first):
+    store, fake, worker, peer = connected
+    run = queue_task(connected)
+    sid = store.get_run(OWNER, run)["session_id"]
+    if ordinary_first:
+        store.cancel(OWNER, run)
+    before = list(peer.events)
+    assert store.emergency_stop(OWNER, sid, "withdraw")["mcp_tasks_to_check"] == 1
+    assert Worker(Store(store.dsn), worker.gateway, "agent").once()
+    assert not worker.once()
+    print("MCP after emergency", peer.events[len(before) :])
+    assert before == peer.events
+    with store._transaction("worker", OWNER) as db:
+        assert (
+            db.execute("SELECT mcp_cancel FROM runs WHERE id=%s", (run,)).fetchone()["mcp_cancel"]
+            == "blocked"
+        )
+    assert len(peer.writes) == len(fake.requests) == 1

@@ -91,6 +91,11 @@ def main():
         "--summary", action="store_true", help="Read only status and the link for a transferred run"
     )
     commands.add_parser("migrate")
+    emergency = commands.add_parser("emergency-stop")
+    emergency.add_argument("tenant")
+    emergency.add_argument("user")
+    emergency.add_argument("session", type=UUID)
+    emergency.add_argument("--incident", required=True)
     commands.add_parser("tick", help="Admit due service schedules and report missed occurrences")
     commands.add_parser("inspect-deployment")
     inspect = commands.add_parser("inspect-mcp", help="Check a registered server for the operator")
@@ -447,6 +452,21 @@ def main():
         return
 
     try:
+        if args.action == "emergency-stop":
+            # The logical stop must survive missing or invalid KVM settings.
+            try:
+                executor = Executor(
+                    os.getenv("RUNTIME_KVM_IMAGE", ""), int(os.getenv("RUNTIME_KVM_GID", ""))
+                )
+            except ValueError:
+                executor = None
+            outcome = Store(required("DATABASE_URL")).emergency_stop(
+                (args.tenant, args.user), str(args.session), args.incident, executor
+            )
+            print(json.dumps(outcome))
+            if outcome["guest"] == "unconfirmed" or outcome["worker"] == "unconfirmed":
+                raise SystemExit(2)
+            return
         if args.action == "inspect-deployment":
             _, gateway = route()
             if not gateway:

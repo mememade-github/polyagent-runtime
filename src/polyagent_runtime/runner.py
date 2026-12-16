@@ -31,7 +31,7 @@ class _RunGateway:
         definitions = kwargs.get("tools") or []
         destination = None
         try:
-            with self.store.model_probe(self.gateway.destination) as governed:
+            with self.store.model_probe(self.gateway.destination, run_id=self.run) as governed:
                 if governed:
                     destination = self.gateway.deployment()
         except GatewayError:
@@ -93,7 +93,7 @@ class _RunGateway:
                 raise
 
         def guard():
-            return self.store.model_probe(alternate.destination, version=version)
+            return self.store.model_probe(alternate.destination, version=version, run_id=self.run)
 
         alternate.check(guard=guard)
         with guard():
