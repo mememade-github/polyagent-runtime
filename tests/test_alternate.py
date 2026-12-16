@@ -180,14 +180,15 @@ def test_no_implicit_fallback(pair, case):
         expected = "http_401"
     store.install_policy(policy, 0)
     if case == "revoked":
-        original = worker.gateway.alternate.check
+        original = store.begin_model
 
-        def rotate():
-            original()
-            policy.alternates.clear()
-            store.install_policy(policy, 1)
+        def rotate(*args, **kwargs):
+            if kwargs.get("replacement"):
+                policy.alternates.clear()
+                store.install_policy(policy, 1)
+            return original(*args, **kwargs)
 
-        worker.gateway.alternate.check = rotate
+        store.begin_model = rotate
         expected = "policy_changed"
     run = store.enqueue(
         OWNER,

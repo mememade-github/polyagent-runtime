@@ -509,7 +509,7 @@ def main():
             )
         if gateway and (args.action in ("once", "work") or embedded):
             try:
-                gateway.check()
+                gateway.check(guard=lambda: store.model_probe(gateway.destination))
             except GatewayError as exc:
                 raise SystemExit(f"Model gateway check failed ({exc})") from None
         if os.getenv("RUNTIME_TRACE", "off") not in {"off", "loopback", "otlp"}:

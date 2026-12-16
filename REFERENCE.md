@@ -739,6 +739,15 @@ Set `initial` conservatively for unverified input, including pasted text. Litera
 
 Inspect `policy.model` in the run events for the policy version, actor, purpose, labels, matched deployment, exposed definitions and decision. Check `model_usage` separately for charged requests. A denied destination can mean that the proxy record was unavailable, changed or disallowed. Check the approved deployment before retrying. For the limits of enforcement see [model authorization](ARCHITECTURE.md#model-authorization).
 
+### Switch to an offline policy
+
+1. Pause submissions and direct operator probes. Record queued work, outstanding approvals and remote tasks. Stop old binaries before upgrading the API and workers. Drain active work or record unresolved effects. Policy changes cannot withdraw a sent request, cancel a remote task or recall a credential.
+2. Disable external routes at the network boundary, including routes through internal relays. Revoke retired credentials. Check the inference service and proxy for callbacks, downloads, hosted tools, forwarding and fallback. Review tracing and its collector, Git publishing, A2A peers and callbacks, form and device brokers, workstation transfers, grading clients and release targets separately. Stop any sender whose destinations cannot be verified.
+3. Install a new version with `"network":"offline"`. Remove external targets, peers, MCP registrations and references to them, including alternate routes. Remove their credentials and unset unused `RUNTIME_ALTERNATE_*` settings. Verify the upstream behind any retained address. Do not relabel an external destination. Start the updated services with internal settings.
+4. Verify readiness and an approved internal operation. At each retired recipient check for unexpected traffic during startup, readiness, discovery and queued work. Check that retired tools are absent from the actual model request and that an explicit request for a retired server fails. Reconcile remote outcomes before resuming work. Review pending transfers and delayed replies again before restoring connectivity.
+
+The [policy lock](ARCHITECTURE.md#mcp-discovery) covers individual external MCP exchanges and service model probes. A failed database connection or a stalled host can defeat coordination. Keep independent network controls in place. The explicit `inspect-deployment` command contacts its configured address even before enrollment. Only run it against an independently approved recipient.
+
 ### Inspect an MCP server
 
 Use a trusted operator account on the worker host. Add a top-level `mcp` object to the [policy](#govern-model-and-tool-calls). Start with an empty entry list. For example, adapt this one registration to the actual subject, class, resource URL and issuer.
@@ -889,7 +898,7 @@ uv run --locked polyagent-runtime serve
 
 In `local` mode, submit a plain question in `prompt`. This path never requests or executes tools. In `agent` mode the model may propose a read that waits for approval as in the [HTTP example](#http-example). With the pinned inference commit such a run fails with `strict_unsupported` ([tool generation](ARCHITECTURE.md#tool-generation-decision)).
 
-The API and model workers require `RUNTIME_GATEWAY_KEY` in `local` and `agent` modes. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
+The API and model workers require `RUNTIME_GATEWAY_KEY` in `local` and `agent` modes. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. Once a policy exists, each service model probe requires a registered proxy URL, alias and wire protocol. Replacing a target can stop an old worker at startup and return 503 on readiness. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
 
 ## Local traces
 

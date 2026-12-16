@@ -1,9 +1,11 @@
 """One MCP 2026-07-28 discovery pass and at most one associated call."""
 
+import asyncio
 import json
 import os
 import re
 import stat
+from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from ipaddress import ip_address
@@ -249,10 +251,20 @@ def load_credential(variable, alias):
 
 
 class Discovery:
-    def __init__(self, alias: str, server: Server, credential: Credential, network: str, authorize):
+    def __init__(
+        self,
+        alias: str,
+        server: Server,
+        credential: Credential,
+        network: str,
+        authorize,
+        *,
+        connection=nullcontext,
+    ):
         _check(network == "hybrid" or (network == "offline" and not server.external))
         _check(credential.identity == server.identity(alias))
         self.authorize = authorize
+        self.connection = connection
         self.server = server
         self._token = credential.token
         self.deadline = monotonic() + 12
@@ -307,25 +319,11 @@ class Discovery:
                 },
             }
         self.authorize()
-        remaining = self.deadline - monotonic()
-        _check(remaining > 0)
-        with (
-            httpx.Client(
-                follow_redirects=False, trust_env=False, timeout=min(remaining, 3)
-            ) as client,
-            client.stream("POST" if method else "GET", url, json=data, headers=headers) as response,
-        ):
-            _check(
-                response.status_code == 200
-                and response.headers.get("content-type", "").split(";")[0].strip().lower()
-                == "application/json"
-                and "mcp-session-id" not in response.headers
-                and response.headers.get("content-encoding", "identity") == "identity"
-            )
-            raw = bytearray()
-            for part in response.iter_raw():
-                _check(monotonic() < self.deadline and len(raw) + len(part) <= MAX_BYTES)
-                raw.extend(part)
+        with self.connection():
+            try:
+                raw = asyncio.run(self._exchange(method, url, data, headers))
+            except TimeoutError:
+                raise httpx.ReadTimeout("mcp_timeout") from None
         envelope = _parse(raw.decode("utf-8"))
         _check(self._token.get_secret_value() not in json.dumps(envelope, allow_nan=False))
         if not method:
@@ -357,6 +355,29 @@ class Discovery:
             info = metadata[PREFIX + "serverInfo"]
             _check(info["name"] == self.server.name and info["version"] == self.server.version)
         return result
+
+    async def _exchange(self, method, url, data, headers):
+        remaining = self.deadline - monotonic()
+        _check(remaining > 0)
+        async with (
+            asyncio.timeout(min(remaining, 3)),
+            httpx.AsyncClient(
+                follow_redirects=False, trust_env=False, timeout=min(remaining, 3)
+            ) as client,
+            client.stream("POST" if method else "GET", url, json=data, headers=headers) as response,
+        ):
+            _check(
+                response.status_code == 200
+                and response.headers.get("content-type", "").split(";")[0].strip().lower()
+                == "application/json"
+                and "mcp-session-id" not in response.headers
+                and response.headers.get("content-encoding", "identity") == "identity"
+            )
+            raw = bytearray()
+            async for part in response.aiter_raw():
+                _check(monotonic() < self.deadline and len(raw) + len(part) <= MAX_BYTES)
+                raw.extend(part)
+        return raw
 
     def call(self, method, params, name):
         def send():

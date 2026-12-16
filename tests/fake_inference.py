@@ -73,6 +73,7 @@ class FakeInference:
         self.requests = []
         self.auth = []
         self.model_auth = []
+        self.discovery = []
         self.lock = Lock()
         self.held, self.release = Event(), Event()
         self._hold = False
@@ -112,12 +113,16 @@ class FakeInference:
 
             def do_GET(self):
                 if self.path == "/v1/model/info" and hasattr(fake, "deployments"):
+                    fake.discovery.append("Authorization" in self.headers)
                     if self.authorized():
                         self.reply(200, {"data": fake.deployments})
                     return
                 if self.path != "/v1/models":
                     return self.reply(404, {"error": {"message": "not found"}})
                 fake.model_auth.append("Authorization" in self.headers)
+                if getattr(fake, "hold_list", False):
+                    fake.held.set()
+                    fake.release.wait(10)
                 if self.authorized():
                     self.reply(200, {"object": "list", "data": [{"id": fake.model}]})
 

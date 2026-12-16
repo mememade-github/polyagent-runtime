@@ -1,8 +1,10 @@
 """Text or one strict tool call through a keyed Chat Completions or Messages gateway."""
 
+import asyncio
 import json
 import re
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from ipaddress import ip_address
 from time import monotonic
 from typing import NamedTuple
@@ -494,6 +496,29 @@ class Gateway:
             **({"wire": "messages"} if self.wire == "messages" else {}),
         }
 
+    async def _metadata(self, path, headers):
+        # An inactivity timeout alone permits a peer to drip headers forever
+        # while a policy replacement is waiting for this probe to finish.
+        result = bytearray()
+        async with (
+            asyncio.timeout(10),
+            httpx.AsyncClient(
+                base_url=self._url,
+                headers=headers,
+                timeout=_TIMEOUT,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client,
+            client.stream("GET", path) as response,
+        ):
+            if response.status_code != 200:
+                raise GatewayError(f"http_{response.status_code}")
+            async for part in response.aiter_bytes():
+                if len(result) + len(part) > _MAX_BYTES:
+                    raise GatewayError("response_too_large")
+                result.extend(part)
+        return result.decode("utf-8")
+
     def _request(
         self,
         path: str,
@@ -515,6 +540,8 @@ class Gateway:
         deadline = monotonic() + _DEADLINE_SECONDS
         result = bytearray()
         try:
+            if body is None and self._transport is None:
+                return asyncio.run(self._metadata(path, headers))
             with httpx.Client(
                 base_url=self._url,
                 headers=headers,
@@ -577,7 +604,7 @@ class Gateway:
             raise
         except GatewayError as exc:
             code = str(exc)
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             code = "timeout"
         except (httpx.HTTPError, httpx.InvalidURL, OSError, UnicodeError):
             code = "transport_error"
@@ -587,14 +614,15 @@ class Gateway:
             )
         raise GatewayError(code)
 
-    def check(self) -> None:
+    def check(self, *, guard=nullcontext) -> None:
         """Verify the alias is listed and that the endpoint refuses a request without the key.
 
         An inference server has no authentication, so a direct address fails here.
         This does not probe the engine.
         """
         try:
-            self._request("models", auth=False)
+            with guard():
+                self._request("models", auth=False)
         except GatewayError as exc:
             if not str(exc).startswith("http_"):
                 raise
@@ -602,7 +630,8 @@ class Gateway:
                 raise GatewayError("gateway_unauthenticated") from None
         else:
             raise GatewayError("gateway_unauthenticated")
-        models = _object(self._request("models")).get("data")
+        with guard():
+            models = _object(self._request("models")).get("data")
         if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
             raise GatewayError("invalid_models")
         if not any(m.get("id") == self.model for m in models):

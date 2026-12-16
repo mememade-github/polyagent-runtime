@@ -30,13 +30,13 @@ class _RunGateway:
     def complete(self, *args, sampling=None, **kwargs):
         definitions = kwargs.get("tools") or []
         destination = None
-        if self.store.governed():
-            try:
-                destination = self.gateway.deployment()
-            except GatewayError:
-                # An unverified route has no matching permission. Preserve a
-                # denial event with the current policy, without deployment data.
-                destination = None
+        try:
+            with self.store.model_probe(self.gateway.destination) as governed:
+                if governed:
+                    destination = self.gateway.deployment()
+        except GatewayError:
+            # A missing deployment still produces a denial under installed policy.
+            destination = None
         menu = None
         if any(d["function"]["name"] == mcp_calls.NAME for d in definitions):
             menu = self.store.mcp_menu(self.run, self.generation, args[0])
@@ -91,8 +91,13 @@ class _RunGateway:
             )
             if permit is None:
                 raise
-        alternate.check()
-        target = alternate.deployment()
+
+        def guard():
+            return self.store.model_probe(alternate.destination, version=version)
+
+        alternate.check(guard=guard)
+        with guard():
+            target = alternate.deployment()
         return self._attempt(alternate, target, admit(target, permit), definitions, args, kwargs)
 
     def _attempt(self, gateway, destination, admitted, definitions, args, kwargs):

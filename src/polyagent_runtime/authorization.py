@@ -39,6 +39,9 @@ class Target(Record):
     profile: str = Field(min_length=1, max_length=256)
     external: bool
 
+    def proxy(self):
+        return {"url": self.url, "model": self.model, **({"wire": self.wire} if self.wire else {})}
+
 
 class Channel(Record):
     service: Name | None = Field(default=None, exclude_if=lambda value: value is None)

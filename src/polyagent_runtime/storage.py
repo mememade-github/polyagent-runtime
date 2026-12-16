@@ -31,7 +31,7 @@ from . import (
 )
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
-from .gateway import TokenDetail
+from .gateway import GatewayError, TokenDetail
 from .git_snapshot import GitSource, SnapshotError
 from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
 from .telemetry import tool_span
@@ -1328,7 +1328,12 @@ class Store:
                     raise mcp_client.Unavailable("mcp_policy_changed")
 
         discovery = mcp_client.Discovery(
-            alias, server, mcp_client.credential(alias), rules.network, authorize
+            alias,
+            server,
+            mcp_client.credential(alias),
+            rules.network,
+            authorize,
+            connection=lambda: self._mcp_connection(server, version),
         )
         result["candidates" if candidates else "registered"] = discovery.review(
             candidates=candidates
@@ -3479,11 +3484,29 @@ class Store:
         )
         _require(changed.rowcount == 1, "conflict")
 
-    def governed(self):
-        # A policy may arrive before begin_model. The missing deployment then
-        # denies that request. No probe holds a transaction open.
+    @contextmanager
+    def model_probe(self, destination, *, role="worker", version=None):
+        """Keep policy replacement behind this bounded metadata exchange."""
+        with self._transaction(role) as db:
+            current, rules = authorization.current(db)
+            if version is not None and current != version:
+                raise GatewayError("policy_changed")
+            if rules and not any(t.proxy() == destination for t in rules.targets.values()):
+                raise GatewayError("policy_destination")
+            yield bool(rules)
+
+    @contextmanager
+    def _mcp_connection(self, server, version):
+        # An external HTTP client must close before an offline policy can commit.
+        # The run and its lease have already been checked outside this lock.
+        if not server.external:
+            yield
+            return
         with self._transaction("worker") as db:
-            return bool(db.execute("SELECT 1 FROM model_policies LIMIT 1").fetchone())
+            current, rules = authorization.current(db)
+            if not rules or current != version or rules.network != "hybrid":
+                raise mcp_client.Unavailable("mcp_policy_changed")
+            yield
 
     def alternate(
         self,
@@ -3535,9 +3558,7 @@ class Store:
             size = len(
                 json.dumps([messages, tools], ensure_ascii=False, separators=(",", ":")).encode()
             )
-            bound = {"model": target.model, "url": target.url}
-            if target.wire:
-                bound["wire"] = target.wire
+            bound = target.proxy()
             if not allowed or route.target not in allowed[0] or destination != bound:
                 decision = "policy_destination"
             elif size > route.max_input_bytes:
@@ -4531,16 +4552,21 @@ class Store:
                 and rules.permits_mcp(actor, labels, alias),
                 "policy_tool",
             )
-            return alias, rules
+            return alias, rules, version
 
         def authorize():
             with self._leased(run_id, generation, boundary=True) as (db, run):
                 current(db, run)
 
         with self._leased(run_id, generation, boundary=True) as (db, run):
-            alias, rules = current(db, run)
+            alias, rules, version = current(db, run)
         return mcp_client.Discovery(
-            alias, rules.mcp[alias], mcp_client.credential(alias), rules.network, authorize
+            alias,
+            rules.mcp[alias],
+            mcp_client.credential(alias),
+            rules.network,
+            authorize,
+            connection=lambda: self._mcp_connection(rules.mcp[alias], version),
         )
 
     def mcp_input(self, owner, run_id, by, body):
@@ -5012,7 +5038,12 @@ class Store:
             call, state, rules = authorize()
             alias = call["server"]
             client = mcp_client.Discovery(
-                alias, rules.mcp[alias], mcp_client.credential(alias), rules.network, authorize
+                alias,
+                rules.mcp[alias],
+                mcp_client.credential(alias),
+                rules.network,
+                authorize,
+                connection=lambda: self._mcp_connection(rules.mcp[alias], call["version"]),
             )
             client.review()
         except (StorageError, mcp_client.Unavailable):

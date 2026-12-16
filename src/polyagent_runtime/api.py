@@ -390,7 +390,7 @@ def create_app(
         try:
             store.check(worker=embedded_worker)
             if gateway:
-                gateway.check()
+                gateway.check(guard=lambda: store.model_probe(gateway.destination, role="api"))
         except (StorageError, GatewayError, DatabaseError):
             raise HTTPException(503, "dependency_unavailable") from None
         if embedded_worker and not worker.is_alive():
