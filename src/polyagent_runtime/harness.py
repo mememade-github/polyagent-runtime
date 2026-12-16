@@ -289,6 +289,7 @@ class SessionModel(BaseChatModel):
     _ceiling: int = PrivateAttr(default=CEILING)
     _previous: list[dict] = PrivateAttr(default_factory=list)
     _more: bool = PrivateAttr(default=False)
+    _initial_check_failed: bool = PrivateAttr(default=False)
     _turns: int = PrivateAttr(default=0)
     _usage: Usage = PrivateAttr(default_factory=Usage)
     _attempts: int = PrivateAttr(default=0)
@@ -387,6 +388,11 @@ class SessionModel(BaseChatModel):
             *_exchange(call, result.content),
         ]
         if self._more:
+            if self._initial_check_failed and wire[0]["role"] == "system":
+                wire[0]["content"] += (
+                    " In a test, repair and retest sequence, report the final outcome only"
+                    " after the retest. The initial failing check is evidence for the diagnosis."
+                )
             return self._propose(wire)
         reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if reply.call is not None:
@@ -521,7 +527,24 @@ def invoke(
                 or model._call is not None
             ):
                 raise GatewayError("approval_mismatch")
-            return read(approved)["content"]
+            receipt = read(approved)
+            # Use the execution status, never text printed by the program.
+            checks = job.get("check_commands", ())
+            if (
+                name == "run_command"
+                and arguments["argv"] in checks
+                # One patch invalidates every check on the previous revision.
+                and job.get("max_tool_calls", 1) - job.get("step", 1) >= 1 + len(checks)
+                and not (job.get("planning") or job.get("task") or job.get("procedure"))
+                and not any(
+                    c["name"] == "workspace_patch"
+                    or (c["name"] == "run_command" and c["args"]["argv"] in checks)
+                    for c, _ in job.get("previous", ())
+                )
+            ):
+                command = receipt["command"]
+                model._initial_check_failed = command["status"] == "exited" and command["code"] != 0
+            return receipt["content"]
 
         return StructuredTool.from_function(
             func=execute, name=name, args_schema=schema, description=definition["description"]

@@ -1051,6 +1051,12 @@ def test_review_omitted_check_on_final_revision(db, case):
             assert (a["call"]["name"], a["call"]["args"]) == (name, args)
             store.decide(owner, a["id"], a["digest"], True, "reviewer")
         state = step()
+        hints = [
+            i
+            for i, request in enumerate(fake.requests)
+            if "The initial failing check" in request["messages"][0]["content"]
+        ]
+        assert hints == ([1] if repair else [])
         if case in ("full", "wrong"):
             assert state["error"] == "required_check_failed" and state["result"] is None
             assert state["checks"][0]["status"] == (
@@ -1085,6 +1091,7 @@ def test_review_omitted_check_on_final_revision(db, case):
         ]
         assert recorded == approvals
         assert "premature" not in json.dumps(fake.requests[-1])
+        assert "The initial failing check" not in fake.requests[-1]["messages"][0]["content"]
         assert len(fake.requests) == len(replies)
 
 
