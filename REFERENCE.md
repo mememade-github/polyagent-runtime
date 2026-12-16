@@ -49,6 +49,20 @@ Before migrating, stop writers and take a custom-format dump with `pg_dump -Fc -
 3. Using the matching application revision and service logins, check readiness and compare run status, decisions, events, document versions and receipts with the backup point. In a disposable rehearsal use synthetic runs, including a rejected request and an unexpired pending approval. Resume the latter and check for one receipt and the expected document version.
 4. Account for work after the backup point before resuming workers. Reconcile the incident register with `emergency_stops` and reapply missing stops before reconnecting any service. A restored database alone cannot establish what happened after that point.
 
+### Reconciling restored files
+
+Before reopening [artifact delivery](#selected-build-outputs) on a restored database, keep viewer credentials disabled. With writers stopped, set `DATABASE_URL` for an unfiltered backup reader of `events`, `artifacts` and `artifact_grants` and run the following command on the trusted control host.
+
+```sh
+python -m polyagent_runtime.artifact_recovery
+```
+
+The reader compares stored rows with file references in completion events from exports and browser downloads. Ordinary build digests carry no file reference. Exit 1 reports missing rows, orphaned rows or mismatches in ownership, run, session, reference, retirement state, byte count or SHA-256. Exit 2 indicates a failed read. Keep delivery closed on either failure. Check the backup selection and source records. Restore a consistent copy on a fresh target and repeat the check. Never replay a command to manufacture a missing receipt.
+
+Exit 0 covers the pairs present in the snapshot. Compare the counts with an independent inventory from the backup point. Loss of both sides can escape this check. `retained` counts unexpired bodies, `awaiting_cleanup` counts expired bodies still occupying space and `retired` counts references whose bodies were cleared. Check cleanup again after workers resume.
+
+`unexpired_grants` counts unrevoked grants within both lifetimes at database read time. It cannot establish permission to deliver. Reconcile later revocations and retirements against records independent of the restored database. Reapply them with the [owner controls](#selected-build-outputs) while viewers remain disabled. If that history is unavailable, keep delivery closed until the old files have expired and cleanup is confirmed. This check runs separately from service readiness.
+
 ### Upgrading a single-step database
 
 Stop the API and workers and follow the [backup procedure](#restoring-a-database-dump). Run `migrate` as the database owner. It builds the operation indexes, then retires `approvals_run_id_key` and `one_per_run` within the same transaction. Allow for table locks and index storage during the upgrade. Failure rolls the transaction back. Existing approval and event rows remain unchanged. Check a pending request against the backup before restarting. Legacy requests keep the one-read limit and any outstanding grant still expires at its original time. Old workers cannot interpret a second approval. To roll back after accepting work, reconcile all intervening effects before restoring the backup.
@@ -1811,7 +1825,7 @@ Use synthetic data only. Migrate the database, rebuild the [wheel-enabled image]
    ```
 
 4. Use the designated viewer credential to `GET` the returned `path`. Pass no request body, range, upgrade or query. Treat the response as an untrusted attachment. Compare the actual bytes to the size and digest in the approved receipt. Every read checks current credentials, scope, both lifetimes, the linked event and the stored bytes.
-5. Use an approval-enabled credential to `DELETE` that path to revoke one grant, or `DELETE /artifacts/{id}` to retire the body and block all grants. After one hour from storage the API refuses access even if workers are down. A worker clears one expired body per poll when no run expiry is pending. A delayed sweep can delay quota recovery. Retirement clears the live row's body. Metadata, prior deliveries, in-flight reads that passed authorization, PostgreSQL history, dumps, replicas and backups require separate controls. After restoring a backup, keep viewers disabled until all subsequent revocations and retirements have been reconciled.
+5. Use an approval-enabled credential to `DELETE` that path to revoke one grant, or `DELETE /artifacts/{id}` to retire the body and block all grants. After one hour from storage the API refuses access even if workers are down. A worker clears one expired body per poll when no run expiry is pending. A delayed sweep can delay quota recovery. Retirement clears the live row's body. Metadata, prior deliveries, in-flight reads that passed authorization, PostgreSQL history, dumps, replicas and backups require separate controls. After a restore, follow [the file reconciliation procedure](#reconciling-restored-files) before enabling viewers.
 
 Allowed formats are printable UTF-8 text with tabs and line endings (`.txt` and `.log`), non-interlaced 8-bit RGB or RGBA PNG up to 256 × 256 with a single data chunk and no metadata (`.png`), and mono 16-bit PCM with a standard 44-byte WAV header at 8, 16, 24, 44.1 or 48 kHz (`.wav`). A format match does not certify the file as safe to execute or render.
 
