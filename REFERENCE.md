@@ -949,6 +949,8 @@ uvx --from 'litellm[proxy]==1.113.3' litellm --config deploy/litellm.yaml --host
 
 The configuration serves the alias `local-model` through LiteLLM's generic OpenAI provider. That provider refuses to call without a key, and the inference service has no authentication, so `INFERENCE_API_KEY` is a placeholder sent upstream. Do not switch to LiteLLM's vLLM provider: version 1.113.3 removes `strict` and `additionalProperties` from tool definitions without an error. The [offline setting](https://docs.litellm.ai/docs/proxy/outbound_requests) cannot enforce network isolation.
 
+For an upstream that buffers a complete Chat Completions response, send the content or single tool call first with a null `finish_reason`. Send the actual finish reason in the next choice with an empty delta, then a separate usage event when available, the service report and `[DONE]`. Test both text and tool proposals through the keyed proxy. Combining the payload and finish in one choice can move the finish behind an empty report in LiteLLM 1.113.3. The runtime rejects this order with `invalid_stream`. Check the upstream count independently. Keep an unreported reservation until reconciled.
+
 Keep the database and identity settings, set `RUNTIME_GATEWAY_KEY` to the proxy's master key and restart the runtime.
 
 ```sh

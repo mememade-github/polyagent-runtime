@@ -23,6 +23,7 @@ from fake_inference import (
     STRICT_REASON,
     STRICT_REJECTED,
     FakeInference,
+    chunk,
     sse,
     text,
     tool_call,
@@ -243,6 +244,46 @@ def test_a_c_d_tool_request_and_rechunked_call(fake, litellm):
         "tool_calls",
         TokenDetail(30, 5),
     )
+
+
+@pytest.mark.parametrize("tool", [True, False])
+def test_buffered_reply_needs_a_separate_finish(fake, litellm, tool):
+    """A complete upstream result can still be reordered by the pinned proxy."""
+    delta = {"role": "assistant", "content": "" if tool else "blue"}
+    options = {}
+    if tool:
+        delta["tool_calls"] = [
+            {
+                "index": 0,
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "read_document", "arguments": ARGS},
+            }
+        ]
+        options = {"tools": [TOOL], "tool_choice": "auto"}
+    finish = "tool_calls" if tool else "stop"
+    for separate in (False, True):
+        frames = [chunk(delta), chunk(finish=finish)] if separate else [chunk(delta, finish)]
+        frames.append({"choices": [], "usage": USAGE})
+        sent, (upstream,), (status, stream), outcome = exchange(
+            fake, litellm, [served(sse(*frames))], **options
+        )
+        assert upstream == {**sent, "model": SERVED} and status == 200
+        first, second, third, usage = data(stream)
+        assert first["choices"][0]["finish_reason"] is None
+        assert usage["usage"]["total_tokens"] == 35
+        end, report = (second, third) if separate else (third, second)
+        assert end["choices"][0]["finish_reason"] == finish
+        assert report["choices"] == [] and "usage" not in report
+        if not separate:
+            assert isinstance(outcome, GatewayError) and str(outcome) == "invalid_stream"
+            assert outcome.usage is None
+            continue
+        assert outcome.usage_total == 35 and outcome.finish_reason == finish
+        if tool:
+            assert outcome.call == {"id": "c1", "name": "read_document", "arguments": ARGS}
+        else:
+            assert outcome.text == "blue" and outcome.call is None
 
 
 def test_b_follow_up_messages_arrive_with_their_exact_keys(fake, litellm):
