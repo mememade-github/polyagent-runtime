@@ -10,6 +10,7 @@ from psycopg import Error as DatabaseError
 from pydantic import ValidationError
 
 from . import desktop, mcp_calls, mcp_client, mcp_tasks
+from . import workspace as ws
 from .authorization import APPROVAL_SECONDS
 from .executor import Executor
 from .gateway import Gateway, GatewayError, Overload, TokenDetail
@@ -23,6 +24,9 @@ logger = logging.getLogger(__name__)
 def _requested_call(target, policy):
     """The caller already resolved a single operation. It still requires approval."""
     call = {"name": target["tool"], "id": str(uuid4())}
+    if target["tool"] == "read_output":
+        args = {k: target[k] for k in ws.ReadOutput.model_fields}
+        return {**call, "args": args, "policy": ws.POLICY}
     if target["tool"] == "read_document":
         return {**call, "path": target["path"], "version": target["version"], "policy": policy}
     args = {

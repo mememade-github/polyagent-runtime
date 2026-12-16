@@ -132,11 +132,12 @@ def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F
         )
 
 
-def test_output_pages_follow_current_policy(instance):  # noqa: F811
-    initial, fake, worker = instance
+def captured_command(context):
+    initial, fake, worker = context
     store = Store(initial.dsn, workspace_image=IMAGE)
     ruleset = rules(fake.url)
     ruleset.workspace = "default"
+    ruleset.classes["default"].delivery.append("exact")
     ruleset.classes["default"].tools = ["run_command", "read_output"]
     ruleset.results.update({"run_command": "default", "read_output": "default"})
     assert store.install_policy(ruleset, 0) == 1
@@ -162,7 +163,7 @@ def test_output_pages_follow_current_policy(instance):  # noqa: F811
             return {
                 "status": "exited",
                 "code": 0,
-                "stdout": "y" * 1300,
+                "stdout": "y" * 1200 + "  가🔎\r\nZ\t " + "z" * 91,
                 "stdout_truncated": False,
                 "stderr": "short",
                 "stderr_truncated": False,
@@ -171,6 +172,11 @@ def test_output_pages_follow_current_policy(instance):  # noqa: F811
             }
 
     store.execute_workspace(run, job["generation"], job["approved"], Fixture())
+    return store, fake, worker, ruleset, sid, run, job, Fixture()
+
+
+def test_output_pages_follow_current_policy(instance):  # noqa: F811
+    store, fake, worker, ruleset, _, run, job, _ = captured_command(instance)
     args = {"step": 1, "stream": "stdout", "offset": 3, "length": 11}
     store.request_approval(run, job["generation"], proposal("read_output", args), 60)
     pending = store.get_run(OWNER, run)["approval"]
@@ -190,3 +196,106 @@ def test_output_pages_follow_current_policy(instance):  # noqa: F811
             store.decide(OWNER, pending["id"], pending["digest"], True, "review")
         assert not fake.requests
         assert len([e for e in store.events(OWNER, run) if e["kind"] == "tool.completed"]) == 1
+
+
+def test_deliver_only_the_approved_range_from_a_previous_run(instance):  # noqa: F811
+    store, fake, worker, policy, sid, rid, job, executor = captured_command(instance)
+    store.finish(rid, job["generation"], "unrelated model answer", None)
+    original = store.events(OWNER, rid)
+    sender = person(*OWNER, id="sender")
+    reviewer = person(*OWNER, id="review", approve=True)
+    target = {
+        "tool": "read_output",
+        "source_run": rid,
+        "step": 1,
+        "stream": "stdout",
+        "offset": 1200,
+        "length": 9,
+    }
+    payload = {
+        "prompt": "quote",
+        "exact_result": target,
+        "workspace": True,
+        "limits": {"tokens": 1},
+    }
+    url = f"/sessions/{sid}/runs"
+
+    def work():
+        fresh = Store(store.dsn, workspace_image=IMAGE)
+        assert Worker(fresh, worker.gateway, "agent", executor=executor).once()
+
+    with TestClient(
+        create_app(store, [sender, reviewer], worker.gateway, mode="agent", embedded_worker=False),
+        headers=auth(sender),
+    ) as c:
+
+        def submit(key, body=payload, path=url):
+            return c.post(path, json=body, headers={"Idempotency-Key": key})
+
+        page = c.get(f"/runs/{rid}/outputs/1/stdout?offset=1200&length=9").raise_for_status().json()
+        assert page["text"] == "  가🔎\r\nZ\t "
+        assert submit("missing", dict(payload, workspace=False)).status_code == 422
+        assert (
+            submit("extra", dict(payload, required_checks=[{"argv": ["true"]}])).status_code == 422
+        )
+        # Sharing the owner and permission to approve is not permission to
+        # redirect someone else's exact delivery.
+        alternate = (
+            c.post(url, json=payload, headers={**auth(reviewer), "Idempotency-Key": "alternate"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        work()
+        rejected = store.get_run(OWNER, alternate)
+        assert rejected["error"] == "not_found" and not rejected["approval"]
+        other = store.create_session(OWNER)
+        store.put_workspace(OWNER, other, {"doc": "something"}, 0)
+        for key, path, selection, error in (
+            ("wrong", f"/sessions/{other}/runs", target, "not_found"),
+            ("short", url, dict(target, offset=1299), "range_unavailable"),
+            ("stream", url, dict(target, stream="stderr"), "not_found"),
+        ):
+            run = (
+                submit(key, dict(payload, exact_result=selection), path)
+                .raise_for_status()
+                .json()["id"]
+            )
+            work()
+            state = c.get("/runs/" + run).raise_for_status().json()
+            assert state["status"] == "failed" and state["error"] == error and not state["approval"]
+
+        for key, approve in (("reject", False), ("quote", True)):
+            run = submit(key).raise_for_status().json()["id"]
+            route = "/runs/" + run
+            work()
+            approval = c.get(route).raise_for_status().json()["approval"]
+            call = approval["call"]
+            assert call["source"] == dict(page["source"], run_id=rid)
+            assert call["exact_result"] == target and call["recipient"] == "sender"
+            assert call["args"] == {"step": 1, "stream": "stdout", "offset": 1200, "length": 9}
+            decision = "/approvals/" + approval["id"] + "/decision"
+            vote = {"approve": approve, "digest": approval["digest"]}
+            assert c.post(decision, json=vote).status_code == 403
+            c.post(decision, json=vote, headers=auth(reviewer)).raise_for_status()
+            if approve:
+                work()
+            state = c.get(route).raise_for_status().json()
+            events = store.events(OWNER, run)
+            assert not any(e["kind"] == "tool.started" for e in events)
+            if not approve:
+                assert state["status"] == "cancelled" and not state["result"]
+                assert not any(e["kind"] == "tool.completed" for e in events)
+                continue
+            assert state["status"] == "succeeded" and state["untrusted"]
+            assert state["result"] == page["text"] and state["model_usage"]["requests"] == 0
+            assert c.get(route, headers=auth(reviewer)).status_code == 403
+            assert submit(key).json()["id"] == run
+            assert [e["data"]["approval_id"] for e in events if e["kind"] == "tool.completed"] == [
+                approval["id"]
+            ]
+            assert all("result" not in e["data"] for e in events if e["kind"] == "tool.completed")
+            assert events[-1]["data"]["result"] == page["text"]
+            assert store.events(OWNER, rid) == original and not fake.requests
+            assert store.install_policy(policy, 1) == 2
+            with pytest.raises(StorageError, match="policy_changed"):
+                store.get_run(OWNER, run)

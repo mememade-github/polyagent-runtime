@@ -74,6 +74,11 @@ class ExactDocument(Read):
     tool: Literal["read_document"]
 
 
+class ExactOutput(ws.ReadOutput):
+    tool: Literal["read_output"]
+    source_run: str = Field(pattern=r"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
+
+
 class ExactTool(mcp_client.Record):
     tool: Literal["mcp_request"]
     name: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,256}$")
@@ -93,7 +98,7 @@ class ExactTool(mcp_client.Record):
         }
 
 
-ExactResult = Annotated[ExactDocument | ExactTool, Field(discriminator="tool")]
+ExactResult = Annotated[ExactDocument | ExactOutput | ExactTool, Field(discriminator="tool")]
 
 
 class Limits(BaseModel):
@@ -742,6 +747,9 @@ def _completed(db, run, *, excluding=None):
 
 
 def _exact_reads(target, request, reads):
+    if isinstance(target, ExactOutput):
+        _require("mcp" not in request and not reads, "invalid_exact_result")
+        return []
     if isinstance(target, ExactDocument):
         required = [target.model_dump(exclude={"tool"})]
         _require("mcp" not in request and (not reads or reads == required), "invalid_exact_result")
@@ -766,6 +774,13 @@ def _exact_reads(target, request, reads):
 def _match_exact(request, call):
     target = request["exact_result"]
     _require(call["name"] == target["tool"], "exact_mismatch")
+    if call["name"] == "read_output":
+        _require(
+            call["args"] == {k: target[k] for k in ws.ReadOutput.model_fields}
+            and call["source"]["run_id"] == target["source_run"],
+            "exact_mismatch",
+        )
+        return
     if call["name"] == "read_document":
         _require(
             call["path"] == target["path"] and call["version"] == target["version"],
@@ -824,11 +839,17 @@ def _exact_value(db, run, request):
             and _document(db, call["path"])["version"] == call["version"],
             "memory_changed",
         )
-    value = (
-        mcp_calls.selected_text(result["data"], call["exact_result"]["field"])
-        if call["name"] == mcp_calls.NAME
-        else result["content"]
-    )
+    if call["name"] == "read_output":
+        page = _requested_page(db, run, request, call["args"])
+        _require(
+            page["source"] == call["source"] and all(result.get(k) == v for k, v in page.items()),
+            "conflict",
+        )
+        value = page["text"]
+    elif call["name"] == mcp_calls.NAME:
+        value = mcp_calls.selected_text(result["data"], call["exact_result"]["field"])
+    else:
+        value = result["content"]
     _require(isinstance(value, str), "exact_missing")
     _require(not ws.SECRET.search(value), "sensitive_content")
     return value
@@ -872,6 +893,32 @@ def _output_page(db, run, page):
         "offset": page.offset,
         "next": end if end < len(text) else None,
     }
+
+
+def _requested_page(db, run, request, args):
+    page = ws.ReadOutput(**args)
+    target = request.get("exact_result")
+    if not target:
+        return _output_page(db, run, page)
+    _require(target["tool"] == "read_output", "exact_mismatch")
+    # A follow-up can only quote the same recipient's terminal run in this session.
+    source = db.execute(
+        """SELECT r.* FROM runs r JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
+           WHERE r.id=%s AND r.session_id=%s AND r.tenant_id=%s AND r.user_id=%s
+             AND r.status IN ('succeeded','failed','cancelled') AND q.data->>'recipient'=%s""",
+        (
+            target["source_run"],
+            run["session_id"],
+            run["tenant_id"],
+            run["user_id"],
+            request["recipient"],
+        ),
+    ).fetchone()
+    _require(source, "not_found")
+    result = _output_page(db, source, page)
+    _require(len(result["text"]) == page.length, "range_unavailable")
+    result["source"]["run_id"] = source["id"]
+    return result
 
 
 def _previous(db, run, approval):
@@ -2464,9 +2511,10 @@ class Store:
                 mode == "agent"
                 and recipient
                 and max_tool_calls == 1
+                and workspace == isinstance(exact_result, ExactOutput)
+                and not (workspace and (opening or required_checks or allow_questions or browser))
                 and not (
-                    workspace
-                    or planning
+                    planning
                     or task
                     or channel
                     or procedure
@@ -4400,7 +4448,8 @@ class Store:
             and run["mode"] == "agent",
             "conflict",
         )
-        if _event(db, run, "run.queued").get("planning"):
+        request = _event(db, run, "run.queued")
+        if request.get("planning"):
             _require(call["name"] in OBSERVATIONS, "planning_only")
         tree = _snapshot(db, run["session_id"])
         args = call["args"]
@@ -4421,7 +4470,11 @@ class Store:
             )
             ws.validate(tree["files"])
             if name == "read_output":
-                bound["source"] = _output_page(db, run, ws.ReadOutput(**args))["source"]
+                bound["source"] = _requested_page(db, run, request, args)["source"]
+                if "exact_result" in request:
+                    bound.update(
+                        exact_result=request["exact_result"], recipient=request["recipient"]
+                    )
             elif name == "workspace_patch":
                 updated, diff = ws.preview(tree["files"], args["changes"])
                 bound.update(changes=diff, next_sha256=_digest(updated))
@@ -6434,7 +6487,7 @@ class Store:
             ).fetchone()
             _require(not started, "command_unresolved")
             _tool_authority(db, run, call, prior=approved)
-            _capacity(db, run)
+            _capacity(db, run, additional=int("exact_result" not in call))
             _require(not _expired(db, approved), "expired")
             raw = {key: call[key] for key in ("id", "name", "args", "policy")}
             bound, tree, updated = self._workspace_target(db, run, raw)
@@ -6472,7 +6525,9 @@ class Store:
                                 "conflict",
                             )
                     elif call["name"] == "read_output":
-                        result.update(_output_page(db, run, ws.ReadOutput(**call["args"])))
+                        result.update(
+                            _requested_page(db, run, _event(db, run, "run.queued"), call["args"])
+                        )
                     else:
                         result.update(ws.observe(tree, call["name"], call["args"]))
                     try:
