@@ -1249,11 +1249,11 @@ With `--profile traces` before `up` and `RUNTIME_TRACE=otlp` in the environment 
 
 ### Commission a disconnected host
 
-This trial covers a governed agent with document tools and local tracing. Use synthetic inputs. The runtime bundle supplies four Linux amd64 images. Provision the inference service independently. Workspaces, guest and browser images, approved checkers and their dependencies require separate qualification and are disabled here.
+Use synthetic inputs. The default bundle supplies four Linux amd64 images for a governed document agent with local tracing. The optional configuration adds a [disposable KVM executor](#disposable-kvm-executor). Provision inference and independent checkers separately.
 
 **Prepare on the build host**
 
-Use a clean reviewed checkout and a dedicated build daemon. Stage the pinned PostgreSQL and Jaeger images from `deploy/compose.yaml` and build the runtime and LiteLLM with the [stack instructions](#container-stack). Confirm their full local image IDs with `docker image inspect`. Verify the source revision, build inputs, terms, dependency lock and absence of credentials in the images. Allow no concurrent changes to the staging tags. Use Python 3.11 or later.
+Use a clean reviewed checkout and a dedicated build daemon. Stage the pinned PostgreSQL and Jaeger images from `deploy/compose.yaml` and build the runtime and LiteLLM with the [stack instructions](#container-stack). Confirm their full local image IDs with `docker image inspect`. Verify the source revision, build inputs, terms, dependency lock and absence of credentials in the images. Keep a persistent staging name for every image during export. If an image has no name, tag its reviewed ID with an unused local name before packing. Removing the temporary export tag could otherwise remove the source or conflict with a running container. Allow no concurrent changes to the staging tags. Use Python 3.11 or later.
 
 Prepare a JSON inventory outside Git with exactly these fields.
 
@@ -1268,6 +1268,15 @@ Prepare a JSON inventory outside Git with exactly these fields.
 python3 deploy/offline.py pack "$out" --runtime "$runtime_id" --proxy "$proxy_id" --inventory "$inventory"
 ```
 
+For an installation with workspaces, qualify the command launcher first. To include browsing, qualify the [browser image](#observe-local-pages) for both commands and page observations. Review its kernel, libraries, browser, wheels, package terms and the Linux amd64 Docker client for use inside the worker image. Record those decisions in the release terms. Supply the full local ID of that single image. Use this form of the pack command.
+
+```sh
+python3 deploy/offline.py pack "$out" --runtime "$runtime_id" --proxy "$proxy_id" \
+  --inventory "$inventory" --launcher "$launcher_id" --docker-cli /usr/bin/docker
+```
+
+Add `--browser` to require page observation. A browser image alone leaves browser tools off. The archive records the launcher source ID and the target configuration ID. Compare both with the reviewed export. The worker needs a Docker client compatible with its libraries and the target daemon. Preserve the client file's mode 0555 on executable, read-only media.
+
 Use an existing private output directory outside the checkout. The command prints the bundle location and manifest SHA-256. Review the manifest, image IDs, stack, pricing file fingerprint, license, proxy configuration and package lock. Authenticate the manifest fingerprint and importer independently of the transfer medium. Preserve the separate deployment records and artifacts. Inventory entries are declarations. Verify the actual files and terms at the inference host before use. The bundled pricing map cannot establish the provider's bill.
 
 **Install on the disconnected target**
@@ -1277,6 +1286,8 @@ Use a new Linux amd64 Docker Engine with the classic `overlay2` store, Compose a
 ```sh
 python3 deploy/offline.py install "$bundle" --sha256 "$approved_manifest_hash"
 ```
+
+Before using the workspace variant, check that the operator trusts the worker with full control of the disposable host. Even a read-only socket mount grants that authority. Do not use this variant on a shared daemon. Require x86-64 KVM and sufficient memory for the guest and services. Keep the API and guest free of daemon access. Verify that the daemon is local and uses the dedicated socket at `/var/run/docker.sock`. Set `COLD_KVM_GID` and `COLD_DOCKER_GID` in the private environment file below to the positive numeric groups with read and write access to `/dev/kvm` and that socket respectively. Do not grant world access. The device group applies to the launcher and the socket group to the worker.
 
 Stop on any failure. Discard a partially populated test host after collecting evidence. Generate new passwords, gateway key and API identities locally using the variables in the [stack table](#container-stack). Use separate submitter and reviewer IDs and keys. Keep the environment file outside the bundle with owner-only permissions. Use a clean environment. Leave the project name, networks, upstream, mode and tracing settings as supplied. The two internal bridges are `cold_app` and `cold_model`.
 
@@ -1302,7 +1313,17 @@ cold_stack up --no-build --pull never -d --wait
 cold_stack ps
 ```
 
-Check the worker after startup. From a trusted client inside the application network verify readiness and one approved read. Compare the approval ID, digest and call ID with the single `tool.completed` receipt for that read. Match its result to the approved document revision and content. Check the two model requests and the corresponding trace. Restart the API and worker under the same policy and repeat. Then remove the read grant in a new policy revision using the current version. Confirm that the next model request omits the tool and a proposed read cannot obtain an approval or receipt. Allow for batched trace delivery. If a query returns 404 with `No traces found`, retry the query for a bounded interval. Report missing spans if the interval expires. Verify all actual recipients and failed connection attempts separately. Internal bridges and a successful start alone cannot establish absence of attempted downloads. Keep the original registration and state volume for recovery. Do not reinstall the initial policy on restart.
+Check the worker after startup. Before each subsequent start, first run the independently trusted importer again in verification mode. It checks the transferred files, loaded image inventory and embedded proxy materials without loading or retagging images. Check the actual running configuration and mount sources independently. Resolve any change before admitting work.
+
+```sh
+python3 deploy/offline.py verify "$bundle" --sha256 "$approved_manifest_hash"
+```
+
+For workspaces, start the API and worker together using the command above. Compose waits for the worker's [guest probes](ARCHITECTURE.md#disconnected-startup) before starting a stopped API. On restart, first stop both services and use the same start command. Restarting only a worker leaves a running API open. The check records the startup result for that container lifetime. Monitor the worker loop and the job queue separately. Inspect the worker's exit status and logs. Keep the worker stopped if any check fails. Inspect the daemon for leftover launcher containers after an interrupted check. Restore the verified release, device permissions and host before restarting. Never retry an unresolved user dispatch to diagnose a startup failure.
+
+From a trusted client inside the application network verify readiness and one approved read. Compare the approval ID, digest and call ID with the single `tool.completed` receipt for that read. Match its result to the approved document revision and content. Check the two model requests and the corresponding trace. Restart the API and worker under the same policy and repeat. Then remove the read grant in a new policy revision using the current version. Confirm that the next model request omits the tool and a proposed read cannot obtain an approval or receipt. Allow for batched trace delivery. If a query returns 404 with `No traces found`, retry the query for a bounded interval. Report missing spans if the interval expires. Verify all actual recipients and failed connection attempts separately. Internal bridges and a successful start alone cannot establish absence of attempted downloads. Keep the original registration and state volume for recovery. Do not reinstall the initial policy on restart.
+
+For an enabled workspace, authorize `run_command` for a synthetic file and repeat the normal [command trial](#disposable-kvm-executor). If enabled, authorize `workspace_browser` separately for a [local page](#observe-local-pages). Compare each approved call and digest with the receipt and actual output. Check that no daemon socket, host file, key or external interface is visible to the guest. Repeat after restarting the services and after withdrawing the tool grant. On a default installation confirm that a workspace request fails and the command tool never reaches the model.
 
 ## Session workspaces
 

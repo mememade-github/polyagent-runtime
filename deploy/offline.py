@@ -5,6 +5,8 @@ import hashlib
 import json
 import re
 import secrets
+import shutil
+import stat
 import subprocess
 import tarfile
 from pathlib import Path
@@ -70,6 +72,49 @@ def material(image):
     ).splitlines()
 
 
+def bind(path, target):
+    return {
+        "type": "bind",
+        "source": path,
+        "target": target,
+        "read_only": True,
+        "bind": {"create_host_path": False},
+    }
+
+
+def configure_launcher(services, images, cli_hash, browser):
+    # Only the dedicated, trusted external worker may control this host.
+    for role in ("api", "worker"):
+        services[role]["environment"].update(
+            RUNTIME_KVM_IMAGE=images["launcher"]["id"],
+            RUNTIME_KVM_BROWSER="1" if browser else "0",
+        )
+    worker = services["worker"]
+    worker["environment"].update(
+        RUNTIME_KVM_GID="${COLD_KVM_GID:?Set the device group}",
+        RUNTIME_COLD_CLI=cli_hash,
+        RUNTIME_COLD_IMAGES="\n".join(
+            sorted(f"{item['tag']} {item['id']}" for item in images.values())
+        ),
+    )
+    worker["group_add"] = ["${COLD_DOCKER_GID:?Set the local socket group}"]
+    # Compose otherwise reports startup while the worker is still booting
+    # guests. A stopped container must lose the previous probe result.
+    worker["tmpfs"] = ["/run/commission:rw,nosuid,nodev,noexec,size=64k,mode=1777"]
+    worker["healthcheck"] = {
+        "test": ["CMD", "test", "-f", "/run/commission/checked"],
+        "interval": "2s",
+        "timeout": "5s",
+        "retries": 5,
+        "start_period": "120s",
+    }
+    services["api"]["depends_on"]["worker"] = {"condition": "service_healthy"}
+    worker["volumes"] = [
+        bind("./docker", "/usr/bin/docker"),
+        bind("/var/run/docker.sock", "/var/run/docker.sock"),
+    ]
+
+
 def pack(args):
     # No resolved service environment or connection credentials in the transfer.
     inventory = json.loads(args.inventory.read_text())
@@ -83,7 +128,12 @@ def pack(args):
         )
     ):
         raise ValueError("invalid deployment inventory")
-    for source in (args.runtime, args.proxy):
+    if bool(args.launcher) != bool(args.docker_cli) or (args.browser and not args.launcher):
+        raise ValueError("supply a launcher and Docker CLI together for workspace support")
+    sources = [args.runtime, args.proxy]
+    if args.launcher:
+        sources.append(args.launcher)
+    for source in sources:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", source):
             raise ValueError("use the reviewed full local image ID")
     spec = json.loads(
@@ -110,6 +160,13 @@ def pack(args):
         "runtime": args.runtime,
         "litellm": args.proxy,
     }
+    if args.launcher:
+        refs["launcher"] = args.launcher
+    # Removing the temporary export name must not remove the source image.
+    for ref in refs.values():
+        tags = json.loads(docker("image", "inspect", "--format", "{{json .RepoTags}}", ref))
+        if not tags or tags == ["<none>:<none>"]:
+            raise ValueError(f"assign a persistent staging tag before export: {ref}")
     out = args.directory / ("pr-off-" + secrets.token_hex(6))
     out.mkdir(mode=0o700)
     prices, config = material(args.proxy)
@@ -136,6 +193,16 @@ def pack(args):
             service["environment"].update(RUNTIME_MODE="agent", RUNTIME_TRACE="otlp")
             service["configs"] = [{"source": "guard", "target": "/offline_guard.py"}]
             service["entrypoint"] = ["python", "-I", "/offline_guard.py"]
+    files = ["stack.json", "uv.lock", "LICENSE", "litellm.yaml"]
+    if args.launcher:
+        # A containerd source ID can identify a manifest. The classic target
+        # addresses the configuration inside that manifest instead.
+        images["launcher"]["source"] = args.launcher
+        cli = out / "docker"
+        shutil.copyfile(args.docker_cli, cli)
+        cli.chmod(0o555)
+        files.append("docker")
+        configure_launcher(services, images, digest(cli), args.browser)
     (out / "stack.json").write_text(json.dumps(spec, indent=2) + "\n")
     for source in (HERE.parent / "uv.lock", HERE.parent / "LICENSE", HERE / "litellm.yaml"):
         (out / source.name).write_bytes(source.read_bytes())
@@ -143,7 +210,7 @@ def pack(args):
         "inventory": inventory,
         "images": images,
         "prices": prices,
-        "files": {n: digest(out / n) for n in ("stack.json", "uv.lock", "LICENSE", "litellm.yaml")},
+        "files": {n: digest(out / n) for n in files},
     }
     manifest = out / "manifest.json"
     manifest.write_text(json.dumps(record, indent=2) + "\n")
@@ -153,17 +220,21 @@ def pack(args):
 def install(args):
     root = args.directory
     manifest = root / "manifest.json"
-    if digest(manifest) != args.sha256:
+    if manifest.is_symlink() or not manifest.is_file() or digest(manifest) != args.sha256:
         raise ValueError("untrusted manifest")
     data = json.loads(manifest.read_text())
     files = data["files"]
     images = data["images"]
-    if set(images) != set(ROLES) or set(files) != {
+    roles = (*ROLES, "launcher") if "launcher" in images else ROLES
+    expected_files = {
         "stack.json",
         "uv.lock",
         "LICENSE",
         "litellm.yaml",
-    }:
+    }
+    if "launcher" in roles:
+        expected_files.add("docker")
+    if set(images) != set(roles) or set(files) != expected_files:
         raise ValueError("incomplete manifest")
     expected = {**files, **{name + ".tar": item["sha256"] for name, item in images.items()}}
     if {p.name for p in root.iterdir()} != {*expected, "manifest.json"}:
@@ -172,6 +243,11 @@ def install(args):
         path = root / name
         if path.is_symlink() or not path.is_file() or digest(path) != h:
             raise ValueError(f"invalid file {name}")
+    if "launcher" in roles and stat.S_IMODE((root / "docker").stat().st_mode) != 0o555:
+        raise ValueError("Docker CLI must have mode 0555")
+    if args.verify:
+        check_loaded(images, data["prices"], files["litellm.yaml"])
+        return
     # Exclusive access to a disposable daemon and read-only intake media.
     if docker("image", "ls", "-aq") or docker("ps", "-aq") or docker("volume", "ls", "-q"):
         raise ValueError("target is not empty")
@@ -183,8 +259,12 @@ def install(args):
         raise ValueError("unexpected networks")
     if docker("info", "--format", "{{.Driver}}") != "overlay2":
         raise ValueError("requires the classic overlay2 image store")
-    for role in ROLES:
+    for role in roles:
         docker("load", "--input", str(root / (role + ".tar")))
+    check_loaded(images, data["prices"], files["litellm.yaml"])
+
+
+def check_loaded(images, prices, config):
     actual = set(
         docker(
             "image", "ls", "--no-trunc", "-a", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"
@@ -192,7 +272,7 @@ def install(args):
     )
     if actual != {f"{item['tag']} {item['id']}" for item in images.values()}:
         raise ValueError("unexpected loaded images")
-    if material(images["litellm"]["id"]) != [data["prices"], files["litellm.yaml"]]:
+    if material(images["litellm"]["id"]) != [prices, config]:
         raise ValueError("proxy contents changed")
     print("Verified offline images and local pricing data")
 
@@ -205,11 +285,19 @@ def main():
     build.add_argument("--inventory", type=Path, required=True)
     build.add_argument("--runtime", required=True)
     build.add_argument("--proxy", required=True)
+    build.add_argument("--launcher", help="reviewed launcher image ID for a dedicated host")
+    build.add_argument(
+        "--docker-cli", type=Path, help="reviewed amd64 client for the trusted worker"
+    )
+    build.add_argument(
+        "--browser", action="store_true", help="require the browser extension on this launcher"
+    )
     build.set_defaults(run=pack)
-    load = commands.add_parser("install")
-    load.add_argument("directory", type=Path)
-    load.add_argument("--sha256", required=True)
-    load.set_defaults(run=install)
+    for action in ("install", "verify"):
+        load = commands.add_parser(action)
+        load.add_argument("directory", type=Path)
+        load.add_argument("--sha256", required=True)
+        load.set_defaults(run=install, verify=action == "verify")
     args = parser.parse_args()
     args.run(args)
 
