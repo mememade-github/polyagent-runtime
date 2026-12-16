@@ -138,9 +138,14 @@ class _RunGateway:
             kwargs["on_text"] = emit
         if version and definitions:
             kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
-        with span(
-            "chat", **{"gen_ai.operation.name": "chat", "runtime.attempts": ordinal}
-        ) as current:
+        attributes = {
+            "runtime.attempts": ordinal,
+            "gen_ai.provider.name": "litellm" if version else "openai_compatible",
+        }
+        if version:
+            # The exact request model on a governed route is the deployment ID.
+            attributes["gen_ai.request.model"] = destination["deployment"]
+        with span("chat", **attributes) as current:
             tokens = None
             detail = TokenDetail()
             try:
@@ -161,6 +166,17 @@ class _RunGateway:
                 current.set_attribute("runtime.usage_partial", tokens is None)
                 if tokens is not None:
                     current.set_attribute("runtime.total_tokens", tokens)
+                if not detail.invalid:
+                    if detail.prompt_tokens is not None:
+                        current.set_attribute("gen_ai.usage.input_tokens", detail.prompt_tokens)
+                    if detail.completion_tokens is not None:
+                        current.set_attribute(
+                            "gen_ai.usage.output_tokens", detail.completion_tokens
+                        )
+                    if detail.cached_tokens is not None:
+                        current.set_attribute(
+                            "gen_ai.usage.cache_read.input_tokens", detail.cached_tokens
+                        )
                 try:
                     self.store.settle(
                         self.run,
@@ -264,7 +280,11 @@ class Worker:
                 raise StorageError("destination_changed")
             with span(
                 "invoke_agent",
+                deferred=(RunPaused, mcp_tasks.Waiting),
                 **{
+                    "gen_ai.provider.name": "polyagent_runtime",
+                    "runtime.claim_seq": job["claim_seq"],
+                    **({"runtime.plan_id": job["plan_id"]} if job["plan_id"] else {}),
                     "gen_ai.conversation.id": job["session_id"],
                     "runtime.run_id": run,
                     "runtime.policy_version": job["policy_version"],

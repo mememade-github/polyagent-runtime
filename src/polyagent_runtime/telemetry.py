@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,24 +25,65 @@ from .gateway import _service_url
 _tracer = trace.NoOpTracer()
 _claim = ContextVar("runtime_claim", default=None)
 _log = logging.getLogger(__name__)
+_SCHEMA_URL = "https://opentelemetry.io/schemas/1.40.0"
 _REFERENCES = ("runtime.run_id", "gen_ai.conversation.id", "runtime.policy_version")
 _VALUES = {
     "runtime.mode": {"demo", "local", "agent"},
-    "gen_ai.operation.name": {"chat"},
+    "gen_ai.operation.name": {"invoke_agent", "execute_tool", "chat"},
+    "gen_ai.provider.name": {"polyagent_runtime", "litellm", "openai_compatible"},
+    "error.type": {
+        "GatewayError",
+        "Overload",
+        "StorageError",
+        "LimitExceeded",
+        "Unavailable",
+        "PollInterrupted",
+        "_OTHER",
+    },
     "gen_ai.tool.name": TOOLS,
 }
 
 
 def _safe(span):
-    if span.name not in ("invoke_agent", "execute_tool", "chat") or span.events or span.links:
+    if span.name not in (
+        "invoke_agent",
+        "execute_tool",
+        "chat",
+        "mcp.tasks.get",
+        "mcp.tasks.update",
+    ):
+        return False
+    if (
+        span.events
+        or span.links
+        or span.dropped_attributes
+        or span.dropped_events
+        or span.dropped_links
+    ):
+        return False
+    attrs = span.attributes
+    if "runtime.claim_seq" not in attrs or "runtime.generation" not in attrs:
+        return False
+    if not span.name.startswith("mcp.") and attrs.get("gen_ai.operation.name") != span.name:
         return False
     if span.status.description or span.context.trace_state:
         return False
     for name, value in span.attributes.items():
-        if name in _REFERENCES[:2] or name in ("gen_ai.tool.call.id", "runtime.approval_id"):
+        if name in _REFERENCES[:2] or name in (
+            "gen_ai.tool.call.id",
+            "runtime.approval_id",
+            "runtime.plan_id",
+        ):
             if str(UUID(value)) != value:
                 return False
+        elif name == "gen_ai.request.model":
+            if span.name != "chat" or not re.fullmatch(r"[0-9a-f]{64}", value):
+                return False
         elif name in (
+            "runtime.claim_seq",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
             "runtime.policy_version",
             "runtime.generation",
             "runtime.attempts",
@@ -49,7 +91,7 @@ def _safe(span):
         ):
             if type(value) is not int or value < 0:
                 return False
-        elif name == "runtime.usage_partial":
+        elif name in ("runtime.usage_partial", "runtime.deferred"):
             if type(value) is not bool:
                 return False
         elif name == "gen_ai.response.finish_reasons":
@@ -127,13 +169,13 @@ def configure_tracing(store=None) -> TracerProvider:
     provider = TracerProvider(resource=Resource({"service.name": "polyagent-runtime"}))
     if trace_mode in ("loopback", "otlp"):
         provider.add_span_processor(BatchSpanProcessor(_Collector(store, endpoint)))
-    _tracer = provider.get_tracer("polyagent_runtime")
+    _tracer = provider.get_tracer("polyagent_runtime", schema_url=_SCHEMA_URL)
     return provider
 
 
-def tool_span(approval):
+def tool_span(approval, operation="execute_tool"):
     return span(
-        "execute_tool",
+        operation,
         **{
             "gen_ai.tool.name": approval["call"]["name"],
             "gen_ai.tool.call.id": approval["call"]["id"],
@@ -143,24 +185,45 @@ def tool_span(approval):
 
 
 @contextmanager
-def span(operation: str, **fields):
+def span(operation: str, *, deferred=(), **fields):
     # Start a private trace for each claim. Nested SDK calls inherit its references.
+    if not operation.startswith("mcp."):
+        fields["gen_ai.operation.name"] = operation
     token = None
     if operation == "invoke_agent":
         token = _claim.set(
-            {k: fields[k] for k in (*_REFERENCES, "runtime.generation") if k in fields}
+            {
+                k: fields[k]
+                for k in (
+                    *_REFERENCES,
+                    "runtime.generation",
+                    "runtime.claim_seq",
+                    "runtime.plan_id",
+                )
+                if k in fields
+            }
         )
     try:
         with _tracer.start_as_current_span(
             operation,
             context=Context() if token else None,
+            kind=trace.SpanKind.CLIENT
+            if operation == "chat" or operation.startswith("mcp.")
+            else trace.SpanKind.INTERNAL,
             attributes={**fields, **(_claim.get() or {})},
             record_exception=False,
             set_status_on_exception=False,
         ) as current:
             try:
                 yield current
-            except Exception:
+            except deferred:
+                current.set_attribute("runtime.deferred", True)
+                raise
+            except Exception as exc:
+                category = type(exc).__name__
+                current.set_attribute(
+                    "error.type", category if category in _VALUES["error.type"] else "_OTHER"
+                )
                 current.set_status(trace.StatusCode.ERROR)
                 raise
     finally:

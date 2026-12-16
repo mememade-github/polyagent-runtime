@@ -3503,9 +3503,12 @@ class Store:
                     ).fetchone(),
                     "conflict",
                 )
-                self._append(db, run, "run.claimed", {"background": True})
+            claim["plan_id"] = run["plan_id"]
+            claim["claim_seq"] = self._append(
+                db, run, "run.claimed", {"background": True} if background else {}
+            )
+            if background:
                 return claim
-            self._append(db, run, "run.claimed", {})
             policy_tools = []
             if "workspace_guide" in request:
                 _, current = authorization.current(db)
@@ -4872,7 +4875,7 @@ class Store:
                 _capacity(db, run)
                 self._append(db, run, "tool.started", op)
 
-        with tool_span(approval):
+        with nullcontext() if task else tool_span(approval):
             if task:
                 with self._leased(run_id, generation, boundary=True) as (db, run):
                     _require(
@@ -4889,7 +4892,8 @@ class Store:
                     )
                 key = task["taskId"]
                 try:
-                    response = client.call("tasks/get", {"taskId": key}, key)
+                    with tool_span(approval, "mcp.tasks.get"):
+                        response = client.call("tasks/get", {"taskId": key}, key)
                 except mcp_client.PollInterrupted:
                     self._record_task(
                         run_id, generation, approval, op, task, task, interrupted=True
@@ -5055,15 +5059,16 @@ class Store:
             self._append(db, run, "mcp.sending", evidence)
         client.authorize = authorize_send
         try:
-            reply = client.call(
-                "tasks/update",
-                {
-                    "taskId": task["taskId"],
-                    "inputResponses": {prompt["key"]: payload["response"]},
-                },
-                task["taskId"],
-            )
-            _require(reply.keys() <= {"resultType", "_meta"}, "mcp_update_unresolved")
+            with tool_span(approval, "mcp.tasks.update"):
+                reply = client.call(
+                    "tasks/update",
+                    {
+                        "taskId": task["taskId"],
+                        "inputResponses": {prompt["key"]: payload["response"]},
+                    },
+                    task["taskId"],
+                )
+                _require(reply.keys() <= {"resultType", "_meta"}, "mcp_update_unresolved")
         except mcp_client.Unavailable:
             raise StorageError("mcp_update_unresolved") from None
         with self._leased(run_id, generation) as (db, run):

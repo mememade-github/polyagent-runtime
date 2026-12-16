@@ -13,9 +13,11 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceResponse,
 )
 from test_authorization import ANSWER, DOC, NOTE, OWNER, decide, instance, rules, submit  # noqa: F401
+from test_mcp import completed, connected, due, peer, queue_task  # noqa: F401
+from test_storage import Assignment, _draft
 from test_workspace import KEY, db, proposal, setup_run  # noqa: F401
 
-from polyagent_runtime import telemetry
+from polyagent_runtime import authorization, telemetry
 from polyagent_runtime.executor import Executor
 from polyagent_runtime.gateway import Gateway
 from polyagent_runtime.runner import Worker
@@ -72,6 +74,7 @@ def spans(collector):
         assert path == "/v1/traces"
         for resource in ExportTraceServiceRequest.FromString(body).resource_spans:
             for scope in resource.scope_spans:
+                assert scope.schema_url == "https://opentelemetry.io/schemas/1.40.0"
                 yield from scope.spans
 
 
@@ -137,6 +140,9 @@ def test_untrusted_fields_and_recipient_failure(instance, collector, caplog):  #
                 "runtime.run_id": run,
                 "gen_ai.conversation.id": session,
                 "runtime.policy_version": 1,
+                "runtime.generation": 1,
+                "runtime.claim_seq": 2,
+                "gen_ai.provider.name": "polyagent_runtime",
             },
         ) as current:
             current.set_attribute("runtime.error", "secret message")
@@ -242,3 +248,180 @@ def test_background_receipt_is_not_a_new_execution(db, collector, monkeypatch): 
         == completed["data"]["approval_id"]
     )
     assert all(b"test.py" not in body for _, body in collector.received)
+
+
+@pytest.mark.parametrize("connected", [True], indirect=True)
+def test_trace_counts_execution_separately_from_task_polls(connected, collector):  # noqa: F811
+    store, fake, worker, remote = connected
+    with store._transaction("worker") as conn:
+        version, policy = authorization.current(conn)
+    policy.collector = collector.endpoint
+    policy.classes["default"].delivery = ["trace"]
+    store.install_policy(policy, version)
+    with sending(store):
+        rid = queue_task(connected)
+        remote.updates = [{"status": "working"}, completed()]
+        for _ in range(2):
+            due(store, rid)
+            assert worker.once()
+    history = store.events(OWNER, rid)
+    [receipt] = [e for e in history if e["kind"] == "tool.completed"]
+    saved = list(spans(collector))
+    calls = [s for s in saved if s.name == "execute_tool"]
+    polls = [s for s in saved if s.name == "mcp.tasks.get"]
+    print(
+        "MCP received",
+        len(remote.writes),
+        "calls",
+        len(remote.polls),
+        "polls. Collector",
+        len(calls),
+        "calls",
+        len(polls),
+        "polls.",
+    )
+    assert len(calls) == 1
+    assert len(remote.writes) == 1
+    assert len(polls) == len(remote.polls) == 2
+    assert len([s for s in saved if s.name == "chat"]) == len(fake.requests) == 2
+    for item in calls + polls:
+        attrs = {a.key: a.value.string_value for a in item.attributes}
+        assert attrs["gen_ai.tool.call.id"] == receipt["data"]["call_id"]
+        assert attrs["runtime.approval_id"] == receipt["data"]["approval_id"]
+    assert all(s.status.code == 0 for s in saved)
+    for _, body in collector.received:
+        assert (
+            remote.secret.encode() not in body and b"server-id" not in body and b"teal" not in body
+        )
+
+
+def test_governed_model_and_denied_claim_reconcile_with_ledger(instance, collector):  # noqa: F811
+    store, fake, worker = instance
+    policy = rules(fake.url)
+    policy.collector = collector.endpoint
+    for cls in policy.classes.values():
+        cls.delivery = ["trace"]
+    store.install_policy(policy, 0)
+    fake.replies = [
+        text(
+            "output specimen",
+            usage={
+                "total_tokens": 17,
+                "prompt_tokens": 12,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
+        ),
+        (500, {"error": {"message": "model private failure"}}),
+    ]
+    with sending(store):
+        success = submit(store, "input specimen")
+        assert worker.once()
+        failed = submit(store, key="error")
+        assert worker.once()
+        denied = submit(store, "SENSITIVE", key="deny")
+        assert worker.once()
+    assert store.get_run(OWNER, success)["status"] == "succeeded"
+    assert store.get_run(OWNER, failed)["status"] == "failed"
+    assert store.get_run(OWNER, denied)["error"] == "policy_destination"
+    assert len(fake.requests) == 2
+    records = list(spans(collector))
+    assert len(records) == 5
+    for rid in [success, failed, denied]:
+        history = store.events(OWNER, rid)
+        [claim] = [e for e in history if e["kind"] == "run.claimed"]
+        group = [
+            s
+            for s in records
+            if any(a.key == "runtime.run_id" and a.value.string_value == rid for a in s.attributes)
+        ]
+        [root] = [s for s in group if s.name == "invoke_agent"]
+        assert root.kind == root.SPAN_KIND_INTERNAL
+        assert root.status.code == (0 if rid == success else 2)
+        for item in group:
+            attrs = {a.key: a.value for a in item.attributes}
+            assert attrs["runtime.generation"].int_value == claim["generation"]
+            assert attrs["runtime.claim_seq"].int_value == claim["seq"]
+            assert attrs["gen_ai.operation.name"].string_value == item.name
+            if item.status.code == 2:
+                assert attrs["error.type"].string_value in {"GatewayError", "StorageError"}
+                assert not item.status.message
+        attempts = store.get_run(OWNER, rid)["model_attempts"]
+        chats = [s for s in group if s.name == "chat"]
+        print(
+            "ledger and OTLP",
+            "success" if rid == success else "failed" if rid == failed else "denied",
+            claim["seq"],
+            len(attempts),
+            len(chats),
+        )
+        assert len(chats) == len(attempts) == int(rid != denied)
+        if rid == denied:
+            continue
+        [model] = chats
+        assert model.kind == model.SPAN_KIND_CLIENT and model.parent_span_id == root.span_id
+        assert model.status.code == root.status.code
+        a = {f.key: f.value for f in model.attributes}
+        assert a["runtime.attempts"].int_value == attempts[0]["attempt"]
+        [decision] = [e for e in history if e["seq"] == attempts[0]["policy_seq"]]
+        assert decision["kind"] == "policy.model"
+        assert a["gen_ai.provider.name"].string_value == "litellm"
+        assert (
+            a["gen_ai.request.model"].string_value
+            == decision["data"]["deployment"]
+            == fake.requests[0]["model"]
+        )
+        if rid == success:
+            for key, n in [
+                ("input_tokens", 12),
+                ("output_tokens", 5),
+                ("cache_read.input_tokens", 4),
+            ]:
+                assert a["gen_ai.usage." + key].int_value == n
+        else:
+            assert a["runtime.usage_partial"].bool_value
+            assert "gen_ai.usage.input_tokens" not in a
+    for _, body in collector.received:
+        for word in (
+            "model private failure",
+            "input specimen",
+            "output specimen",
+            "SENSITIVE",
+            "http://inference",
+            "local-agent",
+        ):
+            assert word.encode() not in body
+
+
+def test_plan_reference_across_approval(instance, collector):  # noqa: F811
+    store, fake, worker = instance
+    sid = store.create_session(OWNER)
+    plan = _draft(store, OWNER, sid)
+    run = store.enqueue(
+        OWNER,
+        sid,
+        "task",
+        "inspect",
+        "agent",
+        recipient="sender",
+        task=Assignment(**plan, id="first", criterion="Check note"),
+        required_reads=[{"path": DOC, "version": 1}],
+    )
+    with sending(store):
+        assert worker.once()
+        decide(store, run)
+        assert worker.once()
+    history = store.events(OWNER, run)
+    claims = {e["generation"]: e["seq"] for e in history if e["kind"] == "run.claimed"}
+    assert len(claims) == 2 and history[-1]["kind"] == "run.succeeded"
+    saved = list(spans(collector))
+    assert len(saved) == 5 and len(fake.requests) == 2
+    for record in saved:
+        tags = {a.key: a.value for a in record.attributes}
+        assert tags["runtime.plan_id"].string_value == plan["plan_id"]
+        assert tags["runtime.run_id"].string_value == run
+        assert claims[tags["runtime.generation"].int_value] == tags["runtime.claim_seq"].int_value
+        if record.name == "chat":
+            assert tags["gen_ai.provider.name"].string_value == "openai_compatible"
+            assert "gen_ai.request.model" not in tags
+    print("task across approval and two claims", claims, len(saved), "spans match the plan and run")
