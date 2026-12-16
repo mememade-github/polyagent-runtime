@@ -932,6 +932,50 @@ The sender attempts one packet on the first failure, with a 200 ms timeout per s
 
 The original failure still reaches the caller. There is no automatic resend, isolation monitor between inspections, or guarantee under saturation or disk loss. A killed or stalled process can fail silently. Monitor service heartbeats and host availability from outside this host. Apply data handling rules to any downstream notification.
 
+## Monthly costs
+
+Use the [cost reader](src/polyagent_runtime/costs.py) for one closed UTC month. Keep a matching [restored dump](#restoring-a-database-dump) isolated with no writers. Check that all workers used the attempt ledger throughout the period. Use the existing backup reader with full visibility of the four ledger tables. Never give that login to a service. The report includes installation-wide identifiers, usage and financial data. Use a private directory and keep the dump fingerprint, statement, output and supporting evidence together.
+
+Set `DATABASE_URL` privately for this copy. Save the following structure in `month.json`. All identifiers, dates, amounts and measurements here are synthetic. Supply the time the source was backed up in UTC, after the month and the last included records. The reader checks time consistency. Verify provenance and completeness separately.
+
+```json
+{
+  "month": "2025-04",
+  "backup_utc": "2025-05-03T00:00:00Z",
+  "prices": {
+    "quarter": "2025-Q2",
+    "currency": "USD",
+    "deployments": {
+      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+        "input_per_million": "2",
+        "cached_per_million": "0.5",
+        "output_per_million": "6"
+      },
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"pool": "internal"}
+    },
+    "gpu_hour": {"internal": "4"},
+    "slot_hour": {"executor": "2", "browser": "3"},
+    "observation_month": "3"
+  },
+  "meters": {"internal": {"busy_gpu_seconds": 900, "idle_gpu_seconds": 2700}},
+  "completed": null,
+  "invoice": null
+}
+```
+
+```bash
+umask 077
+python -m polyagent_runtime.costs month.json > report.json
+```
+
+- Recheck rates each calendar quarter. Keep one currency and one supported rate per resource for the whole month. Use nonnegative decimal strings with up to nine fractional places. Supply only deployments, pools and slot classes in scope. Include idle pools even if they served no calls. Use an empty map when none apply. Supply an explicit zero for a verified free resource. Omit an unknown rate or meter entry and use `null` for unknown observation cost.
+- Bind token rates to the authorized deployment digest. Use these only for an inclusive prompt with a cached subset and a single output rate. For a self-hosted deployment give the pool instead. Assign each physical GPU interval once. For shared pools document the portion attributable to this installation, including its share of idle time. Collect per-GPU seconds separately. Keep any throughput experiment for a target input and output length outside the sum.
+- Price a reserved executor or browser slot per hour under its recorded resource profile. Include idle time and cleanup in the slot rate calculation without duplicating the time already metered. Check host limits and the profile used for that period. The ledger measures occupancy. Obtain CPU consumption from host instrumentation.
+- For `completed`, supply the distinct run IDs of independently accepted work among successful standalone runs ending that month. Children, draft plans and demos are ineligible. Use `[]` for zero confirmed completions or `null` for an unknown count. Both leave the unit cost blank. Review the count and month crossings before comparing periods.
+- For `invoice`, supply a complete list of token charges for the same deployment scope, dispatch month and currency, such as `[{"run_id":"01234567-0123-4567-89ab-0123456789ab","ordinal":1,"amount":"0.00032"}]`. First establish the identity of each attempt independently. Use exact unrounded amounts with up to 15 fractional places. Keep `null` if no comparable statement exists.
+
+Exit 0 returns an estimate for the supplied scope. Exit 1 returns a report with issues and a known subtotal. Inspect unmatched events, attempt states, disputed amounts, pool records and slot releases. Exit 2 rejects invalid input or a failed read. Resolve discrepancies against the original receipts. For a late settlement use a later backup and recalculate the original dispatch month. Preserve both reports with their statement and rate fingerprints. The reader holds the month in memory. It cannot attest to a bill or discover omitted meters, rates outside this scheme or work outside the installation.
+
 ## Ledger metrics
 
 Use only on a trusted control host. This optional service reads across the installation. Keep the database login, collector passwords, time series, alerts and backups under operator control. Neither the API nor the worker needs access.
