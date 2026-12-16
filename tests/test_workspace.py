@@ -2405,6 +2405,52 @@ def test_browser_receipt_and_model_projection(db):
     assert store.workspace(owner, sid)["files"] == SITE
 
 
+def test_interaction_schema_follows_only_the_visible_observation():
+    from polyagent_runtime import harness
+
+    with FakeInference(KEY, replies=[text("inspect") for _ in range(6)]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+
+        def offered(status, reference, controls, enabled=True):
+            view = {**proposal("workspace_browser", BROWSE), "image": IMAGE}
+            job = {
+                "approved": view,
+                "mode": "agent",
+                "prompt": "inspect",
+                "workspace_image": IMAGE,
+                "browser": True,
+                "browser_interactions": enabled,
+                "max_tool_calls": 3,
+            }
+            command = {
+                "status": status,
+                "reference": view["id"] if reference else "older",
+                "observation": {"document": "page", "controls": controls},
+            }
+            content = json.dumps({"command": command})
+            harness.invoke(job, [], gateway, lambda _: {"content": content})
+            request = fake.requests[-1]
+            assert request["tool_choice"] == "auto"
+            options = {t["function"]["name"]: t["function"] for t in request["tools"]}
+            assert "workspace_browser" in options
+            action = options.get("workspace_interact")
+            if action:
+                assert action["strict"]
+                prop = action["parameters"]["properties"]["reference"]
+                assert prop["enum"] == [view["id"]]
+            return action
+
+        controls = [{"id": "city"}]
+        first = offered("observed", True, controls)
+        assert first
+        assert not offered("withheld", True, controls)
+        assert not offered("observed", True, [])
+        assert not offered("observed", False, controls)
+        assert not offered("observed", True, controls, enabled=False)
+        second = offered("observed", True, controls)
+        assert second and second != first
+
+
 def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
     image = os.getenv("RUNTIME_TEST_CONTROL_IMAGE")
     if not image:
@@ -2459,7 +2505,9 @@ def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
         assert worker.once()
         state = store.get_run(owner, run)
         assert state["status"] == "awaiting_approval", state.get("error")
-        assert "workspace_interact" in str(fake.requests[1]["tools"])
+        tools = {t["function"]["name"]: t["function"] for t in fake.requests[1]["tools"]}
+        schema = tools["workspace_interact"]["parameters"]["properties"]
+        assert schema["reference"]["enum"] == [view["call"]["id"]]
         observed = json.loads(fake.requests[1]["messages"][-1]["content"])["command"]
         assert observed["reference"] == action["reference"]
         approval = state["approval"]
@@ -2478,6 +2526,7 @@ def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
     assert store.get_run(owner, run)["status"] == "succeeded"
     outcome = json.loads(fake.requests[-1]["messages"][-1]["content"])["command"]
     assert "screen" not in outcome and "reference" not in outcome
+    assert "workspace_interact" not in str(fake.requests[-1]["tools"])
     assert outcome["observation"]["effect"] == "matched"
     assert "Chosen Seoul" in outcome["observation"]["aria"]
     assert store.workspace(owner, sid)["files"] == page

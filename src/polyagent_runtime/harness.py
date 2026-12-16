@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, get_args
 from uuid import uuid4
@@ -362,6 +363,28 @@ class SessionModel(BaseChatModel):
         call, result = self._read, messages[-1]
         if result.tool_call_id != call["id"] or not isinstance(result.content, str):
             raise GatewayError("approval_mismatch")
+        # Replay needs the approved SDK tool. Only the next model request can
+        # narrow the shared definition using the observation actually shown.
+        if call["name"] in ("workspace_browser", "workspace_interact"):
+            for index, item in enumerate(self._definitions):
+                if item["function"]["name"] != "workspace_interact":
+                    continue
+                command = json.loads(result.content).get("command", {})
+                observation = command.get("observation", {})
+                if (
+                    call["name"] == "workspace_browser"
+                    and command.get("status") == "observed"
+                    and command.get("reference") == call["id"]
+                    and observation.get("document")
+                    and observation.get("controls")
+                ):
+                    action = deepcopy(item)
+                    properties = action["function"]["parameters"]["properties"]
+                    properties["reference"]["enum"] = [call["id"]]
+                    self._definitions[index] = action
+                else:
+                    self._definitions.pop(index)
+                break
         # Reconstruct prior exchanges only on the wire. The SDK must never
         # dispatch a historical tool call as part of the current turn.
         wire = [
