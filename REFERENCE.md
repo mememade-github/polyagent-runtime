@@ -933,7 +933,7 @@ Use a separate trusted LiteLLM proxy for this optional text and tool route. Inst
 
 ### Configure the proxy
 
-The default Chat Completions route in `local` and `agent` uses a keyed LiteLLM proxy in front of the [inference service](https://github.com/mememade-github/polyagent-inference/tree/d944578a7465524eb61074b809f7feec0462e4d1). Start the inference service with a text profile such as `example-chat` and note its base URL, which ends in `/v1`. Its model listing must contain the profile name.
+The default Chat Completions route in `local` and `agent` uses a keyed LiteLLM proxy in front of the [inference service](https://github.com/mememade-github/polyagent-inference). Select a deployed profile with the required [tool contract](ARCHITECTURE.md#tool-generation-decision) for agent work. Use its served name and base URL ending in `/v1`.
 
 Run the proxy with the [proxy configuration](deploy/litellm.yaml) in a separate environment without database or user credentials. Review the proxy distribution and terms, including enterprise extras, before using it. The example has a single local destination.
 
@@ -960,7 +960,7 @@ export RUNTIME_MODEL=local-model
 uv run --locked polyagent-runtime serve
 ```
 
-In `local` mode, submit a plain question in `prompt`. This path never requests or executes tools. In `agent` mode the model may propose a read that waits for approval as in the [HTTP example](#http-example). With the pinned inference commit such a run fails with `strict_unsupported` ([tool generation](ARCHITECTURE.md#tool-generation-decision)).
+In `local` mode, submit a plain question in `prompt`. This path never requests or executes tools. In `agent` mode the model may propose a read that waits for approval as in the [HTTP example](#http-example).
 
 The API and model workers in `local` and `agent` modes need exactly one of `RUNTIME_GATEWAY_KEY` or `RUNTIME_GATEWAY_KEY_FILE` for the primary route. The latter must be an absolute path in a trusted directory. Mount the directory read-only in the runtime. Use a regular file with mode 0600 or 0640 readable by the runtime, up to 8192 bytes of printable ASCII without spaces, optionally ending with one LF. The gateway reads the file anew before each authenticated request. A missing or invalid file fails that request. The base URL must use `https`, or `http` with a loopback address or a single-label host name such as a Compose service. Once a policy exists, each service model probe requires a registered proxy URL, alias and wire protocol. Replacing a target can stop an old worker at startup and return 503 on readiness. At model worker startup and on each model readiness check the runtime first requests the model list without a key. Only a 401 response permits a second request with the key to check the alias. Other HTTP statuses fail with `gateway_unauthenticated`. A 401 cannot identify the server as LiteLLM. Configure a trusted endpoint and restrict access to it. The check does not run before each completion. The master key fits only a disposable trial ([limits](PROJECT.md#development-scope)).
 
@@ -1253,7 +1253,7 @@ docker compose -f deploy/compose.yaml --env-file "$env_file" ps
 | `RUNTIME_TRACE` | Optional, `off`. Set `otlp` with `--profile traces`. |
 | `INFERENCE_API_KEY` | Optional. The placeholder the proxy sends upstream. |
 
-The worker has no health check. It checks its roles and the gateway at startup and exits if either fails, which `--wait` does not catch, so confirm in `ps` that it is still running. Use the [HTTP example](#http-example) on the Docker host with the port above. The default `agent` mode against [inference d944578](ARCHITECTURE.md#tool-generation-decision) ends with `failed` and `strict_unsupported` after one request. Do not wait for approval. Set `RUNTIME_MODE=demo` before startup to exercise approval with a scripted read, or `local` for a text request. With a compatible `agent` service, inspect a proposed call only if the model actually makes one.
+The worker has no health check. It checks its roles and the gateway at startup and exits if either fails, which `--wait` does not catch, so confirm in `ps` that it is still running. Use the [HTTP example](#http-example) on the Docker host with the port above. In `agent` mode inspect the actual outcome. An answer without a tool may be valid. A proposal waits for review. On a [generation refusal](ARCHITECTURE.md#tool-generation-decision), qualify another compatible deployment before retrying.
 
 With `--profile traces` before `up` and `RUNTIME_TRACE=otlp` in the environment file, Jaeger joins the stack. It keeps spans in memory until the container stops, and its UI is not published. Query `http://jaeger:16686/api/v3/traces` with the [parameters above](#local-traces) from a container on the stack's `app` network. `docker compose -f deploy/compose.yaml --env-file "$env_file" down` stops the stack and keeps the database volume.
 
@@ -2487,7 +2487,7 @@ For the application run `uv run --locked --python 3.11 --group demo python scrip
 
 With both [KVM test variables](#disposable-kvm-executor) set, the suite also exercises session edits, failing and repaired Python tests, cancellation and receipt recovery on real guests with scripted model replies.
 
-For a live test, follow the [model gateway](#model-gateway). With the pinned inference service, check a `local` text answer and its usage event. In `agent`, expect one refusal with `strict_unsupported` and no approval or read. Use `demo` for a separate synthetic approval.
+For a live test, follow the [model gateway](#model-gateway). Check a `local` text answer and its usage separately from an `agent` [tool trial](#live-tool-trial). For an incompatible profile verify the [refusal](ARCHITECTURE.md#tool-generation-decision), absence of approval and absence of execution. `demo` exercises a scripted approval.
 
 #### Live tool trial
 
