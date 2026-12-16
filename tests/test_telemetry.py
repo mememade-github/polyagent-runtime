@@ -241,6 +241,15 @@ def test_background_receipt_is_not_a_new_execution(db, collector, monkeypatch): 
     assert attrs["gen_ai.conversation.id"].string_value == session
     assert attrs["runtime.policy_version"].int_value == 0
     assert attrs["runtime.generation"].int_value == started["generation"] == completed["generation"]
+    claims = {
+        e["generation"]: e["seq"]
+        for e in events
+        if e["kind"] == "run.claimed" and e["data"].get("background")
+    }
+    assert len(claims) == 2
+    assert attrs["runtime.claim_seq"].int_value == claims[started["generation"]]
+    assert "runtime.plan_id" not in attrs
+    print("two supervisor claims, tool span tied to first claim", claims[started["generation"]])
     assert attrs["gen_ai.tool.call.id"].string_value == call["id"] == completed["data"]["call_id"]
     assert (
         attrs["runtime.approval_id"].string_value

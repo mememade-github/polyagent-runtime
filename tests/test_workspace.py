@@ -2071,12 +2071,38 @@ def test_python_cells_approval_history_interrupt_and_recovery(db, force):
                     store.cancel(owner, run)
 
 
-def test_background_command_reclaims_committed_receipt_before_agent_continues(db):
+@pytest.mark.parametrize("planned", [False, True])
+def test_background_command_reclaims_committed_receipt_before_agent_continues(db, planned):
+    from test_storage import _draft
+
+    from polyagent_runtime.planning import Assignment
+    from polyagent_runtime.workspace import Check
+
     if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
         pytest.skip("Requires KVM")
     store, owner, sid = db
-    run, generation = setup_run(db, {"test.py": "print(121)"})
-    call = proposal("run_command", {"argv": ["python", "test.py"]})
+    files = {"test.py": "print(121)"}
+    command = ["python", "test.py"]
+    expected_plan = None
+    if planned:
+        store.put_workspace(owner, sid, files, 0)
+        plan = _draft(store, owner, sid, workspace=True)
+        expected_plan = plan["plan_id"]
+        run = store.enqueue(
+            owner,
+            sid,
+            "task",
+            "inspect",
+            "agent",
+            workspace=True,
+            recipient="owner",
+            task=Assignment(**plan, id="first", criterion="Check note"),
+            required_checks=[Check(argv=command, expected_stdout="121\n")],
+        )
+        generation = store.claim("first", 60, "agent")["generation"]
+    else:
+        run, generation = setup_run(db, files)
+    call = proposal("run_command", {"argv": command})
     store.request_approval(run, generation, call, 60)
     approval = store.get_run(owner, run)["approval"]
     executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
@@ -2097,7 +2123,16 @@ def test_background_command_reclaims_committed_receipt_before_agent_continues(db
         "approved",
         "policy_version",
         "mode",
+        "claim_seq",
+        "plan_id",
     }
+    claim = store.events(owner, run)[-1]
+    assert claim["kind"] == "run.claimed" and claim["data"] == {"background": True}
+    assert supervisor["id"] == run and supervisor["session_id"] == sid
+    assert supervisor["plan_id"] == expected_plan and supervisor["claim_seq"] == claim["seq"]
+    assert supervisor["generation"] == claim["generation"]
+    assert supervisor["approved"] == approval["call"]
+    print("matched background claim", claim["seq"], "with plan", planned)
     with pytest.raises(StorageError, match="conflict"):
         store.return_command(run, supervisor["generation"])
     assert store.claim("other", 60, "agent", background=True) is None
