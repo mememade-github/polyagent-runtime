@@ -1035,6 +1035,44 @@ python -m polyagent_runtime.costs month.json > report.json
 
 Exit 0 returns an estimate for the supplied scope. Exit 1 returns a report with issues and a known subtotal. Inspect unmatched events, attempt states, disputed amounts, pool records and slot releases. Exit 2 rejects invalid input or a failed read. Resolve discrepancies against the original receipts. For a late settlement use a later backup and recalculate the original dispatch month. Preserve both reports with their statement and rate fingerprints. The reader holds the month in memory. It cannot attest to a bill or discover omitted meters, rates outside this scheme or work outside the installation.
 
+## Operation availability
+
+Run the [probe](src/polyagent_runtime/availability.py) from each client network against the trusted loopback API or a protected local forward to it. Use a separate synthetic tenant and private files. A submission consumes budget and can trigger inference. Use the approved test deployment. Keep the reviewer, submitter and artifact viewer credentials separate. Supply just the required bearer token as `RUNTIME_PROBE_TOKEN` in the invoking process. Readiness needs none.
+
+Prepare a UTF-8 JSON case. Give each observation a fresh random 32-character lowercase hex `sample`. Use opaque `network` and `subject` labels of up to 48 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter. Keep one synchronized clock, route, mode, account and test purpose per series. The labels come from the operator. Keep wrong-token tests, revoked grants and other expected failures in separate series.
+
+```json
+{"network":"inside","subject":"probe-a","sample":"014fb8ce25b74f90bfb732600db901a7","operation":"ready","mode":"agent"}
+```
+
+Retain the first three fields. Choose one operation and only its fields. Use canonical lowercase UUIDs and lowercase hex SHA-256 digests.
+
+| Operation | Additional fields | Confirmation |
+|---|---|---|
+| `ready` | `mode` | 200, ready in the expected mode |
+| `submit` | `mode` | 202 with run and session IDs |
+| `result` | `run_id`, `sha256` | 200, same run, succeeded, matching digest of the exact UTF-8 answer |
+| `approval` | `approval_id`, `digest`, boolean `approve` | 204 for a single reviewed decision |
+| `artifact` | `artifact_id`, 32-character hex `grant_id`, `sha256` | 200 with matching digest header and file bytes |
+
+Use a known completed run for result checks and an active grant for a small test file. On the reviewer station, inspect the exact pending call, arguments and possible effects before preparing a single-use approval case. Never feed generated cases to a reviewer credential. The probe sends the specified decision once. Verify the stored decision, subsequent execution and actual effect independently.
+
+```bash
+umask 077
+python -m polyagent_runtime.availability sample case.json --port 8787 >> observations.jsonl
+python -m polyagent_runtime.availability summarize observations.jsonl --max-gap 60
+```
+
+Schedule each operation independently. Exit 0 confirms the response. Exit 1 records an unexpected HTTP status, a mismatch or an unconfirmed exchange. A configuration or record error exits 2. Inspect missing samples separately. The client requests identity encoding, reads at most 1 MiB of expected content, sets an eight-second I/O timeout and a ten-second request deadline, and skips redirects and retries. A failed exchange may have committed. Check the ledger before any further write.
+
+For submission, retain the case privately. The key is `probe-` followed by `sample`. The agent-mode request is below. For other modes replace only `mode`. To recover the IDs use the [same-key procedure](#submit-once-from-the-cli-or-api) with exactly this body and the original identity. A replay can start work if the first submission never arrived. Keep recovery separate from sampling.
+
+```json
+{"mode":"agent","request":{"prompt":"Return only the word ready.","limits":{"requests":1,"tokens":8192,"seconds":60}}}
+```
+
+Each row records the wall-clock finish time and monotonic duration in nanoseconds. Grouped by network, subject and operation, the confirmed fraction counts observed responses against all attempts in the log. Estimate unavailable time from each non-confirmation until the next observation. An interval longer than `--max-gap` seconds goes entirely to unobserved time. There is no estimate before the first or after the last sample. A single failure can therefore have zero estimated duration. Check the last outcome, sample counts and clock continuity. Keep the log private. Monitor unfinished work and missing receipts separately with the [hourly reader](#hourly-latency).
+
 ## Hourly latency
 
 Use the [hourly reader](src/polyagent_runtime/latency.py) on an isolated [restored dump](#restoring-a-database-dump) with no writers. Record the source snapshot time in UTC when taking the backup. Check coverage against the source, including the time of the last replicated transaction if a standby supplied it. The reader needs full visibility of `runs`, `events`, `approvals`, `occurrences`, `model_attempts` and `delivery_receipts`. Use the backup reader only on that copy. The command scans the full history. Keep memory available for the largest group and the grouped report.
