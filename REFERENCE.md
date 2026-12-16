@@ -1035,6 +1035,27 @@ python -m polyagent_runtime.costs month.json > report.json
 
 Exit 0 returns an estimate for the supplied scope. Exit 1 returns a report with issues and a known subtotal. Inspect unmatched events, attempt states, disputed amounts, pool records and slot releases. Exit 2 rejects invalid input or a failed read. Resolve discrepancies against the original receipts. For a late settlement use a later backup and recalculate the original dispatch month. Preserve both reports with their statement and rate fingerprints. The reader holds the month in memory. It cannot attest to a bill or discover omitted meters, rates outside this scheme or work outside the installation.
 
+## Hourly latency
+
+Use the [hourly reader](src/polyagent_runtime/latency.py) on an isolated [restored dump](#restoring-a-database-dump) with no writers. Record the source snapshot time in UTC when taking the backup. Check coverage against the source, including the time of the last replicated transaction if a standby supplied it. The reader needs full visibility of `runs`, `events`, `approvals`, `occurrences`, `model_attempts` and `delivery_receipts`. Use the backup reader only on that copy. The command scans the full history. Keep memory available for the largest group and the grouped report.
+
+Supply the restored `DATABASE_URL` and a private `RUNTIME_REPORT_KEY` of 32 random bytes encoded as 64 lowercase hexadecimal digits. Keep the key in the operator's secret store. Reuse it only across reports that should be linkable. The owner field is an HMAC over tenant and user. Even a pseudonym can identify activity on a small installation. Keep the report private, away from Prometheus and shared traces.
+
+```bash
+umask 077
+python -m polyagent_runtime.latency 2025-05-01T12:30:00+00:00 > hourly.json
+```
+
+Check the exit status before consuming the file. Investigate a filtered reader, inconsistent event times, missing records or a wrong backup point on failure. A clean read cannot detect an entirely missing run. Compare `snapshot_age_seconds` with the incident window. It measures the interval between the supplied backup time and the read on the restored database. Verify replication lag separately.
+
+- `arrivals` groups each run by its UTC creation hour, owner, mode, source and workspace flag. Each child counts once. Scheduled admissions are separate from other channel messages and direct requests. Match the sum of the status counts to `accepted`. An approval can require another claim. Additional claims and dispatches alone cannot establish retries. `limits` and `overloads` count recorded events.
+- `departures` places each success, failure or cancellation in the hour of its terminal event, even if the submission came earlier. Absent groups have no records in the copy. An hour without completions can include open work.
+- Each duration in milliseconds gives the observation count, linearly interpolated p50, p95 and p99 and the maximum. A count of zero has no latency estimate. Compare like workloads and sample sizes. Interpret small groups using individual times and maxima.
+- Measure `first_claim_ms`, `first_review_ms` (approval or input request), `first_partial_ms`, `first_output_ms` and `terminal_ms` from run creation. First output uses a recorded partial or, when absent, a successful nonempty answer. An early partial can precede failure or be withheld from a viewer. Measure actual client display separately. `due_to_admission_ms` starts at a scheduled slot's due time.
+- Inspect `open_age_ms` and its unclaimed subset at backup time. `receipt_ms` runs from the terminal event to the recorded acknowledgement. `unconfirmed_age_ms` covers addressed terminal runs still missing it. `unaddressed` counts runs with no destination.
+
+For a burst trial on a dedicated installation, send the same scheduled and interactive tasks both spaced out and together. Keep a separate client record of arrivals, refusals, retries with the same key, approvals and successful reads. Compare missed slots with signed history. Check that an existing decision can finish and reconcile each effect and delivery before and after recovery. Pre-admission refusals, client outages, pending slots and actual display delays require evidence outside this report.
+
 ## Ledger metrics
 
 Use only on a trusted control host. This optional service reads across the installation. Keep the database login, collector passwords, time series, alerts and backups under operator control. Neither the API nor the worker needs access.
