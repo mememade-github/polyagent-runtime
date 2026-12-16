@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .executor import ExecutionError, payload
 
 POLICY = "offline-kvm-v1"
+INLINE_OUTPUT_LIMIT = 1024
 PROTECTED = {
     "agents.md",
     "claude.md",
@@ -650,14 +651,14 @@ def _search(tree, query):
                 }
 
 
-def output_files(command, step):
+def output_files(command, step, *, include_inline=False):
     """The immutable receipt is the backing store for each virtual file."""
     if command.get("output_withheld"):
         return {}
     files = {}
     for stream in ("stdout", "stderr"):
         text = command.get(stream)
-        if isinstance(text, str) and len(text) > 1024:
+        if isinstance(text, str) and text and (include_inline or len(text) > INLINE_OUTPUT_LIMIT):
             files[stream] = {
                 "step": step,
                 "stream": stream,
@@ -675,7 +676,7 @@ def content(result):
         command = dict(result["command"])
         for key in ("stdout", "stderr"):
             text = command.get(key, "")
-            if len(text) > 1024:
+            if len(text) > INLINE_OUTPUT_LIMIT:
                 marker = "..."
                 if key in result.get("output_files", {}):
                     marker = (

@@ -864,18 +864,24 @@ def _exact_events(db, run, request, rows):
             row["data"].pop("result", None)
 
 
-def _output_page(db, run, page):
+def _output_page(db, run, page, *, include_inline=False):
     chain = _completed(db, run)
     _require(page.step <= len(chain), "not_found")
     source, receipt, seq = chain[page.step - 1]
     result = receipt["result"]
-    ref = result.get("output_files", {}).get(page.stream)
-    _require(source["name"] == "run_command" and ref and receipt["step"] == page.step, "not_found")
+    _require(source["name"] == "run_command" and receipt["step"] == page.step, "not_found")
     command = result["command"]
+    recorded = result.get("output_files", {}).get(page.stream)
+    ref = ws.output_files(command, page.step, include_inline=include_inline).get(page.stream)
+    _require(ref, "not_found")
+    # Only a separate exact delivery can select inline text. It has no file
+    # entry in the original receipt. A missing paged reference is never inline.
     _require(
         command.get("image") == source["image"]
         and command.get("input_sha256") == source["input_sha256"]
-        and ws.output_files(command, page.step).get(page.stream) == ref,
+        and (
+            recorded == ref if recorded is not None else ref["characters"] <= ws.INLINE_OUTPUT_LIMIT
+        ),
         "conflict",
     )
     text = command[page.stream]
@@ -915,7 +921,7 @@ def _requested_page(db, run, request, args):
         ),
     ).fetchone()
     _require(source, "not_found")
-    result = _output_page(db, source, page)
+    result = _output_page(db, source, page, include_inline=True)
     _require(len(result["text"]) == page.length, "range_unavailable")
     result["source"]["run_id"] = source["id"]
     return result

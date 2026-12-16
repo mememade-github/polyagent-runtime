@@ -794,7 +794,7 @@ To quote an existing [command output](#read-a-captured-command-stream), send a f
 {"prompt":"Quote the nine captured characters.","workspace":true,"exact_result":{"tool":"read_output","source_run":"c0ec6807-d4d9-498d-81d7-335111ef4afb","step":2,"stream":"stdout","offset":1200,"length":9}}
 ```
 
-The earlier command must have a paged capture. Review its run ID, call ID, binding, stream hash and range. An incomplete range fails. This new read neither reruns the command nor asks the model to rewrite the text. It cannot recover an omitted command. The original output endpoint retains its own access rules.
+The earlier command must have a nonempty, visible capture. For a short stream review the text in the original command receipt. Longer streams have a separate page endpoint. Review the run ID, call ID, binding, stream hash and range. An incomplete range fails. This new read neither reruns the command nor asks the model to rewrite the text. It cannot recover an omitted command. The original output endpoint retains its own access rules.
 
 Use one tool call and no partial output, device, plan, memory search or continuity request. For a document, omit `required_reads` or repeat that single reference. For MCP, keep any required input and sampling approvals. Inspect the operation, selection and recipient before granting. To change one, submit a new request with a new key. After success read `result` as the requester and acknowledge the terminal event as usual. A changed policy or superseded document can prevent repeat delivery.
 

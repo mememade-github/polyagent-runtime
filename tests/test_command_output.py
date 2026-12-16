@@ -1,4 +1,4 @@
-"""Reopen a long captured stream without replaying the original effect."""
+"""Reopen a captured stream without replaying the original effect."""
 
 import json
 import os
@@ -36,6 +36,10 @@ def test_preview_indexes_the_capture_without_changing_the_receipt():
     assert not command["stderr_truncated"] and command["stderr"] == long
     assert files["stderr"]["sha256"] == sha256(long.encode()).hexdigest()
     assert "read_output" not in workspace.content({"command": command})
+    assert "stdout" not in files
+    assert workspace.output_files(command, 2, include_inline=True)["stdout"]["characters"] == 1024
+    assert not workspace.output_files(dict(command, output_withheld=True), 2, include_inline=True)
+    assert not workspace.output_files({"stdout": ""}, 2, include_inline=True)
 
 
 @pytest.mark.parametrize("approve", [True, False])
@@ -141,7 +145,7 @@ def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F
         )
 
 
-def captured_command(context):
+def captured_command(context, *, stderr="short"):
     initial, fake, worker = context
     store = Store(initial.dsn, workspace_image=IMAGE)
     ruleset = rules(fake.url)
@@ -174,7 +178,7 @@ def captured_command(context):
                 "code": 0,
                 "stdout": "y" * 1200 + "  가🔎\r\nZ\t " + "z" * 91,
                 "stdout_truncated": False,
-                "stderr": "short",
+                "stderr": stderr,
                 "stderr_truncated": False,
                 "image": IMAGE,
                 "input_sha256": job["approved"]["input_sha256"],
@@ -207,7 +211,8 @@ def test_output_pages_follow_current_policy(instance):  # noqa: F811
         assert len([e for e in store.events(OWNER, run) if e["kind"] == "tool.completed"]) == 1
 
 
-def test_deliver_only_the_approved_range_from_a_previous_run(instance):  # noqa: F811
+@pytest.mark.parametrize("inline", [False, True])
+def test_deliver_only_the_approved_range_from_a_previous_run(instance, inline):  # noqa: F811
     store, fake, worker, policy, sid, rid, job, executor = captured_command(instance)
     store.finish(rid, job["generation"], "unrelated model answer", None)
     original = store.events(OWNER, rid)
@@ -217,9 +222,9 @@ def test_deliver_only_the_approved_range_from_a_previous_run(instance):  # noqa:
         "tool": "read_output",
         "source_run": rid,
         "step": 1,
-        "stream": "stdout",
-        "offset": 1200,
-        "length": 9,
+        "stream": "stderr" if inline else "stdout",
+        "offset": 1 if inline else 1200,
+        "length": 3 if inline else 9,
     }
     payload = {
         "prompt": "quote",
@@ -262,7 +267,7 @@ def test_deliver_only_the_approved_range_from_a_previous_run(instance):  # noqa:
         for key, path, selection, error in (
             ("wrong", f"/sessions/{other}/runs", target, "not_found"),
             ("short", url, dict(target, offset=1299), "range_unavailable"),
-            ("stream", url, dict(target, stream="stderr"), "not_found"),
+            ("step", url, dict(target, step=2), "not_found"),
         ):
             run = (
                 submit(key, dict(payload, exact_result=selection), path)
@@ -279,9 +284,19 @@ def test_deliver_only_the_approved_range_from_a_previous_run(instance):  # noqa:
             work()
             approval = c.get(route).raise_for_status().json()["approval"]
             call = approval["call"]
-            assert call["source"] == dict(page["source"], run_id=rid)
+            if inline:
+                assert c.get(f"/runs/{rid}/outputs/1/stderr").status_code == 404
+                assert call["source"] == dict(
+                    page["source"],
+                    run_id=rid,
+                    stream="stderr",
+                    characters=5,
+                    sha256=sha256(b"short").hexdigest(),
+                )
+            else:
+                assert call["source"] == dict(page["source"], run_id=rid)
             assert call["exact_result"] == target and call["recipient"] == "sender"
-            assert call["args"] == {"step": 1, "stream": "stdout", "offset": 1200, "length": 9}
+            assert call["args"] == {k: target[k] for k in ("step", "stream", "offset", "length")}
             decision = "/approvals/" + approval["id"] + "/decision"
             vote = {"approve": approve, "digest": approval["digest"]}
             assert c.post(decision, json=vote).status_code == 403
@@ -296,15 +311,48 @@ def test_deliver_only_the_approved_range_from_a_previous_run(instance):  # noqa:
                 assert not any(e["kind"] == "tool.completed" for e in events)
                 continue
             assert state["status"] == "succeeded" and state["untrusted"]
-            assert state["result"] == page["text"] and state["model_usage"]["requests"] == 0
+            expected = "hor" if inline else page["text"]
+            assert state["result"] == expected and state["model_usage"]["requests"] == 0
             assert c.get(route, headers=auth(reviewer)).status_code == 403
             assert submit(key).json()["id"] == run
             assert [e["data"]["approval_id"] for e in events if e["kind"] == "tool.completed"] == [
                 approval["id"]
             ]
             assert all("result" not in e["data"] for e in events if e["kind"] == "tool.completed")
-            assert events[-1]["data"]["result"] == page["text"]
+            assert events[-1]["data"]["result"] == expected
             assert store.events(OWNER, rid) == original and not fake.requests
             assert store.install_policy(policy, 1) == 2
             with pytest.raises(StorageError, match="policy_changed"):
                 store.get_run(OWNER, run)
+
+
+@pytest.mark.parametrize("stderr", ["", "password=test-marker"])
+def test_no_exact_delivery_from_empty_or_withheld_output(instance, stderr):  # noqa: F811
+    store, fake, worker, _, sid, rid, job, executor = captured_command(instance, stderr=stderr)
+    store.finish(rid, job["generation"], "done", None)
+    sender = person(*OWNER, id="sender")
+    selection = {
+        "tool": "read_output",
+        "source_run": rid,
+        "step": 1,
+        "stream": "stderr",
+        "offset": 0,
+        "length": 1,
+    }
+    with TestClient(
+        create_app(store, [sender], worker.gateway, mode="agent", embedded_worker=False),
+        headers=auth(sender),
+    ) as c:
+        run = (
+            c.post(
+                f"/sessions/{sid}/runs",
+                json={"prompt": "quote", "workspace": True, "exact_result": selection},
+                headers={"Idempotency-Key": "missing"},
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+        assert Worker(store, worker.gateway, "agent", executor=executor).once()
+        state = c.get("/runs/" + run).raise_for_status().json()
+        assert state["status"] == "failed" and state["error"] == "not_found"
+        assert not state["approval"] and not state["result"] and not fake.requests
