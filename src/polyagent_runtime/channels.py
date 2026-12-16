@@ -361,17 +361,25 @@ def _calendar(store, owner, actor, source, envelope=None):
                     "policy": row["policy_version"],
                     "operation": _digest(row["envelope"]),
                 }
-                run = _admit(
-                    store,
-                    owner,
-                    actor,
-                    source,
-                    plan,
-                    key,
-                    db=db,
-                    labels=tuple(labels),
-                    schedule=details,
-                )["id"]
+                try:
+                    with db.transaction():
+                        run = _admit(
+                            store,
+                            owner,
+                            actor,
+                            source,
+                            plan,
+                            key,
+                            db=db,
+                            labels=tuple(labels),
+                            schedule=details,
+                        )["id"]
+                except StorageError as exc:
+                    if str(exc) != "queue_full" or isinstance(action, Resolve):
+                        raise
+                    # Keep earlier slots and leave this occurrence pending.
+                    processed.append({**info, "decision": "full"})
+                    break
             db.execute(
                 """INSERT INTO occurrences(tenant_id,user_id,actor,revision,slot,due,decision,run_id)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -388,7 +396,7 @@ def tick(store):
     with store._transaction("api") as db:
         _, rules = authorization.current(db)
     _require(rules, "policy_access")
-    counts = {"errors": 0, "held": 0, "skipped": 0, "queued": 0, "expired": 0}
+    counts = {"full": 0, "errors": 0, "held": 0, "skipped": 0, "queued": 0, "expired": 0}
     for subject in rules.subjects:
         if not subject.channel or not subject.channel.service:
             continue

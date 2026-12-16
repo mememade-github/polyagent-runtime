@@ -282,3 +282,32 @@ def test_reserved_message_prefix_and_expired_receipt_retry(service):
             device.send(client, event.model_copy(update={"message": "different"})).status_code
             == 410
         )
+
+
+def test_due_batch_can_fill_the_last_place(service, monkeypatch):
+    import psycopg
+
+    start, _, device, _, _, store, _, _ = service
+    with psycopg.connect(store.dsn) as db:
+        db.execute("""INSERT INTO polyagent.admission_limits(per_tenant,agent,local_runs,demo)
+                     VALUES(1,1,1,1)""")
+    monkeypatch.setattr(channels, "_now", lambda db: START + 3600 + 30)
+    with TestClient(start()) as client:
+        device.send(client, plan(missed="catch_up", files={"note.txt": "test"})).raise_for_status()
+        history = History(kind="history", revision=1)
+        report = tick(store)
+        assert report["queued"] == report["full"] == 1 and report["errors"] == 0
+        assert tick(store)["full"] == 1
+        assert [item["decision"] for item in device.send(client, history).json()] == ["queued"] + [
+            "pending"
+        ] * 3
+        with store._transaction("api", OWNER) as db:
+            for table in ("runs", "sessions", "workspace_revisions", "occurrences"):
+                assert db.execute("SELECT count(*) FROM " + table).fetchone()["count"] == 1
+            rid = db.execute("SELECT id FROM runs").fetchone()["id"]
+        store.cancel(OWNER, rid)
+        assert tick(store)["queued"] == 1
+        assert not any(tick(store).values())
+        assert [item["decision"] for item in device.send(client, history).json()] == [
+            "queued"
+        ] * 2 + ["pending"] * 2

@@ -295,6 +295,10 @@ def main():
                 trust_env=False,
                 timeout=20,
             )
+            if response.status_code == 429:
+                raise SystemExit(
+                    "Submission returned HTTP 429. Wait at least one second and retry with the same key and content."
+                )
             if response.status_code != 202:
                 raise SystemExit(
                     f"Submission returned HTTP {response.status_code}. Check the original request before retrying."

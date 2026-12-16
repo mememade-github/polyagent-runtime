@@ -955,6 +955,78 @@ GRANT SELECT ON memory_decisions TO polyagent_api,polyagent_worker;
 GRANT INSERT ON memory_decisions TO polyagent_approver;
 GRANT SELECT(path, version, tenant_id, user_id, handling, retired) ON memories TO polyagent_approver;
 
+-- Empty until the operator sets limits. The queue worker already sees all
+-- run headers. Only its trigger can count across owners on an API insert.
+CREATE TABLE IF NOT EXISTS admission_limits (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    per_tenant integer NOT NULL CHECK (per_tenant>=0),
+    agent integer NOT NULL CHECK (agent>=0),
+    local_runs integer NOT NULL CHECK (local_runs>=0),
+    demo integer NOT NULL CHECK (demo>=0)
+);
+CREATE INDEX IF NOT EXISTS pending_tenant ON runs(tenant_id)
+    WHERE status IN ('queued','running','awaiting_approval');
+CREATE INDEX IF NOT EXISTS pending_mode ON runs(mode)
+    WHERE status IN ('queued','running','awaiting_approval');
+GRANT SELECT ON admission_limits TO polyagent_worker;
+-- Confine schema creation to this migration transaction.
+GRANT CREATE ON SCHEMA polyagent TO polyagent_worker;
+SET LOCAL ROLE polyagent_worker;
+CREATE OR REPLACE FUNCTION polyagent.check_admission() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    caps polyagent.admission_limits%ROWTYPE;
+    pool integer;
+BEGIN
+    IF TG_RELID <> 'polyagent.runs'::regclass THEN
+        RAISE EXCEPTION 'Unexpected admission source';
+    END IF;
+    IF TG_OP='UPDATE' AND OLD.status IN ('queued','running','awaiting_approval') THEN
+        RETURN NULL;
+    END IF;
+    IF row_security_active('polyagent.admission_limits') THEN
+        RAISE EXCEPTION 'Admission settings may be filtered';
+    END IF;
+    SELECT * INTO caps FROM polyagent.admission_limits;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'Admission requires READ COMMITTED';
+    END IF;
+    -- An owner-only view can still include the new run and omit earlier
+    -- admissions. Require the full queue grant and reject additional filters.
+    IF NOT EXISTS (SELECT FROM pg_policies WHERE schemaname='polyagent' AND tablename='runs'
+             AND policyname='queue_access' AND permissive='PERMISSIVE' AND cmd IN ('ALL','SELECT')
+             AND current_user=ANY(roles) AND qual='true')
+       OR EXISTS (SELECT FROM pg_policies WHERE schemaname='polyagent' AND tablename='runs'
+             AND permissive='RESTRICTIVE' AND cmd IN ('ALL','SELECT')
+             AND ('public'=ANY(roles) OR EXISTS (
+                 SELECT FROM pg_roles WHERE rolname=ANY(roles) AND pg_has_role(oid,'USAGE')))) THEN
+        RAISE EXCEPTION 'Incomplete admission visibility';
+    END IF;
+    pool := CASE NEW.mode WHEN 'agent' THEN caps.agent WHEN 'local' THEN caps.local_runs
+                          WHEN 'demo' THEN caps.demo END;
+    -- Every contender holds the same pair in the same order through commit.
+    -- Separate volatile queries see both this insert and earlier winners.
+    PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.tenant'), hashtext(NEW.tenant_id));
+    PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.mode'), hashtext(NEW.mode));
+    IF (SELECT count(*) FROM polyagent.runs WHERE tenant_id=NEW.tenant_id
+          AND status IN ('queued','running','awaiting_approval')) > caps.per_tenant
+       OR (SELECT count(*) FROM polyagent.runs WHERE mode=NEW.mode
+          AND status IN ('queued','running','awaiting_approval')) > pool THEN
+        RAISE EXCEPTION 'queue_full' USING ERRCODE='PA001';
+    END IF;
+    RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION polyagent.check_admission() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION polyagent.check_admission() TO SESSION_USER;
+RESET ROLE;
+REVOKE CREATE ON SCHEMA polyagent FROM polyagent_worker;
+CREATE OR REPLACE TRIGGER enforce_admission AFTER INSERT OR UPDATE OF status ON runs
+    FOR EACH ROW WHEN (NEW.status IN ('queued','running','awaiting_approval'))
+    EXECUTE FUNCTION check_admission();
+
 -- Both writes and the state transition must be visible at commit. This also
 -- covers a direct role inserting one event and omitting the other two writes.
 CREATE OR REPLACE FUNCTION check_limit_failure() RETURNS trigger

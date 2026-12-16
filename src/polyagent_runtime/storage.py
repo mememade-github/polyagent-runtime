@@ -1484,6 +1484,9 @@ class Store:
                 grants = db.execute(
                     """SELECT to_regclass('polyagent.session_opening') IS NOT NULL AND to_regclass('polyagent.requested_step') IS NOT NULL
                           AND to_regclass('polyagent.input_resolution') IS NOT NULL
+                          AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='polyagent.runs'::regclass
+                              AND tgname='enforce_admission' AND tgenabled IN ('O','A')
+                              AND tgfoid='polyagent.check_admission()'::regprocedure)
                           AND to_regclass('polyagent.review_outcome') IS NOT NULL
                           AND to_regclass('polyagent.started_call') IS NOT NULL
                           AND to_regclass('polyagent.terminal_action') IS NOT NULL
@@ -2584,24 +2587,29 @@ class Store:
                     (session_id,),
                 ).fetchone()
                 _require(not previous, "guest_cleanup_pending")
-            run = db.execute(
-                """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
-                   workspace_image,plan_id,deadline,parent_session,browser,desktop_binding)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
-                (
-                    session_id,
-                    *owner,
-                    key,
-                    digest,
-                    mode,
-                    request.get("workspace_image"),
-                    task.plan_id if task else None,
-                    board["budget"]["deadline"] if task else None,
-                    parent,
-                    browser,
-                    request.get("desktop", {}).get("binding"),
-                ),
-            ).fetchone()
+            try:
+                run = db.execute(
+                    """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
+                       workspace_image,plan_id,deadline,parent_session,browser,desktop_binding)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                    (
+                        session_id,
+                        *owner,
+                        key,
+                        digest,
+                        mode,
+                        request.get("workspace_image"),
+                        task.plan_id if task else None,
+                        board["budget"]["deadline"] if task else None,
+                        parent,
+                        browser,
+                        request.get("desktop", {}).get("binding"),
+                    ),
+                ).fetchone()
+            except psycopg.Error as exc:
+                if exc.sqlstate == "PA001":
+                    raise StorageError("queue_full") from None
+                raise
             _, rules = authorization.current(db)
             if rules:
                 if frame:

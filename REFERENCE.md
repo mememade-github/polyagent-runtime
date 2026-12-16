@@ -332,6 +332,23 @@ A separate reviewer may inspect an approved selection from the successful arriva
 3. Send the same offer with `approve` set to the returned digest. Give the returned relative path to the intended reviewer through an authorized channel. The viewer reads that exact path with its own bearer credential. Keep it free of query parameters. This view never expands to subsequent session activity. The owner can continue the session independently.
 4. The link expires within 1–3,600 seconds. Revoke a single link with `DELETE` on the same path as an approval-enabled owner. A repeated grant cannot renew the expiry or reopen a revoked link. Recheck before sending another selection. A revocation after the final access check may race an in-flight response. It cannot recall data already delivered.
 
+### Outstanding run limits
+
+A new installation has no cross-session ceiling until the database owner supplies one row. Set limits before opening a shared queue. Stop all submission paths, including timers, when changing the row. Use the same database for all replicas. This example allows each tenant four outstanding runs across all modes. The shared pools admit up to ten agent runs and two local runs. Zero closes the demo pool to new work.
+
+```sql
+INSERT INTO polyagent.admission_limits(per_tenant,agent,local_runs,demo)
+VALUES (4,10,2,0)
+ON CONFLICT (singleton) DO UPDATE SET per_tenant=excluded.per_tenant,
+    agent=excluded.agent,local_runs=excluded.local_runs,demo=excluded.demo;
+```
+
+Use the standard role grants and `READ COMMITTED` for admission. Migration temporarily grants schema creation to the queue role in its own transaction and removes it before commit. Verify the enabled `enforce_admission` trigger, its `polyagent_worker` function owner and the configured ceilings after restoration. Keep the worker's unfiltered queue policy. A missing or filtered view of other owners can prevent new submissions. Check this with two distinct test owners before opening the service.
+
+A full queue returns HTTP 429 with `queue_full` and `Retry-After: 1`. The transaction releases the new key, initial session and files. Wait at least that many seconds and use the same request and key, spacing out repeated attempts. A prior accepted request still replays. A changed request with its key still conflicts. No place is promised on retry.
+
+Count queued, running, paused and waiting runs until a terminal transition commits. Reducing capacity leaves existing work intact. Keep the matching worker and expiry loop running. Inspect and resolve stalled approvals and paused sessions or cancel their runs. A tenant can consume all its places with waiting work. These limits do not bound connections, guarantee fair service among users or measure free guest slots.
+
 ### Submit once from the CLI or API
 
 Migrate before upgrading the API and workers. Prepare a private UTF-8 JSON file with the configured mode and the usual first run request. The entire HTTP body must fit in 100,000 bytes. For a workspace, include its selected snapshot as `initial` with `if_version` set to zero. It can include the output of [prepare-git](#import-selected-git-files). A named plan assignment needs an existing session.
@@ -451,7 +468,7 @@ accepted = exchange(plan)
 slots = exchange(History(kind="history", revision=1))
 ```
 
-Run `polyagent-runtime tick` periodically on the server with `RUNTIME_MODE=agent`, an API role database connection, and the approved workspace image for file requests. The timer does not need a bearer, signing key or model connection. One pass handles at most 16 new decisions per service. An error count and nonzero exit signal a failed pass. Reconcile with signed history and repeat after recovery. A separate agent worker processes admitted runs under current policy and independent approval.
+Run `polyagent-runtime tick` periodically on the server with `RUNTIME_MODE=agent`, an API role database connection, and the approved workspace image for file requests. The timer does not need a bearer, signing key or model connection. One pass handles at most 16 new decisions per service. The `full` count reports services that reached a [queue ceiling](#outstanding-run-limits). The pass retains earlier decisions and leaves the blocked occurrence pending. Its grace, missed-work rule and expiry still apply on the next pass. A manual release at capacity returns HTTP 429 and leaves the occurrence held. An error count and nonzero exit signal a failed pass. Reconcile with signed history and repeat after recovery. A separate agent worker processes admitted runs under current policy and independent approval.
 
 Times are absolute seconds. The IANA zone renders local times with offsets, including both occurrences of a repeated hour. Intervals measure elapsed seconds across clock changes. A schedule covers 1 to 256 occurrences. Within `grace` the timer queues a due occurrence. Later it applies `catch_up`, `hold` or `skip`. At the due time plus `ttl`, a still pending or held slot expires. This deadline governs admission. Run limits and approval expiry govern work after admission.
 
