@@ -1035,6 +1035,24 @@ python -m polyagent_runtime.costs month.json > report.json
 
 Exit 0 returns an estimate for the supplied scope. Exit 1 returns a report with issues and a known subtotal. Inspect unmatched events, attempt states, disputed amounts, pool records and slot releases. Exit 2 rejects invalid input or a failed read. Resolve discrepancies against the original receipts. For a late settlement use a later backup and recalculate the original dispatch month. Preserve both reports with their statement and rate fingerprints. The reader holds the month in memory. It cannot attest to a bill or discover omitted meters, rates outside this scheme or work outside the installation.
 
+## Capacity report
+
+Run the [capacity reader](src/polyagent_runtime/capacity.py) against a private [restored dump](#restoring-a-database-dump) with no writers. Set `DATABASE_URL` for a reader with unfiltered visibility of `runs`, `events`, `guests`, `pauses` and `workspace_revisions`. The reader examines private file contents locally. Keep the database and output under operator control. Allow memory for the measurement and timestamp series plus a pair of consecutive file revisions. Give the UTC time of the backup snapshot and verify it against the source.
+
+```sh
+umask 077
+python -m polyagent_runtime.capacity 2025-05-01T12:30:00+00:00 > capacity.json
+```
+
+The report covers the full copy across images and hosts. To compare steady and simultaneous arrivals, start from matching clean ledgers. Use the same jobs, images and host limits and record other load and cache state. Repeat in both orders. Compare observed processes on the launchers with the registered slots. Retain the [hourly latencies](#hourly-latency) and failed outcomes alongside resource demand.
+
+- In `guests`, `peak_registered` counts overlapping registrations with known starts, ending at release. An open slot still counts. Review `missing_registration_times`, `unknown_resources`, the outcome counts and each metric's sample count. Read the [launcher fields](#launcher-resources) with their units and limits. `session_max_rss_kib` takes one maximum observed child RSS per measured session. Missing values can hide heavy executions.
+- In `pauses`, `peak_paused` starts at confirmation and ends at resumption or a terminal event. Pending requests stay separate. Compare completed durations with open ages. `resume_to_claim_ms` ends at the next worker claim before any later pause request. A resumed approval may still need a decision. Inspect `resumed_without_claim` before interpreting that delay.
+- `open_checkpoint_bytes` sums file contents referenced by currently paused workspace runs. It overlaps the retained revision total. Pause preserves a logical checkpoint and its files. It does not store a VM memory image.
+- In `versions`, `retained_bytes` counts UTF-8 file bodies at every stored revision, including unchanged files. Ages run from publication to the backup. Each session starts with an empty tree. Added, modified and removed paths contribute the full sizes of their old and new bodies to the changed byte counts. A rename counts as removal and addition. Measure physical database, backup and temporary storage separately.
+
+Distributions use inclusive percentiles and the maximum. A zero sample count leaves the values absent. Concurrent intervals exclude their end instant. Investigate a rejected report for incomplete grants, an incorrect snapshot time or inconsistent registrations, events or versions.
+
 ## Operation availability
 
 Run the [probe](src/polyagent_runtime/availability.py) from each client network against the trusted loopback API or a protected local forward to it. Use a separate synthetic tenant and private files. A submission consumes budget and can trigger inference. Use the approved test deployment. Keep the reviewer, submitter and artifact viewer credentials separate. Supply just the required bearer token as `RUNTIME_PROBE_TOKEN` in the invoking process. Readiness needs none.
