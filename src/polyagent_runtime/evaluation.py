@@ -22,12 +22,18 @@ from .harness import POLICY, Read
 from .storage import MAX_TOOL_CALLS, QUESTION_POLICY, Question, _digest
 
 
+class ExpectedFailure(ws.Arguments):
+    code: int = Field(ge=1, le=255)
+    stderr: str = Field(min_length=1)
+
+
 class Step(ws.Arguments):
     tool: Literal[
         "ask_user",
         "mcp_request",
         "read_document",
         "workspace_read",
+        "workspace_patch",
         "read_output",
         "run_command",
         "workspace_browser",
@@ -35,6 +41,7 @@ class Step(ws.Arguments):
     ]
     args: dict
     output: str | None
+    expected_failure: ExpectedFailure | None = None
     interaction: dict | None = None
 
 
@@ -49,6 +56,8 @@ class Task(ws.Arguments):
         )
         _require(len(self.steps) <= self.request.get("max_tool_calls", 1))
         for i, step in enumerate(self.steps):
+            if step.expected_failure:
+                _require(step.tool == "run_command" and step.output is not None)
             if step.interaction is not None:
                 _require(
                     step.tool == mcp_calls.NAME
@@ -86,6 +95,13 @@ class Task(ws.Arguments):
                     ws.Interact.model_validate({**step.args, "reference": "previous"})
                 else:
                     ws.TOOLS[step.tool].model_validate(step.args)
+                if step.tool == "workspace_patch":
+                    _require(not self.request.get("patch_hook"))
+                    if step.output is not None:
+                        _require(
+                            len(step.output) == 64
+                            and bytes.fromhex(step.output).hex() == step.output
+                        )
                 if step.tool == "read_output":
                     source = step.args["step"]
                     _require(source <= i and self.steps[source - 1].tool == "run_command")
@@ -147,7 +163,7 @@ def _choices(events, steps):
         for event in events
         if event["kind"] in ("approval.requested", "input.requested")
     ]
-    names = arguments = 0
+    names = arguments = different_edits = 0
     for index, (call, step) in enumerate(zip(proposals, steps)):
         if step.tool == call["name"]:
             names += 1
@@ -163,12 +179,16 @@ def _choices(events, steps):
                 expected = step.args
                 if step.tool == "workspace_interact":
                     expected = {**expected, "reference": proposals[index - 1]["id"]}
-                arguments += _digest(actual) == _digest(expected)
+                if _digest(actual) == _digest(expected):
+                    arguments += 1
+                elif step.tool == "workspace_patch" and step.output is not None:
+                    different_edits += 1
     return {
         "expected": len(steps),
         "proposed": len(proposals),
         "tools_matched": names,
         "arguments_matched": arguments,
+        **({"different_edits": different_edits} if different_edits else {}),
     }
 
 
@@ -348,6 +368,7 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             and proposal["effect"]
             == {
                 "run_command": "execute",
+                "workspace_patch": "edit",
                 "workspace_browser": "browse",
                 "workspace_interact": "interact",
             }.get(step.tool, "read")
@@ -358,6 +379,16 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
         if step.tool == "run_command":
             digest = sha256(payload(files, step.args["argv"])).hexdigest()
             _require(call["input_sha256"] == digest)
+        elif step.tool == "workspace_patch":
+            updated, diff = ws.preview(files, step.args["changes"])
+            if call["args"] != step.args:
+                ws.Patch.model_validate(call["args"])
+                _require(ws.preview(files, call["args"]["changes"]) == (updated, diff))
+            _require(
+                "hook" not in call
+                and call["changes"] == diff
+                and call["next_sha256"] == _digest(updated)
+            )
         elif step.tool == "read_output":
             page = _page(events, step)
             _require(_digest(call.get("source")) == _digest(page["source"]))
@@ -498,11 +529,29 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
     _require(result["version"] == call["version"])
     if step.tool == "run_command":
         command = result["command"]
+        _require(command["image"] == call["image"] and command["input_sha256"] == digest)
+        if failure := step.expected_failure:
+            _require(
+                command["status"] == "exited"
+                and type(command["code"]) is int
+                and command["code"] == failure.code
+                and not command.get("output_withheld")
+                and command["stdout_truncated"] is False
+                and command["stderr_truncated"] is False
+                and command["stdout"] == step.output
+                and command["stderr"] == failure.stderr
+            )
+        else:
+            _require(ws.assess(sha256(step.output.encode()).hexdigest(), command) == "passed")
+    elif step.tool == "workspace_patch":
+        published = {"version": call["version"] + 1, "digest": step.output}
+        expected = {"version": call["version"], "published": published}
         _require(
-            command["image"] == call["image"]
-            and command["input_sha256"] == digest
-            and ws.assess(sha256(step.output.encode()).hexdigest(), command) == "passed"
+            step.output == call["next_sha256"]
+            and result["published"] == published
+            and json.loads(result["content"], object_pairs_hook=unique_fields) == expected
         )
+        return updated
     elif step.tool in ("workspace_browser", "workspace_interact"):
         _browser_output(call, result, step, navigation, previous)
         return call, result["command"]
@@ -569,6 +618,21 @@ def _effects(events):
     _require(not pending)
 
 
+def _revision(client, session, version, digest):
+    _require(type(version) is int and version > 0)
+    snapshot = (
+        client.get(f"/sessions/{UUID(session)}/workspace", params={"version": version})
+        .raise_for_status()
+        .json()
+    )
+    _require(
+        snapshot["version"] == version
+        and snapshot["digest"] == digest == _digest(snapshot["files"])
+    )
+    ws.validate(snapshot["files"])
+    return snapshot["files"]
+
+
 def _compare(client, port, token, row, task):
     rid = row["run_id"]
     run = client.get(f"/runs/{rid}").raise_for_status().json()
@@ -607,21 +671,30 @@ def _compare(client, port, token, row, task):
     row["effects_match"] = None
     if run["guest_allocated"] or run["unconfirmed_command"]:
         return "unresolved"
-    if row["choices"]["arguments_matched"] != len(task.steps) or row["choices"]["proposed"] != len(
-        task.steps
+    different_edits = row["choices"].get("different_edits", 0)
+    if (
+        row["choices"]["arguments_matched"] + different_edits != len(task.steps)
+        or row["choices"]["proposed"] != len(task.steps)
     ):
         row["effects_match"] = False
         return "wrong_proposals"
-    files = None
-    if "workspace_image" in task.request:
+    files = target = None
+    current = task.request
+    edits = any(step.tool == "workspace_patch" for step in task.steps)
+    if "workspace_image" in current:
         target = _resolve(rid, port, token)
         _require(target["session_id"] == run["session_id"] and target["run_status"] == status)
-        _require(
-            target["digest"] == task.request["input_digest"]
-            and target["version"] == task.request["input_revision"]
-            and target["image"] == task.request["workspace_image"]
-        )
-        files = target["files"]
+        _require(target["image"] == current["workspace_image"])
+        if edits:
+            files = _revision(
+                client, run["session_id"], current["input_revision"], current["input_digest"]
+            )
+        else:
+            _require(
+                target["digest"] == current["input_digest"]
+                and target["version"] == current["input_revision"]
+            )
+            files = target["files"]
     # Rejection is itself a decision. Other terminal events may follow
     # a complete sequence of effects, even if the final model response failed.
     end_index = len(events) if terminal["kind"] == "approval.rejected" else len(events) - 1
@@ -633,9 +706,24 @@ def _compare(client, port, token, row, task):
         previous = None
         for index, step in enumerate(task.steps, 1):
             previous = _step(
-                stream, index, step, task.request, files, seen, terminal["kind"], previous, events
+                stream, index, step, current, files, seen, terminal["kind"], previous, events
             )
+            if step.tool == "workspace_patch" and step.output is not None:
+                current = {
+                    **current,
+                    "input_revision": current["input_revision"] + 1,
+                    "input_digest": step.output,
+                }
+                files = _revision(client, run["session_id"], current["input_revision"], step.output)
+                _require(files == previous)
+                previous = None
         _require(next(stream, None) is None)
+        if edits:
+            _require(
+                target["version"] == current["input_revision"]
+                and target["digest"] == current["input_digest"]
+                and target["files"] == files
+            )
         _require(task.answer is not None or terminal["kind"] == "approval.rejected")
     except (StopIteration, ValueError):
         row["effects_match"] = False
@@ -645,7 +733,9 @@ def _compare(client, port, token, row, task):
         return "wrong_request"
     if not row["status_match"]:
         return "wrong_status"
-    return "wrong_answer" if row["answer_match"] is False else "passed"
+    if row["answer_match"] is False:
+        return "wrong_answer"
+    return "equivalent_edit" if different_edits else "passed"
 
 
 def evaluate(args, token):

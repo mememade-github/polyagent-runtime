@@ -59,10 +59,102 @@ def command():
     return tree, {"request": request, "steps": [step], "answer": "ok"}, events
 
 
+def repair(tree, task, events, fault):
+    task["request"]["max_tool_calls"] = 3
+    failure = {"code": 1, "stderr": "assertion failed\n"}
+    original = task["steps"][0]
+    task["steps"][0] = {**original, "output": "", "expected_failure": failure}
+    before = events[4][1]["result"]["command"]
+    before.update(**failure, stdout="")
+    if fault == "patch_wrong_failure":
+        before["stderr"] = "missing file\n"
+    if fault == "patch_clipped":
+        before["stderr_truncated"] = True
+    args = {"changes": [{"kind": "replace", "path": "a", "before": "example", "after": "fixed"}]}
+    new, diff = ev.ws.preview(tree, args["changes"])
+    key = ev._digest(new)
+    edit = {
+        **events[1][1]["call"],
+        "id": "p",
+        "name": "workspace_patch",
+        "args": args,
+        "changes": diff,
+        "next_sha256": key,
+    }
+    edit.pop("input_sha256")
+    if fault in ("patch_equivalent", "patch_different"):
+        replacement = "fix" if fault == "patch_different" else "fixed"
+        change = {**args["changes"][0], "after": replacement}
+        edit["args"] = {
+            "changes": [
+                {**change, "after": "transition"},
+                {**change, "before": "transition"},
+            ]
+        }
+    if fault == "patch_diff":
+        edit["changes"] = {}
+    grant = {"id": "g", "digest": "patch"}
+    events.pop()
+    events.append(("approval.requested", {**grant, "step": 2, "effect": "edit", "call": edit}))
+    deny = fault.startswith("patch_deny")
+    task["steps"].append({"tool": "workspace_patch", "args": args, "output": None if deny else key})
+    if deny:
+        task["answer"] = None
+        events.append(("approval.rejected", grant))
+        return {1: tree}, 1 if fault == "patch_deny" else 2
+    published = {"version": 2, "digest": key}
+    result = {"version": 1, "published": published}
+    result["content"] = json.dumps(result)
+    if fault == "patch_receipt":
+        published["version"] = 3
+    events.extend(
+        [
+            ("approval.granted", grant),
+            (
+                "tool.completed",
+                {
+                    "step": 2,
+                    "call_id": "p",
+                    "approval_id": "g",
+                    "digest": "patch",
+                    "result": result,
+                },
+            ),
+        ]
+    )
+    task["steps"].append(original)
+    _, _, retry = command()
+    digest = sha256(ev.payload(new, original["args"]["argv"])).hexdigest()
+    if fault == "patch_stale":
+        digest = before["input_sha256"]
+    retry[1][1].update(step=3, id="r", digest="retry")
+    retry[1][1]["call"].update(id="c", version=2, workspace_sha256=key, input_sha256=digest)
+    retry[2][1].update(id="r", digest="retry")
+    for _, data in retry[3:5]:
+        data.update(step=3, call_id="c", approval_id="r", digest="retry")
+    retry[3][1]["input_sha256"] = digest
+    retry[4][1]["result"].update(version=2)
+    retry[4][1]["result"]["command"]["input_sha256"] = digest
+    events.extend(retry[1:])
+    return {1: tree, 2: new}, 1 if fault == "patch_export" else 2
+
+
 @pytest.mark.parametrize(
     "fault,verdict",
     [
         (None, "passed"),
+        ("patch", "passed"),
+        ("patch_equivalent", "equivalent_edit"),
+        ("patch_different", "unverified_effects"),
+        ("patch_wrong_failure", "unverified_effects"),
+        ("patch_clipped", "unverified_effects"),
+        ("patch_diff", "unverified_effects"),
+        ("patch_stale", "unverified_effects"),
+        ("patch_receipt", "unverified_effects"),
+        ("patch_export", "unverified_effects"),
+        ("patch_files", "unverified_effects"),
+        ("patch_deny", "passed"),
+        ("patch_deny_modified", "unverified_effects"),
         ("handoff", "passed"),
         ("policy", "passed"),
         ("policy_without_receipt", "unverified_effects"),
@@ -88,6 +180,12 @@ def command():
 )
 def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     tree, task, events = command()
+    session = str(uuid4())
+    revisions, version = {1: tree}, 1
+    if fault and fault.startswith("patch"):
+        revisions, version = repair(tree, task, events, fault)
+        if fault == "patch_deny_modified":
+            revisions[2] = {"a": "fixed"}
     if fault and fault.startswith("output_page"):
         task["request"]["max_tool_calls"] = 2
         expected = "a" * 1200 + "PASS" + "b" * 1200
@@ -159,7 +257,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 {"approval_id": "b", "call_id": "a" if fault == "handoff" else "another"},
             ),
         )
-    status = "succeeded"
+    status = "cancelled" if events[-1][0] == "approval.rejected" else "succeeded"
     if fault in ("no_handoff", "cancel_before_handoff"):
         events[2][1]["background"] = True
         if fault == "cancel_before_handoff":
@@ -190,7 +288,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 200,
                 json={
                     "id": rid,
-                    "session_id": "s",
+                    "session_id": session,
                     "result": "ok" if status == "succeeded" else None,
                     "status": status,
                     "model_usage": {},
@@ -198,18 +296,26 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                     "unconfirmed_command": None,
                 },
             )
+        if request.url.path == f"/sessions/{session}/workspace":
+            number = int(request.url.params["version"])
+            files = revisions[number]
+            if fault == "patch_files" and number == 2:
+                files = {**files, "test.py": "print('ok')"}
+            return httpx.Response(
+                200, json={"files": files, "version": number, "digest": ev._digest(files)}
+            )
         if str(request.url) == base + "/workspace":
             return httpx.Response(
                 200,
                 json={
                     "run_id": rid,
-                    "session_id": "s",
+                    "session_id": session,
                     "run_status": status,
                     "model_usage": {},
                     "image": task["request"]["workspace_image"],
-                    "version": 1,
-                    "digest": ev._digest(tree),
-                    "files": tree,
+                    "version": version,
+                    "digest": ev._digest(revisions[version]),
+                    "files": revisions[version],
                 },
             )
         assert str(request.url) == base + "/events"
@@ -221,7 +327,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 "id": str(uuid4()),
                 "kind": kind,
                 "schema_version": 1,
-                "session_id": "s",
+                "session_id": session,
                 "run_id": "other" if fault == "another_run" else rid,
                 "created_at": "2026-01-01 00:00:00+00",
                 "data": data,
@@ -244,6 +350,10 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     assert ev.evaluate(args, "private") == int(verdict != "passed")
     row = json.loads(args.report.read_text().splitlines()[1])
     assert row["verdict"] == verdict
+    if fault == "patch_equivalent":
+        assert row["effects_match"] and row["answer_match"]
+        assert row["choices"]["arguments_matched"] == 2
+        assert row["choices"]["different_edits"] == 1
     if fault == "cancel_before_handoff":
         assert row["effects_match"] and row["answer_match"] is None
     if fault == "args":
