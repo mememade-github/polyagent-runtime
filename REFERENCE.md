@@ -139,6 +139,8 @@ runtime_request "$base/runs/$rid/events"
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `GET` or `POST /runs/{id}/submissions` | Inspect or propose [delivery of a prepared form](#deliver-a-prepared-form) or [file](#prepare-and-deliver-one-file). Decisions, reconciliation and compensation use the operation ID. |
+| `GET /artifacts` or `GET /sessions/{id}/artifacts` | Page through [output versions](#selected-build-outputs) for the owner or one session. |
+| `POST /artifacts/retire` | Retire the exact reviewed set of bodies for one name within a session or across the owner’s sessions. |
 | `POST /artifacts/{id}/grants` | Approves one [selected build output](#selected-build-outputs) for the specified viewer. |
 | `GET /artifacts/{id}/grants/{grant}` | Retrieves the approved attachment. |
 | `DELETE /artifacts/{id}/grants/{grant}` | Revokes one grant. |
@@ -1834,6 +1836,20 @@ Compare input, launcher image, lock and observed artifact hashes on independent 
 Use `GET /sessions/{id}/artifacts?name=report.txt&limit=20` as the owner to find an earlier export or browser download. Omit `name` to list all names. The current policy must permit workspace access and artifact delivery. A download-only credential cannot list files. The response lists matching completion events newest first. Choose a limit from 1 to 100. While `next` is non-null, pass it as `before` with the same filter to read older entries.
 
 Use the session and `seq` to distinguish versions, even when names, bytes or workspace versions repeat. Each item gives the originating run, status, event ID, workspace version, file reference and storage state. An expired file can still await cleanup. A retired file keeps its metadata. Inspect the run and approval before selecting the exact `ref.id` and digest. Even a retained file needs a separate grant and a successful run. Retiring one ID leaves other versions alone.
+
+To review across sessions, use `GET /artifacts?name=report.txt&limit=20` with the same owner credential. Each entry adds `session_id`. Results are ordered by completion event time and artifact ID, descending. Here `next` is the last artifact ID. Pass it unchanged as `before` with the same name filter. A page requires access to the source sessions. Neither listing grants download rights. Omit the name to discover available output names.
+
+To retire all versions of one exact name, use an approval-enabled credential. Choose `scope` explicitly. Use a canonical lowercase session UUID for one session or the literal `owner` across the current tenant and user's sessions. Read all pages of the corresponding listing with the same name. Inspect each source and collect the `ref.id` of every entry whose state is `retained` or `expired`. The following Python constructs the body for `POST /artifacts/retire` from that reviewed selection.
+
+```python
+import hashlib
+import json
+
+selection = json.dumps([scope, name, sorted(ids)], separators=(",", ":")).encode()
+body = {"scope": scope, "name": name, "digest": hashlib.sha256(selection).hexdigest()}
+```
+
+A 204 retires all selected bodies together. An empty or changed selection gives 409 without a partial update. After a lost response, list again and check the reviewed IDs before making any new decision. A later export with the same name has a new ID. A successful retirement preserves event history and cannot recall previous downloads or clear backups. To retire a single ID follow step 5 below.
 
 Use synthetic data only. Migrate the database, rebuild the [wheel-enabled image](#offline-python-builds) and update API and workers together. Older launchers lack the export label. Use a distinct credential with `"artifact_only":true` for the receiving client. Keep tokens out of URLs and documents. Give a new recipient a new ID. Replacing a token under the same ID keeps its grants. Use a dedicated download client or separate download origin. Keep untrusted attachments away from application pages.
 

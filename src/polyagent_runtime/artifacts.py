@@ -17,6 +17,12 @@ OWNER_BYTES = 1 << 20
 MAX_BYTES = 48 << 10
 
 
+class Retirement(ws.Arguments):
+    scope: str = Field(pattern=r"^(owner|[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})$")
+    name: str = Field(pattern="^" + NAME.pattern + "$")
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class Grant(ws.Arguments):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
     classification: Literal["synthetic"]

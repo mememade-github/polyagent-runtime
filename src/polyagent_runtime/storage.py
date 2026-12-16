@@ -5697,35 +5697,97 @@ class Store:
         return ready["data"]
 
     def artifact_history(self, owner, session_id, name=None, before=None, limit=20):
-        """List file references by immutable session sequence, including retired versions."""
+        """Keep session sequence cursors local. Use the event time and file ID across sessions."""
         _require(name is None or isinstance(name, str) and artifacts.NAME.fullmatch(name))
-        _require(before is None or type(before) is int and 0 < before < 2**63)
         _require(type(limit) is int and 1 <= limit <= 100)
         with self._transaction("api", owner, snapshot=True) as db:
-            _require(
-                db.execute("SELECT 1 FROM sessions WHERE id=%s", (session_id,)).fetchone(),
-                "not_found",
-            )
+            params = [name, name]
+            if session_id is not None:
+                _require(before is None or type(before) is int and 0 < before < 2**63)
+                _require(
+                    db.execute("SELECT 1 FROM sessions WHERE id=%s", (session_id,)).fetchone(),
+                    "not_found",
+                )
+                window = sql.SQL(
+                    "AND e.session_id=%s AND (%s::bigint IS NULL OR e.seq<%s) ORDER BY e.seq DESC"
+                )
+                params.extend([session_id, before, before])
+            else:
+                window = sql.SQL("ORDER BY e.created_at DESC, a.id DESC")
+                if before is not None:
+                    cursor = db.execute(
+                        """SELECT a.session_id,e.created_at,a.ref FROM artifacts a
+                           JOIN events e ON e.id=a.event_id AND e.run_id=a.run_id AND e.session_id=a.session_id
+                           WHERE a.id=%s AND (%s::text IS NULL OR a.ref->>'name'=%s)
+                           AND e.kind='tool.completed' AND e.data->'result'->'command'->'artifact'=a.ref""",
+                        (before, name, name),
+                    ).fetchone()
+                    _require(
+                        cursor
+                        and access.permitted(
+                            db,
+                            sessions=[cursor["session_id"]],
+                            content=cursor["ref"],
+                            workspace=True,
+                        ),
+                        "not_found",
+                    )
+                    window = sql.SQL("AND (e.created_at,a.id)<(%s,%s) ") + window
+                    params.extend([cursor["created_at"], before])
             rows = db.execute(
-                """SELECT e.seq, a.event_id, a.run_id, r.status AS run_status,
+                sql.SQL("""SELECT e.session_id, e.seq, a.event_id, a.run_id, r.status AS run_status,
                           e.data->'result'->'version' AS workspace_version, a.ref,
                           CASE WHEN a.retired_at IS NOT NULL THEN 'retired'
                                WHEN a.expires_at <= now() THEN 'expired'
                                ELSE 'retained' END AS state
                    FROM events e JOIN artifacts a ON a.event_id=e.id AND a.run_id=e.run_id
                    JOIN runs r ON r.id=a.run_id
-                   WHERE e.session_id=%s AND a.session_id=e.session_id AND e.kind='tool.completed'
+                   WHERE a.session_id=e.session_id AND e.kind='tool.completed'
                      AND e.data->'result'->'command'->'artifact'=a.ref
                      AND (%s::text IS NULL OR a.ref->>'name'=%s)
-                     AND (%s::bigint IS NULL OR e.seq<%s)
-                   ORDER BY e.seq DESC LIMIT %s""",
-                (session_id, name, name, before, before, limit + 1),
+                   {} LIMIT %s""").format(window),
+                [*params, limit + 1],
             ).fetchall()
-            _require(access.permitted(db, content=rows, workspace=True), "policy_access")
-            return {
-                "items": rows[:limit],
-                "next": rows[limit - 1]["seq"] if len(rows) > limit else None,
-            }
+            sessions = {row["session_id"] for row in rows}
+            if session_id is not None:
+                for row in rows:
+                    del row["session_id"]
+            _require(
+                access.permitted(db, sessions=sessions, content=rows, workspace=True),
+                "policy_access",
+            )
+            following = None
+            if len(rows) > limit:
+                last = rows[limit - 1]
+                following = last["seq"] if session_id is not None else last["ref"]["id"]
+            return {"items": rows[:limit], "next": following}
+
+    def retire_versions(self, owner, request: artifacts.Retirement, by):
+        """Retire the exact reviewed membership in one transaction with the export quota lock."""
+        session = None if request.scope == "owner" else request.scope
+        with self._transaction("approver", owner) as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,3))", (_digest(owner),))
+            rows = db.execute(
+                """SELECT id,session_id,ref FROM artifacts
+                   WHERE ref->>'name'=%s AND retired_at IS NULL
+                     AND (%s::text IS NULL OR session_id=%s) ORDER BY id FOR UPDATE""",
+                (request.name, session, session),
+            ).fetchall()
+            sessions = {row["session_id"] for row in rows}
+            _require(
+                access.permitted(db, sessions=sessions, content=rows, workspace=True),
+                "policy_access",
+            )
+            ids = sorted(row["id"] for row in rows)
+            _require(
+                ids and request.digest == _digest([request.scope, request.name, ids]), "conflict"
+            )
+            result = db.execute(
+                """UPDATE artifacts SET retired_by=%s,retired_at=clock_timestamp(),body=NULL
+                   WHERE id=ANY(%s) AND retired_at IS NULL""",
+                (by, ids),
+            )
+            _require(result.rowcount == len(ids), "conflict")
 
     def _artifact(self, db, artifact_id):
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,2))", (artifact_id,))
@@ -5740,6 +5802,10 @@ class Store:
 
     def grant_artifact(self, owner, artifact_id, grant, by):
         with self._transaction("api", owner) as db:
+            # A grant cannot be issued behind a concurrent name-wide retirement.
+            db.execute(
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended(%s,3))", (_digest(owner),)
+            )
             row = self._artifact(db, artifact_id)
             _require(row, "not_found")
             _require(row["ref"]["sha256"] == grant.digest, "conflict")

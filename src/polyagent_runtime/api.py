@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.requests import ClientDisconnect
 
 from . import access, channels, mcp_client, memory, procedures, remote, sharing
-from .artifacts import Grant
+from .artifacts import Grant, Retirement
 from .authorization import Channel
 from .continuity import Continuity
 from .gateway import Gateway, GatewayError
@@ -889,6 +889,20 @@ def create_app(
         limit: int = 20,
     ):
         return store.artifact_history(caller.owner, str(session_id), name, before, limit)
+
+    @app.get("/artifacts")
+    def owner_artifacts(
+        caller: Caller, name: str | None = None, before: UUID | None = None, limit: int = 20
+    ):
+        return store.artifact_history(
+            caller.owner, None, name, str(before) if before else None, limit
+        )
+
+    @app.post("/artifacts/retire", status_code=204)
+    def retire_versions(body: Retirement, caller: Caller):
+        if not caller.approve:
+            raise HTTPException(403, "approval_forbidden")
+        store.retire_versions(caller.owner, body, caller.id)
 
     @app.post("/artifacts/{artifact_id}/grants", status_code=201)
     def grant_artifact(artifact_id: UUID, body: Grant, caller: Caller):

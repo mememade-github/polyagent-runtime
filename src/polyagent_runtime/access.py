@@ -47,7 +47,11 @@ def audience(access):
         return "share"
     if "/previews" in route:
         return "preview"
-    if route.startswith("/artifacts/") or route == "/sessions/{session_id}/artifacts":
+    if (
+        route == "/artifacts"
+        or route.startswith("/artifacts/")
+        or route == "/sessions/{session_id}/artifacts"
+    ):
         return "artifact"
     if "/submissions" in route:
         return "form"
@@ -109,6 +113,7 @@ def permitted(db, *, sessions=(), extra=(), content=None, workspace=False):
                     "/transfer",
                 )
             )
+            or access.route == "/artifacts/retire"
             or "/submissions" in access.route
         )
         and not actor.approve
