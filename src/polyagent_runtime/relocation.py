@@ -9,7 +9,7 @@ import httpx
 from psycopg.types.json import Jsonb
 from pydantic import Field, SecretStr
 
-from . import authorization
+from . import access, authorization
 from . import workspace as ws
 from .git_snapshot import _paths
 from .storage import (
@@ -266,6 +266,57 @@ class Pair(Model):
                 )
             return envelope
 
+    def inquiry(self, store, caller, run_id):
+        """Carry the sealed reference only, even if the original route has changed."""
+        self.authorize(caller, True)
+        with store._observe_run(caller.owner, run_id) as (db, run):
+            seal = db.execute(
+                """SELECT operation,cursor FROM station_transfers
+                WHERE run_id=%s AND approver=%s""",
+                (run_id, caller.id),
+            ).fetchone()
+            _require(seal, "not_found")
+            return self.sign(
+                "inquiry",
+                {
+                    "session": run["session_id"],
+                    "run": run_id,
+                    "operation": seal["operation"],
+                    "through": seal["cursor"],
+                    "until": int(time.time()) + 180,
+                },
+            )
+
+    def recover(self, store, caller, packet):
+        """Attest an existing admission. Never enqueue, even on a lookup miss."""
+        self.authorize(caller, False)
+        query = self.verify("inquiry", packet)
+        _require(query["until"] > int(time.time()), "expired")
+        key = "arrival-" + _digest([self.source, query["session"]])
+        with store._transaction("api", caller.owner, snapshot=True) as db:
+            run = db.execute(
+                """SELECT r.id,r.session_id FROM sessions s JOIN runs r ON r.session_id=s.id
+                WHERE s.opening=%s AND r.request_key=%s""",
+                (_digest([caller.id, key]), key),
+            ).fetchone()
+            _require(run, "not_found")
+            _require(access.permitted(db, sessions=[run["session_id"]]), "policy_access")
+            queued = _event(db, run, "run.queued")
+            arrival = queued.get("arrival") if queued else None
+            _require(
+                arrival
+                and queued.get("recipient") == caller.id
+                and arrival["source"] == self.source
+                and arrival["target"]["server"] == self.server
+                and arrival["target"]["receiver"] == caller.id
+                and all(arrival[k] == query[k] for k in ("run", "session", "through"))
+                and _digest(arrival) == query["operation"],
+                "not_found",
+            )
+            return self._receipt(
+                query["operation"], arrival["through"], run["session_id"], run["id"]
+            )
+
     def receive(self, store, gateway, caller, packet):
         self.authorize(caller, False)
         body = self.verify("export", packet)
@@ -309,11 +360,14 @@ class Pair(Model):
             max_tool_calls=manifest["max_tool_calls"],
         )
         sid = store.get_run(caller.owner, rid)["session_id"]
+        return self._receipt(operation, manifest["through"], sid, rid)
+
+    def _receipt(self, operation, through, sid, rid):
         return self.sign(
             "receipt",
             {
                 "operation": operation,
-                "through": manifest["through"],
+                "through": through,
                 "server": self.server,
                 "session_id": sid,
                 "id": rid,
@@ -355,6 +409,13 @@ def transfer(args, source_token, server_token, prompt):
         )
 
     with connect(args.port, source_token) as pc, connect(args.target_port, server_token) as server:
+        path = f"/runs/{args.run_id}/transfer"
+        if args.action == "station-reconcile":
+            inquiry = pc.get(path + "/inquiry").raise_for_status().json()
+            receipt = server.post("/arrival/receipt", json=inquiry).raise_for_status().json()
+            result = pc.post(path + "/receipt", json=receipt).raise_for_status().json()
+            print(json.dumps(result, sort_keys=True))
+            return
         target = server.get("/arrival").raise_for_status().json()
         offer = Offer(
             target=Signed.model_validate(target),
@@ -364,7 +425,6 @@ def transfer(args, source_token, server_token, prompt):
             max_tool_calls=args.max_tool_calls,
             approve=args.approve,
         )
-        path = f"/runs/{args.run_id}/transfer"
         body = pc.post(path, json=offer.model_dump()).raise_for_status().json()
         if args.approve:
             receipt = server.post("/arrival", json=body).raise_for_status().json()

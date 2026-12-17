@@ -136,6 +136,7 @@ def test_transfer_and_fence(database):
         assert pc.post(path, json=allow).status_code == 409
         assert pc.get(path).json()["cursor"] is None
         session, path = submit()
+        assert pc.get(path + "/inquiry").status_code == 404
         options = [proposal, {**proposal, "history": []}]
 
         def review(body):
@@ -162,6 +163,12 @@ def test_transfer_and_fence(database):
         with pytest.raises(StorageError, match="conflict"):
             database.put_workspace(sender.owner, session, {}, 1)
         assert remote.post("/arrival", json={**packet, "body": {}}).status_code == 403
+        assert pc.get(path + "/inquiry", headers=auth(wrong)).status_code == 403
+        inquiry = pc.get(path + "/inquiry").json()
+        assert set(inquiry["body"]) == {"run", "session", "operation", "through", "until"}
+        assert remote.post("/arrival/receipt", json=inquiry).status_code == 404
+        assert remote.post("/arrival", json=inquiry).status_code == 403
+        assert remote.post("/arrival/receipt", json=packet).status_code == 403
         other = Gateway("http://127.0.0.1:1/v1", "changed", "trial")
         with TestClient(app(route=other), headers=auth(receiver)) as changed:
             assert changed.post("/arrival", json=packet).status_code == 409
@@ -181,6 +188,21 @@ def test_transfer_and_fence(database):
         }
         assert pc.get(path).json()["confirmed_through"] is None
         assert pc.post(path + "/receipt", json=target).status_code == 403
+        assert (
+            remote.post("/arrival/receipt", json=inquiry, headers=auth(outsider)).status_code == 403
+        )
+        with TestClient(app(credentials=revoked), headers=auth(receiver)) as changed:
+            assert changed.post("/arrival/receipt", json=inquiry).status_code == 403
+        for fields, status in [
+            ({"until": 0}, 410),
+            ({"operation": "0" * 64}, 404),
+            ({"through": 0}, 404),
+        ]:
+            invalid = pair.sign("inquiry", {**inquiry["body"], **fields})
+            assert remote.post("/arrival/receipt", json=invalid.model_dump()).status_code == status
+        with TestClient(app(route=other), headers=auth(receiver)) as changed:
+            assert changed.post("/arrival", json=packet).status_code == 409
+            assert changed.post("/arrival/receipt", json=inquiry).json() == receipt
         for _ in range(2):
             assert pc.post(path + "/receipt", json=receipt).json() == summary
         assert pc.get(path).json()["confirmed_through"] == 3

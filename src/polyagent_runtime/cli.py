@@ -221,9 +221,13 @@ def main():
         "station-transfer",
         help="Review or send selected files and event labels to one paired server",
     )
-    relocate.add_argument("run_id", type=UUID)
-    relocate.add_argument("--port", type=int, default=8787)
-    relocate.add_argument("--target-port", type=int, required=True)
+    reconcile = commands.add_parser(
+        "station-reconcile", help="Recover a sealed transfer receipt without sending files again"
+    )
+    for command in (relocate, reconcile):
+        command.add_argument("run_id", type=UUID)
+        command.add_argument("--port", type=int, default=8787)
+        command.add_argument("--target-port", type=int, required=True)
     relocate.add_argument("--file", action="append", required=True)
     relocate.add_argument("--event", type=int, action="append", default=[])
     relocate.add_argument("--approve")
@@ -239,12 +243,12 @@ def main():
         raise SystemExit("Admission monitoring requires IPv4 loopback")
     if args.action.startswith("station-"):
         try:
-            if args.action == "station-transfer":
+            if args.action in ("station-transfer", "station-reconcile"):
                 transfer_session(
                     args,
                     required("RUNTIME_CLIENT_TOKEN"),
                     required("RUNTIME_RECEIVER_TOKEN"),
-                    sys.stdin.read(4097),
+                    sys.stdin.read(4097) if args.action == "station-transfer" else None,
                 )
                 return
             folder = None

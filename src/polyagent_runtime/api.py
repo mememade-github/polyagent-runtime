@@ -611,6 +611,10 @@ def create_app(
         def export(run_id: UUID, body: Offer, caller: Caller):
             return pair.export(store, caller, str(run_id), body)
 
+        @app.get("/runs/{run_id}/transfer/inquiry")
+        def inquire_transfer(run_id: UUID, caller: Caller):
+            return pair.inquiry(store, caller, str(run_id))
+
         @app.post("/runs/{run_id}/transfer/receipt")
         def confirm_transfer(run_id: UUID, body: Signed, caller: Caller):
             return pair.confirm(store, caller, str(run_id), body)
@@ -625,6 +629,10 @@ def create_app(
         def identify_receiver(caller: Caller):
             pair.authorize(caller, False)
             return pair.target(store, gateway)
+
+        @app.post("/arrival/receipt")
+        def recover_transfer(body: Signed, caller: Caller):
+            return pair.recover(store, caller, body)
 
         @app.post("/arrival", status_code=202)
         def receive_transfer(body: Signed, caller: Caller):
