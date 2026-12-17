@@ -244,6 +244,7 @@ CREATE TABLE IF NOT EXISTS guests (
         REFERENCES runs(id,session_id,tenant_id,user_id)
 );
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS last_check timestamptz;
+ALTER TABLE guests ADD COLUMN IF NOT EXISTS terminal_until timestamptz;
 -- Leave pre-upgrade registration times unknown.
 ALTER TABLE guests ADD COLUMN IF NOT EXISTS registered_at timestamptz;
 ALTER TABLE guests ALTER COLUMN registered_at SET DEFAULT clock_timestamp();
@@ -261,7 +262,8 @@ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
-ALTER POLICY release_once ON guests WITH CHECK (released_at IS NOT NULL OR last_check IS NOT NULL);
+ALTER POLICY release_once ON guests WITH CHECK
+    (released_at IS NOT NULL OR last_check IS NOT NULL OR terminal_until IS NOT NULL);
 
 -- The original queued or approval state still occupies its session.
 -- Only a confirmed pause fences claiming. An unfinished command must settle first.
@@ -950,8 +952,8 @@ GRANT UPDATE(generation, approval_until, deadline, followup, mcp_poll_at, mcp_ca
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
 GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens, prompt_tokens, completion_tokens, cached_tokens, invalid_detail) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;
-GRANT SELECT, INSERT, UPDATE(released_at,last_check,reading) ON guests TO polyagent_worker;
-GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at) ON guests TO polyagent_api;
+GRANT SELECT, INSERT, UPDATE(released_at,last_check,reading,terminal_until) ON guests TO polyagent_worker;
+GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at,terminal_until) ON guests TO polyagent_api;
 GRANT SELECT, INSERT ON workspace_revisions TO polyagent_api, polyagent_worker;
 GRANT SELECT(session_id, version, digest, tenant_id, user_id) ON workspace_revisions
     TO polyagent_approver;

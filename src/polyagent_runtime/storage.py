@@ -1894,7 +1894,9 @@ class Store:
                     db.execute(
                         "SELECT scope,digest,expires_at,revoked_at FROM result_shares LIMIT 0"
                     )
-                    db.execute("SELECT run_id, session_id, released_at FROM guests LIMIT 0")
+                    db.execute(
+                        "SELECT run_id, session_id, released_at, terminal_until FROM guests LIMIT 0"
+                    )
                 elif role == "worker":
                     db.execute(
                         "SELECT * FROM guests WHERE registered_at IS NULL AND reading IS NULL LIMIT 0"
@@ -1975,6 +1977,7 @@ class Store:
                                   AND has_table_privilege('guests','INSERT')
                                   AND has_column_privilege('guests','released_at','UPDATE')
                                   AND has_column_privilege('guests','last_check','UPDATE')
+                                  AND has_column_privilege('guests','terminal_until','UPDATE')
                                   AND has_column_privilege(to_regclass('visual_inputs'),'pixels','SELECT')
                                   AND has_table_privilege('model_attempts','INSERT')
                                   AND has_column_privilege('model_attempts','tokens','UPDATE')
@@ -3695,7 +3698,9 @@ class Store:
                                WHEN r.status<>'running' OR s.generation<>r.generation
                                    OR r.lease_until<=statement_timestamp()
                                    OR r.deadline<=statement_timestamp() THEN 'stopping'
-                               WHEN t.id IS NOT NULL THEN 'terminal_ready'
+                               WHEN t.id IS NOT NULL AND g.terminal_until>statement_timestamp()
+                                   THEN 'terminal_ready'
+                               WHEN t.id IS NOT NULL THEN 'terminal_unresponsive'
                                ELSE 'dispatched'
                           END AS state
                    FROM guests g JOIN runs r ON r.id=g.run_id
@@ -6148,7 +6153,8 @@ class Store:
             """SELECT e.data FROM events e JOIN guests g ON g.run_id=e.run_id
             AND g.call_id=e.data->>'call_id'
             WHERE e.kind='terminal.ready' AND e.run_id=%s AND e.generation=%s
-            AND g.call_id=%s AND g.released_at IS NULL""",
+            AND g.call_id=%s AND g.released_at IS NULL
+            AND g.terminal_until>clock_timestamp()""",
             (run["id"], generation, call_id),
         ).fetchone()
         _require(ready, "conflict")
@@ -6670,9 +6676,23 @@ class Store:
                 )
                 previous = output
 
+        refresh_at = 0.0
+
         def handle(frame):
+            nonlocal refresh_at
             with self._leased(run_id, generation) as (db, run):
                 observe(db, run, frame)
+                # A run lease can outlive its serial connection. Only actual
+                # terminal frames refresh admission, never a client request.
+                now = time.monotonic()
+                if "pid" in frame and now >= refresh_at:
+                    updated = db.execute(
+                        """UPDATE guests SET terminal_until=clock_timestamp()+interval '4 seconds'
+                        WHERE run_id=%s AND call_id=%s AND generation=%s AND released_at IS NULL""",
+                        (run_id, call["id"], generation),
+                    )
+                    _require(updated.rowcount == 1, "conflict")
+                    refresh_at = now + 1
                 row = db.execute(
                     """SELECT i.data FROM events i WHERE i.run_id=%s
                     AND i.kind='terminal.input' AND i.generation=%s AND i.data->>'call_id'=%s

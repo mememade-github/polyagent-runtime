@@ -618,6 +618,7 @@ def test_worker_death_reaps_only_the_original_guest(db, interactive):
     import time
 
     from polyagent_runtime import executor as backend
+    from polyagent_runtime.workspace import Control
 
     if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
         pytest.skip("Requires KVM")
@@ -696,6 +697,28 @@ store.execute_workspace(rid,generation,call,executor)
         with pytest.raises(backend.ExecutionError, match="wrong_container"):
             Executor(OTHER, 991).reclaim(cid, slot["daemon_id"])
         assert backend._present(cid) == cid
+        if interactive:
+            # The worker died with a valid run lease and no final receipt.
+            end = time.monotonic() + 8
+            while store.jobs(owner, run_id=run)["items"][0]["state"] == "terminal_ready":
+                assert time.monotonic() < end
+                time.sleep(0.1)
+            assert store.jobs(owner, run_id=run)["items"][0]["state"] == "terminal_unresponsive"
+            control = Control(
+                call_id=operation["id"],
+                generation=job["generation"],
+                id=uuid4().hex,
+                action="resize",
+                rows=30,
+                columns=92,
+            )
+            with pytest.raises(StorageError, match="conflict"):
+                store.terminal_input(owner, run, control, "operator")
+            if interactive == "service":
+                with pytest.raises(StorageError, match="conflict"):
+                    store.read_preview(owner, run, grant_id, "review")
+            assert not any(e["kind"] == "terminal.input" for e in store.events(owner, run))
+            assert not store.reap_guest(executor)
         with store._transaction("worker", owner) as conn:
             conn.execute("UPDATE runs SET lease_until=clock_timestamp() WHERE id=%s", (run,))
         if interactive == "service":

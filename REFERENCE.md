@@ -1440,7 +1440,8 @@ To recover a lost run ID, call `GET /jobs`. Follow a non-null `next` session ID 
 | State | What the record establishes |
 | --- | --- |
 | `dispatched` | The worker registered a guest and recorded the dispatch. The program may still be starting. |
-| `terminal_ready` | The worker observed a terminal in this generation. Use the call ID and generation together. Every [control](#interactive-terminals) still needs a live grant. |
+| `terminal_ready` | The worker recently received a terminal frame in this generation. Use the call ID and generation together. Every [control](#interactive-terminals) still needs a live grant. |
+| `terminal_unresponsive` | The last frame confirmation expired. New controls, preview grants and reads return 409 while the connection is unconfirmed. Poll again or cancel the run. Release and the command outcome are still unknown. |
 | `stopping` | The run, lease or deadline no longer permits this dispatch. Cleanup remains unconfirmed. |
 | `released` | The worker recorded guest release. Read `released_at` and the separate `outcome` in the run's jobs view. A null outcome means there is no committed result yet. |
 
@@ -1473,7 +1474,9 @@ Stop all old services and [migrate](#persistent-database) before enabling backgr
 
 ### Interactive terminals
 
-Run the migration and rebuild the [guest image](#disposable-kvm-executor) before using this tool. A workspace agent may propose `open_terminal` with arguments such as `{"argv":["python","-i"],"rows":24,"columns":80}`. Review the image, snapshot, dimensions and command before granting the `interactive` effect. The worker stays attached for the duration of the command. There is no host shell, separate network endpoint or persistent login.
+Drain active terminals, migrate the database and upgrade the API, workers and background supervisors together. A worker refreshes the terminal window at most once per second on incoming frames. Confirmation expires after four seconds, independently of the run lease. A stalled connection can recover with another frame. A worker can die inside that window. Check acknowledgements even when the terminal is listed as ready. An earlier input retry can return its recorded ID without a new dispatch.
+
+Build the [guest image](#disposable-kvm-executor) before using this tool. A workspace agent may propose `open_terminal` with arguments such as `{"argv":["python","-i"],"rows":24,"columns":80}`. Review the image, snapshot, dimensions and command before granting the `interactive` effect. The worker stays attached for the duration of the command. There is no host shell, separate network endpoint or persistent login.
 
 Read [run events](#http-example) with the owner's credential. Wait for `terminal.ready`. Keep its `data.call_id` and top-level `generation` together. The PID only identifies a process inside this guest. To reconnect during the call, fetch events with the last observed sequence number in `Last-Event-ID`. Render `terminal.output` strings as untrusted text. The offset counts previously delivered characters. A PTY combines stdout and stderr and may echo input. The ordinary `run_command` path keeps the two streams separate.
 
