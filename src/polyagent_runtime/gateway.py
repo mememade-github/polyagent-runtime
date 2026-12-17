@@ -751,6 +751,7 @@ class Gateway:
             "stream_options": {"include_usage": True},
             "max_tokens": max_tokens,
         }
+        required_name = None
         if tools is not None:
             # Every definition is strict. There is no switch and no retry without it.
             if not isinstance(tools, list) or not tools:
@@ -763,7 +764,14 @@ class Gateway:
                     or definition["function"].get("strict") is not True
                 ):
                     raise GatewayError("strict_required")
-            if tool_choice not in (None, "auto", "none"):
+            if tool_choice == "required":
+                # The caller has selected the operation. Messages can only encode auto or none.
+                required_name = tools[0]["function"].get("name")
+                if self.wire != "chat" or len(tools) != 1:
+                    raise GatewayError("invalid_tool_choice")
+                if not isinstance(required_name, str) or not required_name.strip():
+                    raise GatewayError("invalid_tools")
+            elif tool_choice not in (None, "auto", "none"):
                 raise GatewayError("invalid_tool_choice")
             request.update(tools=tools, parallel_tool_calls=False)
             if tool_choice is not None:
@@ -808,4 +816,11 @@ class Gateway:
                 "chat/completions", body, expected=expected, on_text=on_text, max_tokens=max_tokens
             )
         stream = self._request("chat/completions", body, expected=expected)
-        return _completion(stream, tools=tools is not None, max_tokens=max_tokens)
+        reply = _completion(stream, tools=tools is not None, max_tokens=max_tokens)
+        if required_name is not None and (
+            reply.call is None
+            or reply.call["name"] != required_name
+            or not reply.call["id"].strip()
+        ):
+            raise GatewayError("invalid_tool_call", reply.usage_total, reply.detail)
+        return reply

@@ -473,6 +473,63 @@ ARGS = '{"path": "/memories/note.txt", "version": 1}'
 CALL = {"id": "call-1", "name": "read_document", "arguments": ARGS}
 
 
+def test_required_sends_one_strict_chat_function_and_preserves_its_identity():
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, headers=HEADERS, content=tool_call(ARGS, pieces=3))
+
+    result = client(respond).complete(MESSAGES, max_tokens=8, tools=[TOOL], tool_choice="required")
+    (request,) = sent
+    assert request["tool_choice"] == "required" and request["parallel_tool_calls"] is False
+    assert request["tools"] == [TOOL] and result.call == CALL
+
+    def unexpected(request):
+        pytest.fail("unrepresentable choice reached transport")
+
+    for tools in (None, [], [TOOL, TOOL], [{"type": "function", "function": {"strict": True}}]):
+        with pytest.raises(GatewayError, match="invalid_tool"):
+            client(unexpected).complete(MESSAGES, max_tokens=8, tools=tools, tool_choice="required")
+    messages = Gateway(URL, MODEL, KEY, transport=httpx.MockTransport(unexpected), wire="messages")
+    with pytest.raises(GatewayError, match="invalid_tool_choice"):
+        messages.complete(
+            MESSAGES,
+            max_tokens=8,
+            tools=[TOOL],
+            tool_choice="required",
+            deployment="d",
+            upstream=URL,
+        )
+
+
+@pytest.mark.parametrize(
+    "stream,code",
+    [
+        (TEXT + STOP + USAGE + DONE, "invalid_tool_call"),
+        (tool_call(ARGS, name="other", usage={"total_tokens": 7}), "invalid_tool_call"),
+        (tool_call(ARGS, call_id="", usage={"total_tokens": 7}), "invalid_tool_call"),
+        (tool_call(ARGS, finish="length", usage={"total_tokens": 7}), "truncated"),
+        (
+            event(choices=[choice({"tool_calls": [{"index": 0}, {"index": 1}]}, "tool_calls")])
+            + USAGE
+            + DONE,
+            "parallel_calls",
+        ),
+    ],
+)
+def test_required_rejects_an_unusable_reply_without_retry(stream, code):
+    sent = []
+
+    def respond(request):
+        sent.append(request)
+        return httpx.Response(200, headers=HEADERS, content=stream)
+
+    with pytest.raises(GatewayError, match=code) as failure:
+        client(respond).complete(MESSAGES, max_tokens=8, tools=[TOOL], tool_choice="required")
+    assert failure.value.usage == 7 and len(sent) == 1
+
+
 def test_tool_stream_variants():
     tools = {"tools": [TOOL], "tool_choice": "auto"}
     # A valid call split across chunks, ending in tool_calls or (some engines) stop.
