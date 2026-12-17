@@ -453,6 +453,58 @@ def cell_output(encoded, file):
         return {"status": "invalid_reply"}
 
 
+class Repair(Arguments):
+    """The owner identifies one source file and a reproducible symptom, never a fix."""
+
+    path: str = Field(min_length=1, max_length=256)
+    failure_stdout: str | None = Field(default=None, min_length=1, max_length=INLINE_OUTPUT_LIMIT)
+    failure_stderr: str | None = Field(default=None, min_length=1, max_length=INLINE_OUTPUT_LIMIT)
+
+    def requirement(self, check):
+        """Pin only the digest. A Python error must be the specified test's own assertion."""
+        if (self.failure_stdout is None) == (self.failure_stderr is None):
+            raise WorkspaceError("invalid_check")
+        symptom = self.failure_stdout or self.failure_stderr
+        if (
+            not symptom.strip()
+            or "\ufffd" in symptom
+            or "\x00" in symptom
+            or SECRET.search(symptom)
+        ):
+            raise WorkspaceError("invalid_check")
+        if self.failure_stderr:
+            if len(check.argv) < 2 or not re.fullmatch(
+                r"Traceback \(most recent call last\):\n"
+                rf'  File "/work/{re.escape(check.argv[1])}", line [1-9][0-9]*, in <module>\n'
+                r"(?:    [^\n]*\n)*AssertionError(?:: [^\n]*)?\n",
+                symptom,
+            ):
+                raise WorkspaceError("invalid_check")
+        elif symptom == check.expected_stdout:
+            raise WorkspaceError("invalid_check")
+        return {
+            "path": self.path,
+            "stream": "stderr" if self.failure_stderr else "stdout",
+            "failure_sha256": _hash(symptom),
+        }
+
+
+def reproduced(repair, command):
+    """An unexpected exit alone is not a diagnosis. Require the exact complete observation."""
+    stream = repair["stream"]
+    assertion = stream == "stderr"
+    return (
+        command.get("status") == "exited"
+        and type(command.get("code")) is int
+        and command["code"] in ((1,) if assertion else (0, 1))
+        and command.get("stdout" if assertion else "stderr") == ""
+        and not command.get("output_withheld")
+        and command.get("stdout_truncated") is False
+        and command.get("stderr_truncated") is False
+        and _hash(command.get(stream)) == repair["failure_sha256"]
+    )
+
+
 class Check(Command):
     """Owner-supplied exact text observation for one required argument vector."""
 

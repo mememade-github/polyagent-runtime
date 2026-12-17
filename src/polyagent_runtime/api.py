@@ -39,7 +39,7 @@ from .storage import (
     _digest,
 )
 from .submissions import Receiver, Submissions
-from .workspace import Check, Control, Preview, ReadOutput
+from .workspace import Check, Control, Preview, ReadOutput, Repair
 from .workstation import Selection
 
 
@@ -179,6 +179,7 @@ class Start(Input):
     prompt: str = Field(min_length=1, max_length=4096)
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
+    repair: Repair | None = None
     required_checks: list[Check] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
     exact_result: ExactResult | None = None
     required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
@@ -720,6 +721,7 @@ def create_app(
             mcp_roots=body.mcp_roots,
             mcp_sampling=body.mcp_sampling,
             allow_questions=body.allow_questions,
+            repair=body.repair,
             required_checks=body.required_checks,
             limits=body.limits,
             exact_result=body.exact_result,

@@ -1712,6 +1712,35 @@ If the model answers before all checks have run on the latest revision, the work
 
 Check `checks` on the run. For each vector, compare the latest tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
 
+### Repair a known workspace failure
+
+For an agent run on an existing workspace, use this request when you know the broken file and the exact symptom. Supply a separate Python test that exercises that file. Review its contents before granting execution.
+
+```json
+{
+  "prompt": "Repair addition in calc.py without changing the test.",
+  "workspace": true,
+  "max_tool_calls": 4,
+  "repair": {"path": "calc.py", "failure_stdout": "3\n"},
+  "required_checks": [
+    {"argv": ["python", "check.py"], "expected_stdout": "11\n"}
+  ]
+}
+```
+
+Migrate the database and upgrade the API and workers together. Deploy the inference gateway with strict single-call support for `required` first. Check that an upgraded worker can take a repair. Older workers cannot see these jobs in the migrated queue. Drain them before rolling back. Install a policy permitting all three operations and the internal Chat Completions deployment. The proxy must be on loopback or an internal service name. Messages and alternate deployments cannot take over the proposal.
+
+Use one existing source file of at most 2,048 characters and one required Python command. Omit other task modes, required reads, partial output and exact delivery. Pin one complete nonblank failure example of at most 1,024 characters, including line endings.
+
+- `failure_stdout` must differ from the expected output. The test must exit with 0 or 1 and empty standard error.
+- For a top-level assertion in the test, replace `failure_stdout` with `failure_stderr`. Supply the full Python traceback, including the single frame under `/work/`, the final `AssertionError` line and any message. The test must exit with 1 and empty standard output.
+
+Approve the check first. A pass ends the run immediately. The worker requests the source only on a complete match to the failure example. Any other failure ends the run without a repair. After the approved read (`approval.origin` is `repair_read`), one model request can propose a literal replacement. `required_proposal` means the model was required to use the patch tool. If the approval includes `replaces`, `origin` identifies the initial proposal and `by` identifies the editor of the current arguments. Inspect the actual change and reject guesses and hard-coded answers. An empty or invalid proposal ends the run without writing. Approve the same test again on the edited revision.
+
+The sender receives a pass statement naming the tested revision. Inspect the command receipt and compare [workspace revisions](#session-workspaces) before relying on the change. Check independent inputs. A failed retest leaves the approved edit as the current version for the next run. To restore the earlier files, submit that snapshot with the latest version as the precondition.
+
+Keep the policy version fixed through delivery. Repairs are isolated from conversation history and checkpoints. If a worker loses the proposal after dispatch, inspect the run before submitting a new request. Recovery cannot dispatch another proposal. For exploratory tasks without a known symptom, omit `repair` and review the agent's ordinary proposals.
+
 ### Evaluate recorded tasks
 
 Use a trusted control host with a local API and a session owner's credential in `RUNTIME_REVIEW_TOKEN`. Keep the reference files and reports outside agent access. This command only reads the API. It works without a model, database login or KVM device on the control host.

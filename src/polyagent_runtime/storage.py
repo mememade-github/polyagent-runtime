@@ -35,7 +35,7 @@ from . import (
 )
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
-from .gateway import GatewayError, TokenDetail
+from .gateway import GatewayError, TokenDetail, _endpoint, _internal
 from .git_snapshot import GitSource, SnapshotError
 from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
 from .telemetry import tool_span
@@ -225,7 +225,7 @@ def _history_pairs(db, session_id, mode, workspace_image, after):
                    FROM events q JOIN events s USING(run_id)
                    WHERE q.session_id=%s AND q.kind='run.queued' AND q.data->>'mode'=%s
                      AND (q.data->>'workspace_image') IS NOT DISTINCT FROM %s
-                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop' OR q.data ? 'exact_result')
+                     AND NOT (q.data ? 'planning' OR q.data ? 'task' OR q.data ? 'desktop' OR q.data ? 'exact_result' OR q.data ? 'repair')
                      AND q.data #> '{channel,speech}' IS NULL
                      AND q.data #> '{channel,frame}' IS NULL
                      AND s.kind='run.succeeded' AND s.seq>%s
@@ -267,7 +267,7 @@ def _checkpoint_text(db, run, request, boundary):
               AND a.kind IN ('run.succeeded','run.failed','run.cancelled','approval.rejected','approval.expired')
               AND q.data->>'mode'='agent' AND q.data->>'recipient'=%s
               AND q.data->>'workspace_image' IS NOT DISTINCT FROM %s
-              AND NOT (q.data ?| ARRAY['planning','task','desktop','channel','exact_result'])
+              AND NOT (q.data ?| ARRAY['planning','task','desktop','channel','exact_result','repair'])
             ORDER BY a.seq""",
             (
                 version,
@@ -309,6 +309,8 @@ def _sent_history(db, run, messages):
 
 
 def _check_context_version(request, version):
+    if "repair" in request:
+        _require(request["repair_policy"] == version, "policy_changed")
     if hook := request.get("patch_hook"):
         _require(hook["policy"] == version, "policy_changed")
     if pin := request.get("procedure"):
@@ -1052,7 +1054,10 @@ def _approved(db, run):
 
 
 def _limits(db, run):
-    return Limits(**_event(db, run, "run.queued").get("limits", {}))
+    request = _event(db, run, "run.queued")
+    limits = Limits(**request.get("limits", {}))
+    # A recovered worker must not dispatch a second proposal for the same read.
+    return limits.model_copy(update={"requests": 1}) if "repair" in request else limits
 
 
 def _meter(db, run, *, shared=False):
@@ -1130,7 +1135,10 @@ def _budget(db, plan_id):
     }
 
 
-def _followup_requests(request):
+def _followup_requests(request, call):
+    if "repair" in request:
+        # The approved source read is the only step followed by a model request.
+        return int(call["name"] == "workspace_read")
     return 1 if "exact_result" not in request or "mcp_sampling" in request else 0
 
 
@@ -1320,9 +1328,48 @@ def _procedure_scope(db, run, request):
         )
 
 
+def _repair_recipient(db, request):
+    _check_context_version(request, authorization.current(db)[0])
+    actor = access.active.get()
+    _require(not actor or actor.actor == request["recipient"], "policy_access")
+
+
+def _repair_scope(db, run, request, call):
+    """Constrain new proposals, operator corrections and replay to the same operation."""
+    _check_context_version(request, authorization.current(db)[0])
+    repair = request["repair"]
+    history = _completed(db, run)
+    index = next((i for i, (c, _, _) in enumerate(history) if c["id"] == call["id"]), len(history))
+    args = _arguments(call)
+    if index in (0, 3):
+        return call["name"] == "run_command" and args == {
+            "argv": request["required_checks"][0]["argv"]
+        }
+    if index not in (1, 2) or not ws.reproduced(repair, history[0][1]["result"]["command"]):
+        return False
+    if index == 1:
+        return call["name"] == "workspace_read" and args == {"path": repair["path"], "offset": 0}
+    if call["name"] != "workspace_patch":
+        return False
+    changes = ws.Patch.model_validate(args).changes
+    if len(changes) != 1:
+        return False
+    change = changes[0]
+    return (
+        change.kind == "replace"
+        and change.path == repair["path"]
+        and change.before
+        and change.before in history[1][1]["result"]["text"]
+        and change.after.strip()
+        and change.after != change.before
+    )
+
+
 def _task_scope(db, run, request, call):
     """Validate against the operator's pinned operations, including on revision and replay."""
     _require(("desktop" in request) == (call["name"] in desktop.TOOLS), "outside_task")
+    if "repair" in request:
+        _require(_repair_scope(db, run, request, call), "outside_task")
     if pin := request.get("procedure"):
         _procedure_scope(db, run, request)
         prior = _completed(db, run)
@@ -1665,6 +1712,8 @@ class Store:
                 db.commit()
             db.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier("polyagent_" + role)))
             db.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
+            if role == "worker":
+                db.execute("SET LOCAL app.repair_worker = 'v1'")
             if snapshot:
                 db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             if owner is not None:
@@ -2369,6 +2418,7 @@ class Store:
         browser_upload: bool = False,
         desktop_name: str | None = None,
         allow_questions: bool = False,
+        repair: ws.Repair | None = None,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
         exact_result: ExactResult | None = None,
@@ -2553,6 +2603,32 @@ class Store:
                 request["required_checks"] = [c.requirement() for c in required_checks]
             except (ws.WorkspaceError, ExecutionError):
                 raise StorageError("invalid_check") from None
+        if repair is not None:
+            _require(
+                isinstance(repair, ws.Repair)
+                and recipient
+                and not (channel or workstation or arrival or memory or checkpoint)
+                and workspace
+                and len(required_checks or []) == 1
+                and max_tool_calls >= 4
+                and not (
+                    task
+                    or planning
+                    or procedure
+                    or required_reads
+                    or exact_result
+                    or mcp
+                    or browser
+                    or allow_questions
+                    or partial_output
+                )
+                and not required_checks[0].expected_artifact_sha256,
+                "invalid_check",
+            )
+            try:
+                request["repair"] = repair.requirement(required_checks[0])
+            except ws.WorkspaceError:
+                raise StorageError("invalid_check") from None
         if task is not None:
             _require(
                 isinstance(task, Assignment)
@@ -2653,6 +2729,7 @@ class Store:
                     "workspace_guide",
                     "mcp_policy",
                     "patch_hook",
+                    "repair_policy",
                     "continuity_version",
                     "context_plan",
                     "context_summary",
@@ -2791,11 +2868,30 @@ class Store:
                         "digest": original["digest"],
                     }
             if workspace:
-                initial = _snapshot(db, session_id, body=bool(mcp_roots))
+                initial = _snapshot(db, session_id, body=bool(mcp_roots or repair))
+                if repair:
+                    argv = required_checks[0].argv
+                    _require(
+                        len(argv) >= 2
+                        and argv[0] == "python"
+                        and not argv[1].startswith("-")
+                        and argv[1].endswith(".py")
+                        and argv[1] in initial["files"]
+                        and repair.path in initial["files"]
+                        and 0 < len(initial["files"][repair.path]) <= 2048
+                        and repair.path not in argv
+                        and not any(
+                            part.lower() in ws.PROTECTED for part in repair.path.split("/")
+                        ),
+                        "invalid_check",
+                    )
                 if mcp_roots:
                     _require(mcp_roots.present(initial["files"]), "invalid_root")
                 request.update(input_revision=initial["version"], input_digest=initial["digest"])
                 revision, rules = authorization.current(db)
+                if repair:
+                    _require(rules, "policy_access")
+                    request["repair_policy"] = revision
                 subject = rules and rules.subject(owner, recipient)
                 if rules and (hook := rules.patch_binding(subject, revision)):
                     request["patch_hook"] = hook
@@ -2819,7 +2915,7 @@ class Store:
                 not opening
                 and mode == "agent"
                 and recipient
-                and not (planning or task or desktop_name or channel or exact_result)
+                and not (planning or task or desktop_name or channel or exact_result or repair)
             ):
                 row = db.execute(
                     """SELECT q.data->'context_plan' AS plan FROM sessions s
@@ -2867,8 +2963,8 @@ class Store:
             try:
                 run = db.execute(
                     """INSERT INTO runs(session_id,tenant_id,user_id,request_key,request_digest,mode,
-                       workspace_image,plan_id,deadline,parent_session,browser,desktop_binding)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+                       workspace_image,plan_id,deadline,parent_session,browser,desktop_binding,repair)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                     (
                         session_id,
                         *owner,
@@ -2881,6 +2977,7 @@ class Store:
                         parent,
                         browser,
                         request.get("desktop", {}).get("binding"),
+                        repair is not None,
                     ),
                 ).fetchone()
             except psycopg.Error as exc:
@@ -3073,6 +3170,8 @@ class Store:
                 (run_id,),
             ).fetchone()
             success = _event(db, run, "run.succeeded")
+            if success and "repair" in request:
+                _repair_recipient(db, request)
             if success and "exact_result" in request:
                 _require(success["result"] == _exact_value(db, run, request), "conflict")
             failure = _event(db, run, "run.failed")
@@ -3223,6 +3322,9 @@ class Store:
             ).fetchone()
             _require(row, "not_found")
             _require(row["recipient"] == recipient, "recipient_mismatch")
+            request = _event(db, row, "run.queued")
+            if "repair" in request and row["status"] == "succeeded":
+                _repair_recipient(db, request)
             self._receipt_for(db, owner, row, recipient, event_id)
 
     def channel_delivery(self, owner, recipient, key, reply, event_id, *, playback=None):
@@ -3325,6 +3427,10 @@ class Store:
                 (run_id, after),
             ).fetchall()
             request = _event(db, run, "run.queued")
+            if "repair" in request and any(
+                r["kind"] in ("answer.deferred", "run.succeeded") for r in rows
+            ):
+                _repair_recipient(db, request)
             if "exact_result" in request:
                 _exact_events(db, run, request, rows)
             if any(r["kind"] == "model.partial" for r in rows):
@@ -3846,6 +3952,7 @@ class Store:
                 "browser_interactions": request.get("browser_interactions", False),
                 "browser_upload": request.get("browser_upload", False) and self.browser,
                 "browser_collection": request.get("browser_collection", False) and self.browser,
+                "repair": request.get("repair"),
                 "check_commands": [c["argv"] for c in request.get("required_checks", [])],
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
@@ -3953,6 +4060,21 @@ class Store:
             if run_id is not None:
                 _require(_unfenced(db, run_id), "conflict")
             current, rules = authorization.current(db)
+            if run_id is not None:
+                request = _event(db, {"id": run_id}, "run.queued")
+                if request and "repair" in request:
+                    _check_context_version(request, current)
+                    _require(
+                        rules
+                        and any(
+                            t.proxy() == destination
+                            and not t.wire
+                            and not t.external
+                            and _internal(_endpoint(t.url).host)
+                            for t in rules.targets.values()
+                        ),
+                        "policy_destination",
+                    )
             if version is not None and current != version:
                 raise GatewayError("policy_changed")
             if rules and not any(t.proxy() == destination for t in rules.targets.values()):
@@ -4008,7 +4130,8 @@ class Store:
             route = rules.alternates.get(source)
             info = {"attempt": ordinal, "error": error, "version": current, "source": source}
             if not route or any(
-                key in queued for key in ("workstation", "arrival", "procedure", "mcp_sampling")
+                key in queued
+                for key in ("workstation", "arrival", "procedure", "mcp_sampling", "repair")
             ):
                 self._append(db, run, "model.overload", {**info, "decision": "no_alternate"})
                 return None
@@ -4101,8 +4224,19 @@ class Store:
             summary = None
             policy_seq = None
             visual = None
+            request = _event(db, run, "run.queued")
+            if "repair" in request:
+                _check_context_version(request, version)
+                _require(not replacement and names == {"workspace_patch"}, "policy_tool")
+                target = rules and rules.resolve(destination)
+                _require(
+                    target
+                    and not rules.targets[target].external
+                    and not rules.targets[target].wire
+                    and _internal(_endpoint(rules.targets[target].url).host),
+                    "policy_destination",
+                )
             if rules:
-                request = _event(db, run, "run.queued")
                 if request.get("mcp") or request.get("patch_hook"):
                     _check_context_version(request, version)
                 _procedure_scope(db, run, request)
@@ -4440,7 +4574,9 @@ class Store:
         try:
             _require(_time_remaining(db, pending), "time_limit")
             request = _event(db, pending, "run.queued")
-            _capacity(db, pending, additional=_followup_requests(request))
+            _capacity(
+                db, pending, additional=_followup_requests(request, _approval(db, pending)["call"])
+            )
         except StorageError as exc:
             if str(exc) not in LIMIT_ERRORS:
                 raise
@@ -4637,7 +4773,7 @@ class Store:
                 )
             _task_scope(db, run, request, call)
             if request["mode"] == "agent":
-                _capacity(db, run, additional=_followup_requests(request))
+                _capacity(db, run, additional=_followup_requests(request, call))
             previous = _approved(db, run)
             step = previous["step"] + 1 if previous else 1
             _require(step <= request.get("max_tool_calls", 1), "conflict")
@@ -4744,6 +4880,8 @@ class Store:
                 "attempts": attempts,
                 **({"origin": "required_check"} if required_check else {}),
             }
+            if "repair" in request and not required_check:
+                data["origin"] = "repair_read" if step == 2 else "required_proposal"
             self._append(db, run, "input.requested" if question else "approval.requested", data)
             db.execute(
                 """UPDATE runs SET status='awaiting_approval', worker=NULL, lease_until=NULL,
@@ -4863,7 +5001,7 @@ class Store:
             _require(current["effect"] != "input", "conflict")
             old = current["call"]
             _require("exact_result" not in old, "exact_mismatch")
-            _capacity(db, run)
+            _capacity(db, run, additional=_followup_requests(_event(db, run, "run.queued"), old))
             _require(_arguments(old) != args, "unchanged")
             call = {"id": str(uuid4()), "name": old["name"], "policy": old["policy"]}
             if old["name"] == "read_document":
@@ -4914,6 +5052,7 @@ class Store:
                 "replaces": approval_id,
                 "by": by,
                 "basis": "revise_flag",
+                **({"origin": current["origin"]} if "origin" in current else {}),
             }
             self._append(db, {**run, "worker": by}, "approval.revised", revision)
             _require(_time_remaining(db, run), "time_limit")
@@ -6364,7 +6503,7 @@ class Store:
                 == {"version": call["version"], "digest": call["workspace_sha256"]},
                 "conflict",
             )
-            _capacity(db, run)
+            _capacity(db, run, additional=_followup_requests(_event(db, run, "run.queued"), call))
 
         def phase(name, view, alias):
             program = programs[alias]
@@ -6482,9 +6621,12 @@ class Store:
                 and call["image"] == run["workspace_image"],
                 "conflict",
             )
-            _task_scope(db, run, _event(db, run, "run.queued"), call)
+            request = _event(db, run, "run.queued")
+            _task_scope(db, run, request, call)
             receipt = _receipt(db, run, approved)
             if receipt:
+                if "repair" in request:
+                    _tool_authority(db, run, call, prior=approved)
                 return receipt["result"]
             started = db.execute(
                 """SELECT 1 FROM events WHERE run_id=%s AND kind='tool.started'
@@ -6493,7 +6635,7 @@ class Store:
             ).fetchone()
             _require(not started, "command_unresolved")
             _tool_authority(db, run, call, prior=approved)
-            _capacity(db, run, additional=int("exact_result" not in call))
+            _capacity(db, run, additional=_followup_requests(request, call))
             _require(not _expired(db, approved), "expired")
             raw = {key: call[key] for key in ("id", "name", "args", "policy")}
             bound, tree, updated = self._workspace_target(db, run, raw)
@@ -6556,7 +6698,7 @@ class Store:
                     and snapshot["digest"] == call["workspace_sha256"],
                     "conflict",
                 )
-                _capacity(db, run)
+                _capacity(db, run, additional=_followup_requests(request, call))
                 owner = (run["tenant_id"], run["user_id"])
                 db.execute(
                     """INSERT INTO guests(run_id,session_id,tenant_id,user_id,call_id,
@@ -6798,7 +6940,10 @@ class Store:
             request = _event(db, run, "run.queued")
             if "exact_result" in request:
                 result = _exact_value(db, run, request)
-            _require(isinstance(result, str) and "\x00" not in result)
+            if "repair" in request:
+                _check_context_version(request, authorization.current(db)[0])
+            else:
+                _require(isinstance(result, str) and "\x00" not in result)
             if approved := _approved(db, run):
                 _require(_receipt(db, run, approved), "conflict")
             if _read_evidence(db, run)["missing"]:
@@ -6816,6 +6961,8 @@ class Store:
                 if any(c["status"] != "passed" for c in checks):
                     self._stop(db, run, "required_check_failed", tokens)
                     return
+                if "repair" in request:
+                    result = f"Check passed on workspace revision {revision['version']}."
             answer = {"result": result, **tokens}
             if "exact_result" in request:
                 answer["untrusted"] = True

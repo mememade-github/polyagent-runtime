@@ -174,6 +174,9 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_image text CHECK (
 -- A claimant cannot see the submitted event before binding its owner.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS browser boolean NOT NULL DEFAULT false
     CHECK (NOT browser OR workspace_image IS NOT NULL);
+-- A pre-repair worker must not interpret a pinned repair as an ordinary agent run.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS repair boolean NOT NULL DEFAULT false
+    CHECK (NOT repair OR workspace_image IS NOT NULL);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS desktop_binding text
     CHECK (desktop_binding IS NULL OR (mode='agent' AND workspace_image IS NULL));
 -- Only a grant can route a call to the command supervisor. Keep routing
@@ -823,6 +826,11 @@ BEGIN
     -- transaction to that owner before accessing any session data.
     BEGIN
         CREATE POLICY queue_access ON runs TO polyagent_worker USING (true);
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+        CREATE POLICY repair_worker ON runs AS RESTRICTIVE FOR SELECT TO polyagent_worker
+            USING (NOT repair OR current_setting('app.repair_worker', true) = 'v1');
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
     BEGIN

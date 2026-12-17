@@ -337,6 +337,32 @@ class Worker:
                         run, generation, None, usage.total, usage_partial=usage.partial
                     )
                     return True
+                if job.get("repair") and (
+                    not job["approved"] or job["approved"]["name"] != "workspace_read"
+                ):
+                    # The check and the source path are already specified by the owner.
+                    # Only the replacement requires a model proposal after the approved read.
+                    approved = job["approved"]
+                    result = execute(approved) if approved else None
+                    call = self.store.pending_check(run, generation)
+                    if job["step"] == 1 and ws.reproduced(job["repair"], result["command"]):
+                        call = {
+                            "id": str(uuid4()),
+                            "name": "workspace_read",
+                            "policy": ws.POLICY,
+                            "args": {"path": job["repair"]["path"], "offset": 0},
+                        }
+                    if call:
+                        self.store.request_approval(
+                            run,
+                            generation,
+                            call,
+                            APPROVAL_SECONDS,
+                            required_check=call["name"] == "run_command",
+                        )
+                    else:
+                        self.store.finish(run, generation, None, None)
+                    return True
                 if job.get("frame") or job.get("speech"):
                     gateway = _RunGateway(self.gateway, self.store, run, generation)
                     try:
