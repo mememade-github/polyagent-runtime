@@ -102,6 +102,9 @@ def test_text_service_without_tools(service):
         assert store.get_run(OWNER, run)["status"] == "failed"
         assert len(fake.requests) == 2
         for request in fake.requests:
+            instruction, prompt = request["messages"]
+            assert instruction["role"] == "system" and "plain text" in instruction["content"]
+            assert prompt == {"role": "user", "content": event.prompt}
             assert not {"tools", "parallel_tool_calls", "tool_choice"} & request.keys()
         attachment = event.model_copy(update={"message": "file", "files": {"a.txt": "7"}})
         direct = channels.Message(kind="direct", message="direct", prompt=event.prompt)

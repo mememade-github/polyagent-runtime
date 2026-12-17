@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from test_authorization import OWNER, instance  # noqa: F401
 from test_channels import system  # noqa: F401
 
-from polyagent_runtime.channels import Query, Receipt
+from polyagent_runtime.channels import Message, Query, Receipt
 from polyagent_runtime.voice import BLOCK, Playback, capture, play
 
 PCM = b"\x82\x21\x88\x55" * BLOCK
@@ -66,6 +66,30 @@ def ready(exchange, worker, seq=1):
 def render(answer, rate):
     assert answer == "response" and rate == 16000
     return OUTPUT
+
+
+def test_audio_device_rejects_other_submissions(speech):
+    start, policy, sender, _, _, store, fake, worker = speech
+    channel = sender.caller.channel
+    assert "audio_only" not in channel.model_dump()
+    channel.audio_only = True
+    with pytest.raises(ValueError, match="conflicting_capture_modes"):
+        type(channel)(**channel.model_dump(), frames_only=True)
+    with pytest.raises(ValueError, match="service_cannot_capture"):
+        type(channel)(**channel.model_dump(), service="calendar")
+    store.install_policy(policy, 1)
+    with TestClient(start()) as api:
+        for files in ({}, {"a.txt": "private"}):
+            direct = Message(kind="direct", message="other", prompt="test", files=files)
+            assert sender.send(api, direct).status_code == 403
+        assert not worker.once() and not fake.requests
+        exchange = device(api, sender)
+        reply = ready(exchange, worker)
+        state = play(exchange, reply, render, lambda b, s: 0, lambda: True)
+        assert state["status"] == "interrupted" and state["played"] == 0
+        assert exchange(Receipt(message=reply["message"], event_id=reply["event_id"]))[
+            "acknowledged"
+        ]
 
 
 def test_interrupt_and_confirm_once(speech):

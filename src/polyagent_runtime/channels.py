@@ -151,6 +151,8 @@ def handle(store, caller, envelope):
     if source.frames_only:
         # Receipt extends Query. Queries are scoped to this signed source.
         _require(isinstance(body, (Frame, Query)), "role_mismatch")
+    if source.audio_only:
+        _require(isinstance(body, (Listen, Caption, Playback, Query)), "role_mismatch")
     if isinstance(body, Listen):
         with store._transaction("api", owner) as db:
             version, rules = authorization.current(db)

@@ -404,10 +404,21 @@ class Worker:
                     return True
                 if job.get("frame") or job.get("speech") or job.get("service_text"):
                     gateway = _RunGateway(self.gateway, self.store, run, generation)
-                    try:
-                        response = gateway.complete(
-                            [{"role": "user", "content": job["prompt"]}], max_tokens=1024
+                    messages = [{"role": "user", "content": job["prompt"]}]
+                    if job.get("service_text"):
+                        messages.insert(
+                            0,
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Your reply goes directly to an automated consumer. "
+                                    "Follow the requested output format exactly. Use plain text "
+                                    "without Markdown or explanations unless requested."
+                                ),
+                            },
                         )
+                    try:
+                        response = gateway.complete(messages, max_tokens=1024)
                     except GatewayError as exc:
                         usage.add(exc.usage)
                         raise

@@ -45,6 +45,7 @@ class Target(Record):
 
 
 class Channel(Record):
+    audio_only: bool = Field(default=False, exclude_if=lambda v: not v)
     frames_only: bool = Field(default=False, exclude_if=lambda v: not v)
     service: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     provider: Name
@@ -55,7 +56,9 @@ class Channel(Record):
 
     @model_validator(mode="after")
     def check_device(self):
-        if self.frames_only and self.service:
+        if self.audio_only and self.frames_only:
+            raise ValueError("conflicting_capture_modes")
+        if (self.frames_only or self.audio_only) and self.service:
             raise ValueError("service_cannot_capture")
         return self
 

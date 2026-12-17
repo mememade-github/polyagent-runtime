@@ -490,6 +490,8 @@ Expiry limits admission and dispatch. A pending row can retain pixels until a wo
 
 Migrate the database and upgrade all APIs and workers first. Use a trusted [channel device](#receive-a-request-from-a-channel-device). Map `audio` and `caption` in `frames` to the appropriate data classes, and include `audio` in that subject's `capture`. Allow `listen` for local collection, `caption_store` for saving the reviewed text and metadata, `caption` for sending the text to a permitted model, `channel` for the answer and `speaker` for playback. Check each applicable class including the initial class. A policy revision invalidates a pending recording and a queued caption. Keep recording and rendering local. This adapter supplies no speech recognition or synthesis model.
 
+For a dedicated audio device set `"audio_only": true` inside both copies of `channel`. Only listening, reviewed captions, playback, queries and receipts are available. Keep service and frame-only identities separate. Changing this binding changes the signature.
+
 Use the signed exchange above. On the device, implement a bounded read and an interruptible output for 16 kHz mono signed 16-bit little-endian PCM. Both directions allow up to 60 seconds per turn. Supply these callbacks.
 
 * `read(samples)` checks local consent during capture. Return at most the requested samples as bytes. Return empty bytes at the end. Use `permitted()` to check current local permission. Stop the microphone on cancellation, denial or error.
@@ -515,7 +517,7 @@ After disconnection, use `Playback(kind="inspect", message=message, event_id=eve
 
 Run `migrate` before enabling automation. Give the [channel device](#receive-a-request-from-a-channel-device) a dedicated service identity. Include the same stable `service` name in the channel on the credential and on the policy subject. Restrict its purpose, allowed classes, tools and model destinations. A service signs events and schedules. An ordinary device signs direct requests. Neither can approve a tool.
 
-For text-only automation, set the applicable class tools to `[]` and omit files. The worker sends only the signed event or schedule prompt to the authorized model and rejects tool calls. Attachments still require a workspace and permitted tools.
+For text-only automation, set the applicable class tools to `[]` and omit files. The worker adds a plain-text formatting instruction before the signed event or schedule prompt and rejects tool calls. It delivers the model text unchanged. Validate the received format before using it in another program. Attachments still require a workspace and permitted tools.
 
 Use the signed exchange above. For a service notification, send `Event(kind="event", message=external_id, issued=start, expires=end, prompt=instruction, files=files)`. Use integer Unix seconds and a stable ID outside the reserved `s.` prefix. The database admits a new event from `issued` inclusive until `expires` exclusive. A retry with identical contents retrieves the admitted run even after that window. Use the original message ID for polling and receipts.
 
