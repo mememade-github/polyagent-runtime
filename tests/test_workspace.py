@@ -2555,9 +2555,10 @@ def test_background_command_reclaims_committed_receipt_before_agent_continues(db
             store.return_command(run, supervisor["generation"])
         assert model.once()
         assert len(fake.requests) == 1 and fake.requests[0]["tool_choice"] == "none"
-        assert (
-            json.loads(fake.requests[0]["messages"][-1]["content"])["command"]["stdout"] == "121\n"
-        )
+        (replayed,) = [m for m in fake.requests[0]["messages"] if m["role"] == "tool"]
+        assert replayed["tool_call_id"] == call["id"]
+        assert replayed["content"] == receipt["content"]
+        assert json.loads(replayed["content"])["command"]["stdout"] == "121\n"
     assert store.get_run(owner, run)["result"] == "done"
     events = store.events(owner, run)
     assert [e["kind"] for e in events if e["kind"].startswith(("tool.", "command."))] == [
