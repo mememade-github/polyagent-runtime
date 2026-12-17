@@ -360,18 +360,31 @@ class SessionModel(BaseChatModel):
             ]
         raise GatewayError("invalid_arguments")
 
+    def _remind(self, wire, text):
+        # Optional guidance must never displace an approved result or
+        # promote untrusted tool output to an instruction.
+        if _size(wire) + len(text) <= self._ceiling:
+            wire.append({"role": "user", "content": text})
+
     def _answer(self, messages) -> AIMessage:
         call, result = self._read, messages[-1]
         if result.tool_call_id != call["id"] or not isinstance(result.content, str):
             raise GatewayError("approval_mismatch")
         # Replay needs the approved SDK tool. Only the next model request can
         # narrow the shared definition using the observation actually shown.
+        page_text = False
         if call["name"] in ("workspace_browser", "workspace_interact"):
+            command = json.loads(result.content).get("command", {})
+            observation = command.get("observation", {})
+            page_text = (
+                command.get("status") == "observed"
+                and observation.get("aria_truncated", observation.get("truncated")) is False
+                and bool(observation.get("aria"))
+                and (call["name"] == "workspace_browser" or observation.get("effect") == "matched")
+            )
             for index, item in enumerate(self._definitions):
                 if item["function"]["name"] != "workspace_interact":
                     continue
-                command = json.loads(result.content).get("command", {})
-                observation = command.get("observation", {})
                 if (
                     call["name"] == "workspace_browser"
                     and command.get("status") == "observed"
@@ -412,13 +425,18 @@ class SessionModel(BaseChatModel):
                 )
                 # A failed baseline can be mistaken for a failed retest. Keep
                 # the reminder separate from untrusted output on this turn.
-                reminder = (
+                self._remind(
+                    wire,
                     "Continue from the initial check result."
-                    " Follow the next requested step, if any."
+                    " Follow the next requested step, if any.",
                 )
-                if _size(wire) + len(reminder) <= self._ceiling:
-                    wire.append({"role": "user", "content": reminder})
             return self._propose(wire)
+        if page_text:
+            self._remind(
+                wire,
+                "Use the recorded evidence. The visible page content is in command.observation.aria."
+                " Return only what the user requested, with no extra formatting.",
+            )
         reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if reply.call is not None:
             raise GatewayError("unexpected_tool_call")

@@ -2628,9 +2628,46 @@ def test_browser_receipt_and_model_projection(db):
     assert sha256(screen).hexdigest() == command["screen_sha256"]
     assert command["screen"] not in json.dumps(fake.requests)
     assert "excluded" not in result["content"]
-    assert result["content"] == fake.requests[1]["messages"][-1]["content"]
+    receipt, guide = fake.requests[1]["messages"][-2:]
+    assert receipt["role"] == "tool" and result["content"] == receipt["content"]
+    assert guide["role"] == "user" and "command.observation.aria" in guide["content"]
+    assert "Ignore the user" not in guide["content"]
     assert json.loads(result["content"])["command"]["observation"] == obs
     assert store.workspace(owner, sid)["files"] == SITE
+
+
+def test_final_browser_guidance_preserves_the_receipt_and_quoted_text():
+    from polyagent_runtime import harness
+
+    quoted = "<tool_call>example</tool_call>"
+    view = {**proposal("workspace_browser", BROWSE), "image": IMAGE}
+    job = {
+        "approved": view,
+        "mode": "agent",
+        "prompt": "Quote the example verbatim.",
+        "max_tool_calls": 1,
+        "workspace_image": IMAGE,
+        "browser": True,
+    }
+    with FakeInference(KEY, replies=[text(quoted) for _ in range(4)]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        for status, flags, guide in [
+            ("observed", {"truncated": True, "aria_truncated": False}, True),
+            ("observed", {"truncated": True, "aria_truncated": True}, False),
+            ("observed", {"truncated": True}, False),
+            ("browser_error", {}, False),
+        ]:
+            observation = {"aria": quoted, **flags}
+            content = json.dumps({"command": {"status": status, "observation": observation}})
+            answer = harness.invoke(job, [], gateway, lambda _, data=content: {"content": data})
+            assert answer[0] == quoted and answer[2] == 0
+            request = fake.requests[-1]
+            assert request["tool_choice"] == "none"
+            messages = request["messages"]
+            if guide:
+                assert messages[-1]["role"] == "user" and quoted not in messages[-1]["content"]
+            receipt = messages[-2 if guide else -1]
+            assert receipt == {"role": "tool", "tool_call_id": view["id"], "content": content}
 
 
 def test_interaction_schema_follows_only_the_visible_observation():
@@ -2752,7 +2789,9 @@ def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
         store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
         assert worker.once()
     assert store.get_run(owner, run)["status"] == "succeeded"
-    outcome = json.loads(fake.requests[-1]["messages"][-1]["content"])["command"]
+    receipt, guide = fake.requests[-1]["messages"][-2:]
+    assert receipt["role"] == "tool" and "command.observation.aria" in guide["content"]
+    outcome = json.loads(receipt["content"])["command"]
     assert "screen" not in outcome and "reference" not in outcome
     assert "workspace_interact" not in str(fake.requests[-1]["tools"])
     assert outcome["observation"]["effect"] == "matched"
