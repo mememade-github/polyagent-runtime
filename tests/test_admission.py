@@ -177,6 +177,11 @@ def test_a_filtered_queue_cannot_appear_empty(queue):
         assert post().status_code == 503
         with psycopg.connect(queue.dsn) as db:
             db.execute("ALTER POLICY queue_access ON polyagent.runs USING (true)")
+            db.execute("ALTER POLICY repair_worker ON polyagent.runs USING (NOT repair)")
+        assert post().status_code == 503
+        with psycopg.connect(queue.dsn) as db:
+            db.execute("""ALTER POLICY repair_worker ON polyagent.runs
+                       USING (NOT repair OR current_setting('app.repair_worker', true) = 'v1')""")
         assert post().status_code == 202
 
 

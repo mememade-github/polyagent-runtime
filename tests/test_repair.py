@@ -3,6 +3,7 @@
 import json
 from hashlib import sha256
 
+import psycopg
 import pytest
 from fake_inference import text, tool_call
 from test_authorization import OWNER, instance, rules  # noqa: F401
@@ -228,6 +229,25 @@ def test_missing_policy_blocks_repair_before_dispatch(instance):  # noqa: F811
     with pytest.raises(StorageError, match="policy_access"):
         start(instance, target="missing")
     assert not instance[1].requests
+
+
+@pytest.mark.parametrize("tenant,agent", [(1, 2), (2, 1)])
+def test_repair_counts_toward_admission(instance, tenant, agent):  # noqa: F811
+    with psycopg.connect(instance[0].dsn) as db:
+        db.execute(
+            """INSERT INTO polyagent.admission_limits(per_tenant,agent,local_runs,demo)
+               VALUES(%s,%s,1,1)""",
+            (tenant, agent),
+        )
+    store, _, _, run, step, _ = start(instance)
+    with pytest.raises(StorageError, match="queue_full"):
+        store.enqueue(OWNER, None, "ordinary", "next", "agent", recipient="sender")
+    with store._transaction("worker") as db:
+        db.execute("RESET app.repair_worker")
+        assert not db.execute("SELECT id FROM runs WHERE id=%s", (run,)).fetchone()
+    grant(store, step(), "run_command", accept=False)
+    assert store.get_run(OWNER, run)["status"] == "cancelled"
+    assert store.enqueue(OWNER, None, "ordinary", "next", "agent", recipient="sender")
 
 
 def test_mixed_workers_and_external_route(instance):  # noqa: F811

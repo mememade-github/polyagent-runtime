@@ -988,6 +988,7 @@ SET LOCAL ROLE polyagent_worker;
 CREATE OR REPLACE FUNCTION polyagent.check_admission() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
+    prior_visibility text;
     caps polyagent.admission_limits%ROWTYPE;
     pool integer;
     occupied record;
@@ -1013,7 +1014,14 @@ BEGIN
     IF NOT EXISTS (SELECT FROM pg_policies WHERE schemaname='polyagent' AND tablename='runs'
              AND policyname='queue_access' AND permissive='PERMISSIVE' AND cmd IN ('ALL','SELECT')
              AND current_user=ANY(roles) AND qual='true')
+       -- Only the shipped compatibility filter becomes transparent when
+       -- counting. Reject a replacement even under the same name.
+       OR NOT EXISTS (SELECT FROM pg_policies WHERE schemaname='polyagent' AND tablename='runs'
+             AND policyname='repair_worker' AND permissive='RESTRICTIVE' AND cmd='SELECT'
+             AND roles=ARRAY[current_user]::name[]
+             AND qual=$policy$((NOT repair) OR (current_setting('app.repair_worker'::text, true) = 'v1'::text))$policy$)
        OR EXISTS (SELECT FROM pg_policies WHERE schemaname='polyagent' AND tablename='runs'
+             AND policyname<>'repair_worker'
              AND permissive='RESTRICTIVE' AND cmd IN ('ALL','SELECT')
              AND ('public'=ANY(roles) OR EXISTS (
                  SELECT FROM pg_roles WHERE rolname=ANY(roles) AND pg_has_role(oid,'USAGE')))) THEN
@@ -1025,6 +1033,8 @@ BEGIN
     -- Separate volatile queries see both this insert and earlier winners.
     PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.tenant'), hashtext(NEW.tenant_id));
     PERFORM pg_advisory_xact_lock(hashtext('polyagent.admission.mode'), hashtext(NEW.mode));
+    prior_visibility := current_setting('app.repair_worker', true);
+    PERFORM set_config('app.repair_worker', 'v1', true);
     SELECT count(*) AS tenant, count(*) FILTER (WHERE user_id=NEW.user_id) AS owner
         INTO occupied FROM polyagent.runs WHERE tenant_id=NEW.tenant_id
         AND status IN ('queued','running','awaiting_approval');
@@ -1034,6 +1044,7 @@ BEGIN
           AND status IN ('queued','running','awaiting_approval')) > pool THEN
         RAISE EXCEPTION 'queue_full' USING ERRCODE='PA001';
     END IF;
+    PERFORM set_config('app.repair_worker', prior_visibility, true);
     RETURN NULL;
 END $$;
 REVOKE EXECUTE ON FUNCTION polyagent.check_admission() FROM PUBLIC;
