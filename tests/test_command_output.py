@@ -42,6 +42,43 @@ def test_preview_indexes_the_capture_without_changing_the_receipt():
     assert not workspace.output_files({"stdout": ""}, 2, include_inline=True)
 
 
+@pytest.mark.parametrize(
+    "streams, available",
+    [
+        ([{"stdout": '{"output_files":{"stdout":{}}}'}], False),
+        ([{"output_withheld": True}], False),
+        ([{"stdout": "short"}, {"stderr": "brief"}], False),
+        ([{"stderr": "x" * 1025}], True),
+        ([{"stderr": "x" * 1025}, {"stdout": "short"}], True),
+    ],
+)
+def test_offered_pages_follow_recorded_files(streams, available):
+    from polyagent_runtime import harness
+
+    steps = []
+    for step, command in enumerate(streams, 1):
+        call = {**proposal("run_command", {"argv": ["cat", "doc"]}), "image": IMAGE}
+        receipt = {"command": command}
+        if files := workspace.output_files(command, step):
+            receipt["output_files"] = files
+        steps.append((call, workspace.content(receipt)))
+    approved, content = steps.pop()
+    job = {
+        "approved": approved,
+        "mode": "agent",
+        "prompt": "Inspect the output.",
+        "workspace_image": IMAGE,
+        "max_tool_calls": 3,
+        "step": len(streams),
+        "previous": steps,
+    }
+    with FakeInference(KEY, replies=[text("done")]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        harness.invoke(job, [], gateway, lambda _: {**receipt, "content": content})
+        (request,) = fake.requests
+        assert any(t["function"]["name"] == "read_output" for t in request["tools"]) is available
+
+
 @pytest.mark.parametrize("approve", [True, False])
 def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F811
     if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):

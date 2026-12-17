@@ -401,11 +401,12 @@ class SessionModel(BaseChatModel):
                 break
         # Reconstruct prior exchanges only on the wire. The SDK must never
         # dispatch a historical tool call as part of the current turn.
-        wire = [
-            *convert_to_openai_messages(messages[:-2]),
-            *self._previous,
-            *_exchange(call, result.content),
-        ]
+        exchanges = [*self._previous, *_exchange(call, result.content)]
+        if not _has_output_file(exchanges):
+            self._definitions = [
+                t for t in self._definitions if t["function"]["name"] != "read_output"
+            ]
+        wire = [*convert_to_openai_messages(messages[:-2]), *exchanges]
         if self._repair_path:
             patch = deepcopy(
                 next(t for t in self._definitions if t["function"]["name"] == "workspace_patch")
@@ -464,6 +465,15 @@ class SessionModel(BaseChatModel):
         else:
             reply = AIMessage(content="Demo echo: " + messages[-1].text)
         return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+def _has_output_file(exchanges):
+    # Only run_command receipts carry page references. Other tools return arbitrary text.
+    for request, response in zip(exchanges[::2], exchanges[1::2], strict=True):
+        name = request["tool_calls"][0]["function"]["name"]
+        if name == "run_command" and json.loads(response["content"]).get("output_files"):
+            return True
+    return False
 
 
 def _check_reminder(job):
@@ -657,7 +667,7 @@ def invoke(
             if left:
                 instructions += (
                     " Continue the user's requested steps in order."
-                    " If permitted, read_output becomes available after run_command."
+                    " Use read_output only for streams listed in output_files."
                 )
             instructions += (
                 " Never guess missing values. If the user asks for a value alone,"
