@@ -2539,6 +2539,42 @@ def test_browser_needs_enabled_host_and_run(db):
     assert not any(e["kind"] == "tool.started" for e in enabled.events(owner, run))
 
 
+def browser_target_correction(db, proposals):
+    original, owner, sid = db
+    store = Store(original.dsn, workspace_image=original.workspace_image, browser=True)
+    store.put_workspace(owner, sid, SITE, 0)
+    run = store.enqueue(owner, sid, "id", "observe", "agent", workspace=True, browser=True)
+    replies = [scripted("workspace_browser", args) for args in proposals]
+    with FakeInference(KEY, replies=replies) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        worker = Worker(store, gateway, "agent", executor=Executor(store.workspace_image, 991))
+        assert worker.once()
+    assert len(fake.requests) == len(proposals)
+    assert "invalid_browser_target" in fake.requests[1]["messages"][-1]["content"]
+    assert not any(e["kind"] == "tool.started" for e in store.events(owner, run))
+    return store.get_run(owner, run)
+
+
+def test_browser_target_correction_precedes_approval(db):
+    page = {
+        "files": ["home.html"],
+        "tabs": ["home.html"],
+        "tab": 0,
+        "visit": "",
+        "back": False,
+        "frame": "",
+    }
+    state = browser_target_correction(db, [{**page, "tabs": [""]}, page])
+    assert state["status"] == "awaiting_approval"
+    assert state["approval"]["call"]["args"] == page
+
+
+def test_browser_target_correction_exhausted(db):
+    state = browser_target_correction(db, [{**BROWSE, "tabs": ["", "home.html"]}] * 3)
+    assert state["error"] == "invalid_arguments"
+    assert state["approval"] is None
+
+
 def test_browser_receipt_and_model_projection(db):
     import base64
     from hashlib import sha256

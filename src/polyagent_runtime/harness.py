@@ -199,16 +199,18 @@ def _check(call: dict, enabled: set[str]) -> tuple[dict | None, str, list[str]]:
     codes = sorted(
         {f"{e.validator}:{_pointer(e.absolute_path)}" for e in _SCHEMAS[name].iter_errors(args)}
     )
-    if not codes:
-        try:
-            _model(name).model_validate(args)
-        except ValidationError as exc:
-            codes = sorted(
-                {
-                    f"{_KEYWORDS.get(e['type'], e['type'])}:{_pointer(e['loc'])}"
-                    for e in exc.errors()
-                }
-            )
+    if codes:
+        return None, echo, codes
+    try:
+        _model(name).model_validate(args)
+        if name == "workspace_browser":
+            ws.validate_navigation(args)
+    except ws.WorkspaceError as exc:
+        return None, echo, [str(exc)]
+    except ValidationError as exc:
+        codes = sorted(
+            {f"{_KEYWORDS.get(e['type'], e['type'])}:{_pointer(e['loc'])}" for e in exc.errors()}
+        )
     return (None if codes else args), echo, codes
 
 

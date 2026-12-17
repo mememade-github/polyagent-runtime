@@ -99,26 +99,37 @@ class Browser(Arguments):
     Use empty visit for no navigation and empty frame for the main page, else a unique child path."""
 
     files: list[str] = Field(min_length=1, max_length=16)
-    tabs: list[str] = Field(min_length=1, max_length=4)
-    tab: int = Field(ge=0, le=3)
-    visit: str
+    tabs: list[str] = Field(
+        min_length=1,
+        max_length=4,
+        description="Initial HTML paths in requested tab order. Copy full filenames from files. "
+        "Exclude paths used only for navigation or child frames.",
+    )
+    tab: int = Field(ge=0, le=3, description="Index in tabs, starting at zero.")
+    visit: str = Field(
+        description="Destination HTML path for a subsequent navigation, otherwise empty."
+    )
     back: bool
     frame: str
 
 
-def browser_files(tree, args):
+def validate_navigation(args):
     names = args["files"]
     pages = args["tabs"] + [args[key] for key in ("visit", "frame") if args[key]]
     if (
         len(set(names)) != len(names)
-        or any(
-            name not in tree or not name.endswith((".html", ".css", ".js", ".txt"))
-            for name in names
-        )
+        or any(not name.endswith((".html", ".css", ".js", ".txt")) for name in names)
         or any(path not in names or not path.endswith(".html") for path in pages)
         or args["tab"] >= len(args["tabs"])
         or (args["back"] and not args["visit"])
     ):
+        raise WorkspaceError("invalid_browser_target")
+
+
+def browser_files(tree, args):
+    validate_navigation(args)
+    names = args["files"]
+    if any(name not in tree for name in names):
         raise WorkspaceError("invalid_browser_target")
     return {name: tree[name] for name in names}
 
