@@ -410,6 +410,14 @@ class SessionModel(BaseChatModel):
                     " In a test, repair and retest sequence, report the final outcome only"
                     " after the retest. The initial failing check is evidence for the diagnosis."
                 )
+                # A failed baseline can be mistaken for a failed retest. Keep
+                # the reminder separate from untrusted output on this turn.
+                reminder = (
+                    "Continue from the initial check result."
+                    " Follow the next requested step, if any."
+                )
+                if _size(wire) + len(reminder) <= self._ceiling:
+                    wire.append({"role": "user", "content": reminder})
             return self._propose(wire)
         reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if reply.call is not None:
@@ -467,9 +475,8 @@ def _check_reminder(job):
             pending
         )
     return (
-        "\nAll required commands have been attempted on this revision. Use their results."
-        " Do not repeat a check just to satisfy the same requirement."
-        " After an edit, run the checks again. Follow the requested output format."
+        "\nUse the observed check results to decide what comes next in the user's instructions."
+        " Do not rerun the same checks unless the workspace changes or the user asks."
     )
 
 
