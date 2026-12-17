@@ -1086,6 +1086,16 @@ def test_review_omitted_check_on_final_revision(db, case):
             if "The initial failing check" in request["messages"][0]["content"]
         ]
         assert hints == ([1] if repair else [])
+        prompts = [
+            next(m["content"] for m in req["messages"] if m["role"] == "user")
+            for req in fake.requests
+        ]
+        assert "Follow the user's order" in prompts[0]
+        if repair or case == "wrong":
+            assert "commands have been attempted" in prompts[1]
+        if repair:
+            assert json.dumps([argv]) in prompts[2]
+            assert "commands have been attempted" not in prompts[2]
         if case in ("full", "wrong"):
             assert state["error"] == "required_check_failed" and state["result"] is None
             assert state["checks"][0]["status"] == (
@@ -1100,6 +1110,10 @@ def test_review_omitted_check_on_final_revision(db, case):
         for check in checks:
             latest = state["approval"]
             assert latest["id"] != a["id"] and latest["id"] not in approvals
+            if case == "two" and approvals:
+                remaining = fake.requests[-1]["messages"][1]["content"]
+                assert json.dumps([check.argv]) in remaining
+                assert json.dumps(argv) not in remaining
             assert latest["origin"] == "required_check"
             assert latest["call"]["name"] == "run_command" and latest["call"]["args"] == {
                 "argv": check.argv
@@ -1120,6 +1134,7 @@ def test_review_omitted_check_on_final_revision(db, case):
         ]
         assert recorded == approvals
         assert "premature" not in json.dumps(fake.requests[-1])
+        assert "commands have been attempted" in fake.requests[-1]["messages"][1]["content"]
         assert "The initial failing check" not in fake.requests[-1]["messages"][0]["content"]
         assert len(fake.requests) == len(replies)
 
