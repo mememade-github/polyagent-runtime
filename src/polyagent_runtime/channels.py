@@ -148,6 +148,9 @@ def handle(store, caller, envelope):
     body = envelope.body
     owner, actor, source = caller.owner, caller.id, caller.channel
     _verify(owner, actor, source, envelope)
+    if source.frames_only:
+        # Receipt extends Query. Queries are scoped to this signed source.
+        _require(isinstance(body, (Frame, Query)), "role_mismatch")
     if isinstance(body, Listen):
         with store._transaction("api", owner) as db:
             version, rules = authorization.current(db)

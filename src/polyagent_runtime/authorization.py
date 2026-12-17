@@ -45,12 +45,19 @@ class Target(Record):
 
 
 class Channel(Record):
+    frames_only: bool = Field(default=False, exclude_if=lambda v: not v)
     service: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     provider: Name
     account: Name
     room: Name
     device: Name
     public_key: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def check_device(self):
+        if self.frames_only and self.service:
+            raise ValueError("service_cannot_capture")
+        return self
 
 
 class Peer(Record):

@@ -13,8 +13,9 @@ from fastapi.testclient import TestClient
 from test_authorization import OWNER, instance  # noqa: F401
 from test_channels import auth, system  # noqa: F401
 
-from polyagent_runtime.channels import Query
+from polyagent_runtime.channels import Message, Query, Receipt
 from polyagent_runtime.vision import Frame, review_and_send
+from polyagent_runtime.voice import Listen
 
 RAW = bytes((250, 0, 23, 0, 252, 10)) * 4
 
@@ -53,6 +54,38 @@ def pixels(store, run):
         return db.execute("SELECT pixels FROM visual_inputs WHERE run_id=%s", (run,)).fetchone()[
             "pixels"
         ]
+
+
+def test_dedicated_device_only_submits_frames_and_confirms_its_own_result(system):  # noqa: F811
+    start, policy, sender, other, _, store, fake, worker = system
+    channel = sender.caller.channel
+    assert "frames_only" not in channel.model_dump()
+    channel.frames_only = True
+    with pytest.raises(ValueError, match="service_cannot_capture"):
+        type(channel)(**channel.model_dump(), service="jobs")
+    policy.frames = {"image": "internal"}
+    policy.subjects[0].capture = ["image"]
+    policy.targets["local"].vision = True
+    for item in policy.classes.values():
+        item.delivery = ["image", "frame_store", "channel"]
+    store.install_policy(policy, 0)
+    fake.replies[:] = [text("blue")]
+    with TestClient(start()) as client:
+        for files in ({}, {"note.txt": "private"}):
+            message = Message(kind="direct", message="m1", prompt="Return 11", files=files)
+            assert sender.send(client, message).status_code == 403
+        assert sender.send(client, Listen()).status_code == 403
+        assert sender.send(client, capture(kind="screen")).status_code == 403
+        accepted = sender.send(client, capture()).raise_for_status().json()
+        assert worker.once()
+        assert len(fake.requests) == 1
+        query = Query(message="m1")
+        assert other.send(client, query).status_code == 404
+        reply = sender.send(client, query).raise_for_status().json()
+        assert reply["id"] == accepted["id"] and reply["result"] == "blue"
+        ack = Receipt(message="m1", event_id=reply["event_id"])
+        assert sender.send(client, ack).raise_for_status().json()["acknowledged"]
+        assert "result" not in sender.send(client, query).json()
 
 
 def test_pixel_integrity_sequence_and_purge(visual):
