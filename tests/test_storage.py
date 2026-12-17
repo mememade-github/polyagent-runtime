@@ -1250,7 +1250,7 @@ def _metered_plan(store, owner, limits, tokens, *, fork=False):
     store.finish(plan, g, json.dumps({"tasks": tasks}), None if tokens == "pending" else tokens)
     digest = _confirm(store, owner, plan, "Verify")
 
-    def start(label, per_run=None):
+    def start(label, per_run=None, *, retry_of=None):
         return store.enqueue(
             owner,
             sid,
@@ -1262,6 +1262,7 @@ def _metered_plan(store, owner, limits, tokens, *, fork=False):
             task=Assignment(
                 plan_id=plan,
                 id=label,
+                retry_of=retry_of,
                 digest=digest,
                 criterion="Verify",
                 branch_files=[] if fork else None,
@@ -1270,6 +1271,60 @@ def _metered_plan(store, owner, limits, tokens, *, fork=False):
         )
 
     return plan, start
+
+
+def test_failed_branch_replacement_is_serialized_and_charged_to_original_plan(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(requests=3), 10, fork=True)
+    first = start("a")
+    generation = store.claim("worker", 60, "agent")["generation"]
+    store.reserve(first, generation)
+    store.dispatch(first, generation, 1)
+    store.settle(first, generation, 1, 30)
+    store.fail(first, generation, "unavailable")
+    before = store.tasks(owner, plan)["budget"]
+    assert before["remaining"]["requests"] == 1
+
+    def race(label):
+        try:
+            return start(label, retry_of=first)
+        except StorageError as exc:
+            assert str(exc) == "conflict"
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        attempts = list(pool.map(race, ["retry1", "retry2"]))
+    assert attempts.count(None) == 1
+    current = store.tasks(owner, plan)
+    assert current["budget"] == before
+    item = current["tasks"]["a"]
+    second = item["run_id"]
+    assert second in attempts and second != first
+    assert start(item["assignment_id"], retry_of=first) == second
+    assert start("a") == first
+    assert store.get_run(owner, second)["deadline"] == before["deadline"]
+    job = store.claim("worker", 60, "agent")
+    assert job["id"] == second
+    store.reserve(second, job["generation"])
+    store.fail(second, job["generation"], "interrupted")
+    with pytest.raises(StorageError, match="conflict"):
+        start("stale", retry_of=first)
+    third = start("third", retry_of=second)
+    job = store.claim("worker", 60, "agent")
+    assert job["id"] == third
+    with pytest.raises(StorageError, match="request_limit"):
+        store.reserve(third, job["generation"])
+    item = store.tasks(owner, plan)["tasks"]["a"]
+    assert item["error"] == "request_limit"
+    assert [f["run_id"] for f in item["failed_attempts"]] == [first, second]
+
+
+def test_cancelled_branch_needs_new_plan(store, owner):
+    plan, start = _metered_plan(store, owner, Limits(), 10, fork=True)
+    first = start("a")
+    store.cancel(owner, first)
+    with pytest.raises(StorageError, match="conflict"):
+        start("again", retry_of=first)
+    assert store.tasks(owner, plan)["tasks"]["a"]["status"] == "cancelled"
 
 
 @pytest.mark.parametrize("tokens", ["pending", None, 10])

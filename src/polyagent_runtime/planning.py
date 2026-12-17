@@ -71,11 +71,17 @@ class Draft(BaseModel):
         return cls.model_validate(value).model_dump()
 
 
+RunID = Annotated[
+    str, Field(pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
+]
+
+
 class Assignment(BaseModel):
     """Echo the confirmed condition when selecting a verification task."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    plan_id: str = Field(pattern=r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
+    plan_id: RunID
+    retry_of: RunID | None = None
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     id: Label
     criterion: str = Field(min_length=1, max_length=256)

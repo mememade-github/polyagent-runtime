@@ -1171,7 +1171,7 @@ def test_plan_confirmation_needs_approval_and_complete_replacement(store):
             assert updated["draft"] == board["draft"] and not fake.requests
 
 
-@pytest.mark.parametrize("changed", [None, "before", "after", "other"])
+@pytest.mark.parametrize("changed", [None, "before", "after", "other", "retry"])
 def test_role_scoped_verification_returns_only_selected_summaries(store, changed):
     lead = person(uuid4().hex, approve=True, id="lead")
     reader = person(lead.tenant, approve=True, id="reader")
@@ -1242,6 +1242,7 @@ def test_role_scoped_verification_returns_only_selected_summaries(store, changed
                     == 422
                 )
             rev = c.post(root + "/revisions", json=body).raise_for_status().json()
+            completed = {}
             for t in tasks:
                 k = t["id"]
                 path = f"/memories/{k}.txt"
@@ -1279,7 +1280,52 @@ def test_role_scoped_verification_returns_only_selected_summaries(store, changed
                             and response.json()["detail"] == "memory_changed"
                         )
                         return
+                if changed == "retry" and k == "parallel":
+                    limited = {**submit, "limits": {"tokens": 1}}
+                    original = (
+                        c.post(route, json=limited, headers=headers).raise_for_status().json()
+                    )
+                    count = len(fake.requests)
+                    assert Worker(store, gateway, "agent").once()
+                    assert len(fake.requests) == count
+                    failed = c.get("/runs/" + original["id"]).json()
+                    assert failed["error"] == "token_limit"
+                    assert c.post(route, json=limited, headers=headers).json() == original
+                    headers = {**headers, "Idempotency-Key": "again"}
+                    assert c.post(route, json=submit, headers=headers).status_code == 409
+                    replacement = {**assignment, "id": "again", "retry_of": original["id"]}
+                    submit = {**submit, "task": replacement}
+                    for wrong in (
+                        {"task": {**replacement, "id": "source"}},
+                        {"task": {**replacement, "retry_of": completed["source"]}},
+                        {"task": {**replacement, "branch_files": None}},
+                        {"required_reads": [{"path": "/memories/source.txt", "version": 1}]},
+                    ):
+                        assert (
+                            c.post(route, json={**submit, **wrong}, headers=headers).status_code
+                            == 409
+                        )
+                    assert (
+                        c.post(
+                            route, json=submit, headers={**headers, **auth(reviewer)}
+                        ).status_code
+                        == 403
+                    )
                 rid = c.post(route, json=submit, headers=headers).raise_for_status().json()["id"]
+                completed[k] = rid
+                if changed == "retry" and k == "parallel":
+                    new = c.post(route, json=submit, headers=headers).raise_for_status().json()
+                    assert new["id"] == rid != original["id"]
+                    assert c.get(f"/runs/{rid}").json()["session_id"] != failed["session_id"]
+                    item = c.get(root + "/tasks").json()["tasks"][k]
+                    assert item["assignment_id"] == "again"
+                    assert item["failed_attempts"] == [
+                        {"id": k, "run_id": original["id"], "error": "token_limit"}
+                    ]
+                if changed == "retry" and k == "join":
+                    queued = store.events((lead.tenant, lead.user), rid)[0]["data"]
+                    assert queued["prerequisites"]["source"]["run_id"] == completed["source"]
+                    assert queued["prerequisites"]["parallel"]["run_id"] == completed["parallel"]
                 if k == "join" and changed == "after":
                     c.put(
                         "/memories/source.txt", json={"if_version": 1, "content": "corrected"}

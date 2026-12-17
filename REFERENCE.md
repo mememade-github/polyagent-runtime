@@ -620,7 +620,7 @@ Check `revision` on the tasks response for the latest decision. Compare its `cha
 
 ### Run and review a planned task
 
-[Upgrade](#persistent-database) all processes and run the migration first. Each task in the latest successful plan can have one run in the parent session or a [verification branch](#run-independent-verifications). A new successful draft supersedes earlier plans there. An upload or edit that changes the workspace revision also makes a workspace plan inactive, even if the original contents are restored.
+[Upgrade](#persistent-database) all processes and run the migration first. Each task in the latest successful plan starts with one run in the parent session or a [verification branch](#run-independent-verifications). A new successful draft supersedes earlier plans there. An upload or edit that changes the workspace revision also makes a workspace plan inactive, even if the original contents are restored.
 
 1. Read `GET /runs/{plan_id}/tasks`. A task can start when `revision` exists, `inactive` is null, its status is `ready` and the session has no active run. Check `waiting_for` for missing prerequisite decisions. Use the planning run ID and latest confirmed digest from the same plan. Do not use an ID alone.
 2. Using a credential with `approve`, copy the confirmed `goal` into `prompt` and `success` into `task.criterion` exactly. Choose the exact document versions and commands with known expected output. Review the pinned workspace files, especially the test source. Submit the request to the original session's runs endpoint with a new request key. Use the plan's workspace setting and image. For example, the following assignment requires one command.
@@ -641,7 +641,7 @@ Check `revision` on the tasks response for the latest decision. Compare its `cha
 
 3. Set `max_tool_calls` to the total number of required checks and reads, from 1 to 8. The submitting credential is the assignee and receives the outcome. Only those operations are eligible. Each still needs its own approval. Questions, interactive commands and edits are unavailable in an assigned verification run. You can pause, resume or cancel the run as usual.
 4. A successful run leaves the task `awaiting_review`. Inspect its request, approvals, observed results, checks and final answer via the task's `run_id`. Compare them with the operator criterion. To record acceptance, send `{"digest":"<result_digest>","accept":true}` with an approval-enabled credential to `POST /runs/{task_run_id}/review`. Use `false` to reject. Only an exact retry by the original reviewer repeats the response. A result [receipt](#results-inbox) still names the earlier terminal event.
-5. Recheck the plan before starting the next task. Failed, cancelled and rejected tasks block their dependents. Use a new planning request to change the plan or restart failed work. Inspect prior effects before deciding what to include. A new draft does not import old decisions or run any work automatically. Check both the remaining [plan allowance](#request-limits) and the task's own limits.
+5. Recheck the plan before starting the next task. Failed, cancelled and rejected tasks block their dependents. A failed verification branch can have a [replacement](#replace-a-failed-branch). Use a new plan for a cancelled or rejected task, failed serial assignment or change of scope. Inspect prior effects before deciding what to include. A new draft does not import old decisions or run any work automatically. Check both the remaining [plan allowance](#request-limits) and the task's own limits.
 
 ### Run independent verifications
 
@@ -654,6 +654,14 @@ Each branch needs its own request key, approval and result review. Use multiple 
 On a failed or interrupted branch inspect its effects and guest cleanup. Independent children can continue. A join waits for every task in its `after` list to be accepted. After a restart, read those decisions before submitting the join. Retry with its original key to recover the assigned run. Inspect `prerequisites` on the queued event for the results it references. Set up and review the combined test separately. A join runs against its own selection of the original files. It never merges edits or copies a child's output into another model request.
 
 The budget's `held_followups` counts places held for branch proposals. Each reduces `remaining` by one request and 8,192 tokens until it becomes a metered attempt or the branch ends. It does not count in `model_usage` before reservation.
+
+### Replace a failed branch
+
+Upgrade all processes before using replacements. Older versions cannot reconstruct these decisions. If rolling back, stop assignments on affected plans and reconcile child runs and receipts individually.
+
+1. Inspect the current branch under its original key in `GET /runs/{plan_id}/tasks`. Check its failure, effects, remaining budget and deadline. A lost submission response calls for replay with the original key. A replacement creates a new execution that can repeat earlier commands.
+2. For a branch in `failed` state on an active plan, wait for guest cleanup. An unconfirmed tool dispatch blocks replacement. The same assignee can resubmit the same assignment to the parent session under a new request key. Set `task.retry_of` to the current failed run UUID and change `task.id` to an unused label such as `verify_again`. The only other permitted change is the child’s `limits`. Keep the plan digest, files, commands, expected outputs, and document versions fixed.
+3. Verify the new `assignment_id`, `run_id` and child session under the original task. `failed_attempts` lists earlier assignment IDs, run IDs and errors in order. Check every new proposal, acknowledge the new result and submit a fresh review. Accepted siblings retain their decisions. The plan keeps the original deadline and all prior charges.
 
 ### Delegate verification within one owner
 

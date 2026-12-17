@@ -1587,13 +1587,28 @@ def _tasks(db, session_id, plan_id):
            WHERE coalesce(r.parent_session,r.session_id)=%s AND q.kind='run.queued' AND r.plan_id=%s""",
         (session_id, plan_id),
     ).fetchall()
-    assigned = {r["assignment"]["id"]: r for r in rows}
+    assigned, retries = {}, {}
+    for row in rows:
+        if prior := row["assignment"].get("retry_of"):
+            _require(prior not in retries, "conflict")
+            retries[prior] = row
+        else:
+            assigned[row["assignment"]["id"]] = row
     items = {}
     for task in current["tasks"]:
         label = task["id"]
         missing = [i for i in task["after"] if items[i]["status"] != "accepted"]
         item = items[label] = {**task, "waiting_for": missing}
         if row := assigned.get(label):
+            failures = []
+            while row["id"] in retries:
+                _require(row["status"] == "failed", "conflict")
+                failures.append(
+                    {"id": row["assignment"]["id"], "run_id": row["id"], "error": row["error"]}
+                )
+                row = retries.pop(row["id"])
+            if failures:
+                item.update(failed_attempts=failures, assignment_id=row["assignment"]["id"])
             _require(row["assignment"]["digest"] == current["digest"], "conflict")
             state = row["status"]
             if state == "succeeded":
@@ -1621,6 +1636,7 @@ def _tasks(db, session_id, plan_id):
             )
         else:
             item["status"] = "blocked" if (stale or missing or not revision) else "ready"
+    _require(not retries, "conflict")
     if stale == "paused" and any(t["status"] == "pausing" for t in items.values()):
         stale = "pausing"
     cleanup = db.execute(
@@ -2469,7 +2485,8 @@ class Store:
             parent = run["parent_session"] or run["session_id"]
             db.execute("SELECT id FROM sessions WHERE id=%s FOR UPDATE", (parent,))
             board = _tasks(db, parent, task["plan_id"])
-            entry = board["tasks"][task["id"]]
+            entry = next((t for t in board["tasks"].values() if t.get("run_id") == run_id), None)
+            _require(entry, "conflict")
             duty = entry.get("delegation")
             if duty:
                 _require(by == duty["reviewer"], "role_mismatch")
@@ -2966,13 +2983,35 @@ class Store:
             if task:
                 board = _tasks(db, session_id, task.plan_id)
                 entry = board["tasks"].get(task.id)
+                if task.retry_of:
+                    # Keep the original plan label for dependencies. Each attempt
+                    # gets a distinct assignment ID and an immutable child run.
+                    items = board["tasks"].values()
+                    _require(
+                        branch
+                        and not entry
+                        and all(t.get("assignment_id") != task.id for t in items)
+                        and all(
+                            a["id"] != task.id for t in items for a in t.get("failed_attempts", ())
+                        ),
+                        "conflict",
+                    )
+                    entry = next((t for t in items if t.get("run_id") == task.retry_of), None)
+                    _require(
+                        entry
+                        and entry["session_id"] != session_id
+                        and entry["status"] == "failed"
+                        and task.retry_of not in board["unreleased_guests"]
+                        and not _outstanding(db, task.retry_of),
+                        "conflict",
+                    )
                 _require(
                     not board["inactive"]
                     and board["digest"] == task.digest
                     and board["workspace_image"] == request.get("workspace_image")
                     and board["revision"]
                     and entry
-                    and entry["status"] == "ready"
+                    and (task.retry_of or entry["status"] == "ready")
                     and entry["goal"] == prompt
                     and entry["success"] == task.criterion,
                     "conflict",
@@ -3099,6 +3138,12 @@ class Store:
                     request,
                     2**63 - 1,
                 )
+            if task and task.retry_of:
+                prior = _event(db, {"id": task.retry_of}, "run.queued")
+                # Only the attempt identity and per-run allowance can change.
+                prior["task"] = {**prior["task"], "id": task.id, "retry_of": task.retry_of}
+                prior.pop("limits", None)
+                _require(prior == {k: v for k, v in request.items() if k != "limits"}, "conflict")
             digest = _digest(request)
             if workspace:
                 previous = db.execute(
