@@ -396,7 +396,7 @@ class SessionModel(BaseChatModel):
             return True
         return False
 
-    def _browser_guidance(self, wire, call, content, page_text):
+    def _observation_guidance(self, wire, call, content, page_text):
         if page_text:
             # A control may still be pending. Preserve the ordinary interactive
             # exchange and avoid privileging one tab over earlier observations.
@@ -425,12 +425,22 @@ class SessionModel(BaseChatModel):
                 " Use command.observation.aria. Preserve punctuation and omit role labels"
                 " and extra formatting.",
             )
-        if (
+        if call["name"] != "workspace_list":
+            return
+        if json.loads(content).get("next") is not None:
+            self._remind(
+                wire,
+                "More matches remain. For all results or a subset that needs more pages,"
+                " call workspace_list now. Keep query and use the next offset from the"
+                " last result. For an already complete subset, stop listing."
+                if self._more
+                else "More matches remain and no calls are left. If the requested list"
+                " is incomplete, say so. Never guess the missing matches.",
+            )
+        elif (
             self._more
-            and call["name"] == "workspace_list"
             and not self._previous
             and call["args"] == {"query": "", "offset": 0}
-            and json.loads(content).get("next") is None
             and any(t["function"]["name"] == "workspace_browser" for t in self._definitions)
         ):
             self._remind(
@@ -511,7 +521,7 @@ class SessionModel(BaseChatModel):
                 " If the prompt conflicts with the limit, report the discrepancy."
                 " Otherwise follow the requested answer format exactly.",
             )
-        self._browser_guidance(wire, call, result.content, page_text)
+        self._observation_guidance(wire, call, result.content, page_text)
         if self._more:
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (

@@ -41,7 +41,11 @@ class Arguments(BaseModel):
 
 
 class ListFiles(Arguments):
-    """List session files or search for a literal substring. Use an empty query to list."""
+    """List file paths with an empty query or search file contents for a literal substring.
+
+    Start at offset 0. Each page has up to five matches. For more, repeat the query
+    with offset set to next. A null next ends the list.
+    """
 
     query: str = Field(max_length=256)
     offset: int = Field(ge=0, le=262144)

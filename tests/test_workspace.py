@@ -3249,6 +3249,8 @@ def test_browser_receipt_and_model_projection(db):
         ("first", True),
         ("page", False),
         ("partial", False),
+        ("more_search", False),
+        ("exhausted", False),
         ("search", False),
         ("off", False),
         ("last", False),
@@ -3258,37 +3260,51 @@ def test_browser_receipt_and_model_projection(db):
 def test_browser_hint_only_after_a_complete_initial_listing(case, guide):
     from polyagent_runtime import harness
 
-    args = {"query": "home" if case == "search" else "", "offset": 5 if case == "page" else 0}
+    args = {
+        "query": "home" if case in ("search", "more_search") else "",
+        "offset": 5 if case in ("page", "more_search") else 0,
+    }
     listing = {**proposal("workspace_list", args), "image": IMAGE}
     page = {**proposal("workspace_browser", BROWSE), "image": IMAGE}
     job = {
         "approved": listing,
         "mode": "agent",
-        "browser": case != "off",
+        "browser": case not in ("off", "more_search"),
         "prompt": "List my files.",
         "workspace_image": IMAGE,
-        "max_tool_calls": 1 if case == "last" else 3,
+        "max_tool_calls": 1 if case in ("last", "exhausted") else 3,
     }
     if case == "prior":
         job.update(step=2, previous=[(page, '{"command":{"status":"observed"}}')])
+    pagination = case in ("partial", "more_search", "exhausted")
     content = json.dumps(
-        {"matches": [{"path": "untrusted.html"}], "next": 5 if case == "partial" else None}
+        {
+            "matches": [{"path": "untrusted.html"}],
+            "next": args["offset"] + 5 if pagination else None,
+        }
     )
     with FakeInference(KEY, replies=[text("untrusted.html")]) as fake:
         gw = Gateway(fake.url, "local-agent", KEY)
         answer, _, _ = harness.invoke(job, [], gw, lambda _: {"content": content})
     assert answer == "untrusted.html"
     (request,) = fake.requests
-    assert request["tool_choice"] == ("none" if case == "last" else "auto")
+    assert request["tool_choice"] == ("none" if case in ("last", "exhausted") else "auto")
     messages = request["messages"]
-    assert messages[-2 if guide else -1] == {
+    assert messages[-2 if guide or pagination else -1] == {
         "role": "tool",
         "tool_call_id": listing["id"],
         "content": content,
     }
-    if guide:
-        assert messages[-1]["role"] == "user" and "workspace_browser" in messages[-1]["content"]
-        assert "untrusted.html" not in messages[-1]["content"]
+    if guide or pagination:
+        assert messages[-1]["role"] == "user"
+        hint = messages[-1]["content"]
+        if case == "exhausted":
+            assert "no calls" in hint and "workspace_list" not in hint
+        elif pagination:
+            assert "workspace_list" in hint and "next" in hint and "workspace_browser" not in hint
+        else:
+            assert "workspace_browser" in hint
+        assert "untrusted.html" not in hint and "home" not in hint
 
 
 @pytest.mark.parametrize("steps", [1, 2])
