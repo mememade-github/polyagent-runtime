@@ -121,7 +121,10 @@ def main():
     )
     snapshot.add_argument("repository")
     snapshot.add_argument("commit")
-    snapshot.add_argument("paths", nargs="+")
+    snapshot.add_argument("paths", nargs="*")
+    snapshot.add_argument(
+        "--tree", action="append", default=[], help="Include every file under this commit directory"
+    )
     snapshot.add_argument("--if-version", required=True, type=int)
     for action, help_text in (
         ("commit-git", "Review or commit a Git-backed run in a new local worktree"),
@@ -468,7 +471,9 @@ def main():
 
     if args.action == "prepare-git":
         try:
-            print(prepare(args.repository, args.commit, args.paths, args.if_version))
+            print(
+                prepare(args.repository, args.commit, args.paths, args.if_version, trees=args.tree)
+            )
         except (WorkspaceError, SnapshotError) as exc:
             raise SystemExit(f"Snapshot refused ({exc})") from None
         except (OSError, ValueError, subprocess.SubprocessError):

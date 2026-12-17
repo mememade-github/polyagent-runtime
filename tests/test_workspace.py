@@ -1558,7 +1558,7 @@ def test_import_git_revision_then_inspect_and_compare(db, tmp_path):
     (tmp_path / path).write_bytes(code.replace("return 1", "return 2").encode())
     git("commit", "-qam", "change")
     second = git("rev-parse", "HEAD")
-    assert json.loads(prepare(tmp_path, first, [path], 0)) == data
+    assert json.loads(prepare(tmp_path, first, [], 0, trees=["lib"])) == data
     store, owner, sid = db
     p = Principal(tenant=owner[0], user=owner[1], id="reader", token=token_urlsafe(), approve=True)
     url = f"/sessions/{sid}/workspace"

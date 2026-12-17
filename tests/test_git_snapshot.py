@@ -68,6 +68,34 @@ def test_git_selection_rejects_links_secrets_and_external_object_stores(tmp_path
     git("commit", "-qm", "add gitlink")
     with pytest.raises(SnapshotError, match="regular_files_only"):
         prepare(repo, git("rev-parse", "HEAD"), ["sub"], 0)
+    (repo / "pkg" / "nested").mkdir(parents=True)
+    (repo / "pkg" / "main.py").write_text("print(42)")
+    (repo / "pkg" / "nested" / "view.py").write_bytes(b"print(7)\r\n")
+    (repo / "pkg2").mkdir()
+    (repo / "pkg2" / "other").write_text("unselected")
+    git("add", ".")
+    git("commit", "-qm", "nested sources")
+    pinned = git("rev-parse", "HEAD")
+    (repo / "pkg" / "main.py").write_text("not committed")
+    files = ["ok", "pkg/main.py", "pkg/nested/view.py"]
+    assert prepare(repo, pinned, ["ok"], 1, trees=["pkg"]) == prepare(repo, pinned, files, 1)
+    for paths, trees in [
+        ([], []),
+        (["pkg"], []),
+        ([], ["ok"]),
+        ([], ["missing"]),
+        (["pkg/main.py"], ["pkg"]),
+        ([], ["pkg", "pkg/nested"]),
+    ]:
+        with pytest.raises(SnapshotError):
+            prepare(repo, pinned, paths, 0, trees=trees)
+
+    (repo / "pkg" / "nested" / "link").symlink_to("../../private")
+    git("add", ".")
+    git("commit", "-qm", "link inside the selection")
+    with pytest.raises(SnapshotError, match="regular_files_only"):
+        prepare(repo, git("rev-parse", "HEAD"), [], 0, trees=["pkg"])
+    assert prepare(repo, pinned, ["ok"], 1, trees=["pkg"]) == prepare(repo, pinned, files, 1)
     git("worktree", "add", "--detach", str(tmp_path / "other"), commit)
     with pytest.raises(SnapshotError, match="requires_standalone_checkout"):
         prepare(tmp_path / "other", commit, ["ok"], 0)
