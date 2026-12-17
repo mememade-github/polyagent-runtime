@@ -124,6 +124,11 @@ class ReadStep(Arguments):
     args: ReadFile
 
 
+class SymbolsStep(Arguments):
+    tool: Literal["workspace_symbols"]
+    args: Symbols
+
+
 class BrowserStep(Arguments):
     tool: Literal["workspace_browser"]
     args: Browser
@@ -140,7 +145,8 @@ class OutputStep(Arguments):
 
 
 RequiredStep = Annotated[
-    ListStep | ReadStep | BrowserStep | CommandStep | OutputStep, Field(discriminator="tool")
+    ListStep | ReadStep | SymbolsStep | BrowserStep | CommandStep | OutputStep,
+    Field(discriminator="tool"),
 ]
 
 

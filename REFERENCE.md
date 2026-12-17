@@ -583,8 +583,10 @@ A policy replacement, document correction or [withdrawal](#review-a-memory-chang
 Stop old services before using this feature. An older worker does not understand the planning restriction. Start the matching API and workers in `agent` mode. Send a fresh idempotency key and a request such as the following to `POST /sessions/{id}/runs`.
 
 ```json
-{"planning":true,"workspace":true,"prompt":"Inspect input.txt and propose how to verify the total.","max_tool_calls":2}
+{"planning":true,"workspace":true,"prompt":"Inspect input.txt and propose how to verify the total.","required_steps":[{"tool":"workspace_read","args":{"path":"input.txt","offset":0}}]}
 ```
+
+A plan can require specific observations before the first inference using [ordered steps](#require-workspace-observations-in-order). Planning allows only `workspace_list`, `workspace_read` and `workspace_symbols` in that sequence field. Without it the model can draft a plan without inspecting any file.
 
 1. Review reads as usual. The workspace offers listing, reading and symbol lookup. The agent may also request versioned documents and, with `allow_questions`, ask the submitting user. A plan cannot include `required_checks` or request an edit, terminal or command. Limit the input to what the operator has authorized for the model.
 2. Fetch `GET /runs/{id}` after success. Save the run ID with `draft.digest` and `draft.tasks`. A task contains a local `id`, a `goal`, a proposed `success` condition and an `after` list of earlier task IDs. The run ID distinguishes drafts even when labels match. The accepted response remains in `result`. Allow for one additional model request when the first answer at a step has an invalid draft. While tool slots remain, the model can still propose an authorized read for review. After the final read it can only revise the draft. The existing context and run limits apply. An invalid final draft ends the run with `invalid_plan`.
@@ -1709,7 +1711,7 @@ For a one-time sequence on an agent workspace, specify each operation and its ex
 }
 ```
 
-Choose from `workspace_list`, `workspace_read`, `workspace_browser` (enable `browser`), `run_command` and `read_output` (reference an earlier command step in this run). Do not combine the sequence with another workflow, document requirements, questions, streaming, MCP, interactive browsing, uploads or collection. Review each proposal with origin `required_step` and its workspace binding. A refusal stops the sequence. The model receives the observations for its answer after the last approved step. Success requires matching receipts for every step. A command that exits with a nonzero code still supplies an observation. Use [required checks](#required-command-outputs) for a passing exit and expected stdout. Each check must correspond to a command in the sequence. A specified execution count must match.
+Choose from `workspace_list`, `workspace_read`, `workspace_symbols`, `workspace_browser` (enable `browser`), `run_command` and `read_output` (reference an earlier command step in this run). Apart from [read-only plans](#request-a-read-only-plan), do not combine the sequence with another workflow, document requirements, questions, streaming, MCP, interactive browsing, uploads or collection. Review each proposal with origin `required_step` and its workspace binding. A refusal stops the sequence. The model receives the observations for its answer after the last approved step. Success requires matching receipts for every step. A command that exits with a nonzero code still supplies an observation. Use [required checks](#required-command-outputs) for a passing exit and expected stdout. Each check must correspond to a command in the sequence. A specified execution count must match.
 
 Drain pending work and update workers and the API together before accepting sequences. Older workers do not enforce them.
 

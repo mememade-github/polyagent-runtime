@@ -2729,11 +2729,11 @@ class Store:
                 workspace
                 and recipient
                 and len(required_steps) == max_tool_calls
+                and (not planning or all(s.tool in OBSERVATIONS for s in required_steps))
                 and not (
                     procedure
                     or repair
                     or task
-                    or planning
                     or required_reads
                     or exact_result
                     or mcp

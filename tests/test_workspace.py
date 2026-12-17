@@ -2704,6 +2704,64 @@ def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
         assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
 
 
+@pytest.mark.parametrize("deny", [True, False])
+def test_required_plan_reads_precede_drafting(db, deny):
+    store, owner, sid = db
+    source = "def total():\n    return 12\n"
+    store.put_workspace(owner, sid, {"total.py": source}, 0)
+    p = Principal(tenant=owner[0], user=owner[1], id="owner", token=token_urlsafe())
+    args = {"path": "total.py", "offset": 0}
+    req = {
+        "prompt": "Inspect total.py and propose a check.",
+        "workspace": True,
+        "planning": True,
+        "max_tool_calls": 2,
+        "required_steps": [
+            {"tool": n, "args": args} for n in ("workspace_symbols", "workspace_read")
+        ],
+    }
+    draft = '{"tasks":[{"id":"a","goal":"verify","success":"matches","after":[]}]}'
+    with FakeInference(KEY, replies=[text(draft)]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gw, mode="agent", embedded_worker=False)
+        with TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer " + p.token.get_secret_value(),
+                "Idempotency-Key": "read-plan",
+            },
+        ) as client:
+            path = f"/sessions/{sid}/runs"
+            unsafe = {
+                **req,
+                "required_steps": [
+                    req["required_steps"][0],
+                    {"tool": "run_command", "args": COMMAND},
+                ],
+            }
+            assert client.post(path, json=unsafe).status_code == 422
+            result = client.post(path, json=req)
+            result.raise_for_status()
+            run = result.json()["id"]
+        worker = Worker(store, gw, "agent", executor=Executor(store.workspace_image, 991))
+        for i, step in enumerate(req["required_steps"]):
+            assert worker.once()
+            a = store.get_run(owner, run)["approval"]
+            assert not fake.requests and a["origin"] == "required_step"
+            assert a["call"]["name"] == step["tool"] and a["call"]["args"] == args
+            store.decide(owner, a["id"], a["digest"], not (deny and i == 1), "reviewer")
+        if deny:
+            assert not fake.requests and store.get_run(owner, run)["status"] == "cancelled"
+            return
+        assert worker.once()
+        (sent,) = fake.requests
+        assert sent["tool_choice"] == "none"
+        symbols, read = [json.loads(m["content"]) for m in sent["messages"] if m["role"] == "tool"]
+        assert symbols["symbols"][0]["name"] == "total" and read["text"] == source
+        assert store.get_run(owner, run)["draft"]["tasks"] == json.loads(draft)["tasks"]
+        assert store.workspace(owner, sid)["version"] == 1
+
+
 @pytest.mark.parametrize("case", ["read", "valid", "invalid", "limit"])
 def test_invalid_plan_has_one_opportunity_for_correction(db, case):
     store, owner, sid = db
