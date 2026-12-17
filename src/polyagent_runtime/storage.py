@@ -748,6 +748,48 @@ def _completed(db, run, *, excluding=None):
     return completed
 
 
+def _result_origin(request):
+    if "exact_result" in request:
+        return "tool_receipt"
+    if "repair" in request:
+        return "check_report"
+    return "demo" if request["mode"] == "demo" else "model"
+
+
+def _browser_observations(db, run):
+    """Show what each approved page operation returned, separate from the answer."""
+    pages = []
+    for call, receipt, seq in _completed(db, run):
+        if call["name"] not in ("workspace_browser", "workspace_interact"):
+            continue
+        command = receipt["result"]["command"]
+        _require(
+            command["input_sha256"] == call["input_sha256"] and command["image"] == call["image"],
+            "conflict",
+        )
+        page = {
+            "seq": seq,
+            "call_id": call["id"],
+            "approval_id": receipt["approval_id"],
+            "revision": call["version"],
+            "tool": call["name"],
+            "status": command["status"],
+        }
+        if command["status"] == "observed":
+            observation = command["observation"]
+            navigation = call.get("browser", call["args"])
+            page.update(
+                tab=navigation["tab"],
+                frames=observation["frames"],
+                aria=observation["aria"],
+                aria_truncated=observation.get("aria_truncated", observation["truncated"]),
+                effect=observation.get("effect"),
+                untrusted=True,
+            )
+        pages.append(page)
+    return pages
+
+
 def _exact_reads(target, request, reads):
     if isinstance(target, ExactOutput):
         _require("mcp" not in request and not reads, "invalid_exact_result")
@@ -3161,7 +3203,7 @@ class Store:
             ).fetchone()
             return {**row, "confirmed_through": row["cursor"] if row["receipt"] else None}
 
-    def get_run(self, owner: Owner, run_id: str) -> dict:
+    def get_run(self, owner: Owner, run_id: str, *, observations=False) -> dict:
         with self._observe_run(owner, run_id) as (db, run):
             request = _event(db, run, "run.queued")
             recipient = request.get("recipient")
@@ -3244,6 +3286,10 @@ class Store:
                 "approval": approval,
                 "question": question,
             }
+            if success:
+                result["result_origin"] = _result_origin(request)
+            if observations and request.get("browser"):
+                result["browser_observations"] = _browser_observations(db, run)
             if request.get("partial_output") and status == "running":
                 attempt = db.execute(
                     """SELECT ordinal AS attempt,
@@ -3393,6 +3439,8 @@ class Store:
                     )
                     return _playback(db, row["id"], playback, answer, bool(delivered))
                 result.update(event_id=terminal["id"], result=answer)
+                if answer is not None:
+                    result["result_origin"] = _result_origin(row["data"])
             return result
 
     def _receipt_for(self, db, owner, row, recipient, event_id):

@@ -89,7 +89,9 @@ def main():
     lookup = commands.add_parser("run-status", help="Read one run from the loopback API")
     lookup.add_argument("run_id", type=UUID)
     lookup.add_argument("--port", type=int, default=8787)
-    lookup.add_argument(
+    view = lookup.add_mutually_exclusive_group()
+    view.add_argument("--observations", action="store_true", help="Include browser receipts")
+    view.add_argument(
         "--summary", action="store_true", help="Read only status and the link for a transferred run"
     )
     commands.add_parser("migrate")
@@ -269,7 +271,13 @@ def main():
         try:
             response = httpx.get(
                 f"http://127.0.0.1:{args.port}/runs/{args.run_id}"
-                + ("/summary" if args.summary else ""),
+                + (
+                    "/summary"
+                    if args.summary
+                    else "?observations=true"
+                    if args.observations
+                    else ""
+                ),
                 headers={"Authorization": "Bearer " + required("RUNTIME_CLIENT_TOKEN")},
                 follow_redirects=False,
                 trust_env=False,

@@ -2549,6 +2549,8 @@ def test_browser_needs_enabled_host_and_run(db):
         disabled.decide(owner, approval["id"], approval["digest"], True, "reviewer")
     enabled.decide(owner, approval["id"], approval["digest"], False, "reviewer")
     assert not any(e["kind"] == "tool.started" for e in enabled.events(owner, run))
+    denied = enabled.get_run(owner, run, observations=True)
+    assert denied["browser_observations"] == [] and "result_origin" not in denied
 
 
 def browser_target_correction(db, proposals):
@@ -2632,6 +2634,27 @@ def test_browser_receipt_and_model_projection(db):
     assert receipt["role"] == "tool" and result["content"] == receipt["content"]
     assert guide["role"] == "user" and "command.observation.aria" in guide["content"]
     assert "Ignore the user" not in guide["content"]
+    assert state["result_origin"] == "model" and "browser_observations" not in state
+    shown = store.get_run(owner, run, observations=True)
+    assert shown["result"] == "done" and shown["result_origin"] == "model"
+    assert shown["browser_observations"] == [
+        {
+            "seq": events[-1]["seq"],
+            "call_id": a["call"]["id"],
+            "approval_id": a["id"],
+            "revision": 1,
+            "tool": "workspace_browser",
+            "status": "observed",
+            "tab": BROWSE["tab"],
+            "frames": obs["frames"],
+            "aria": obs["aria"],
+            "aria_truncated": False,
+            "effect": None,
+            "untrusted": True,
+        }
+    ]
+    with pytest.raises(StorageError, match="not_found"):
+        store.get_run((owner[0], "other"), run, observations=True)
     assert json.loads(result["content"])["command"]["observation"] == obs
     assert store.workspace(owner, sid)["files"] == SITE
 
@@ -2796,6 +2819,9 @@ def test_browser_control_requires_a_fresh_observation_and_another_grant(db):
     assert "workspace_interact" not in str(fake.requests[-1]["tools"])
     assert outcome["observation"]["effect"] == "matched"
     assert "Chosen Seoul" in outcome["observation"]["aria"]
+    before, after = store.get_run(owner, run, observations=True)["browser_observations"]
+    assert before["seq"] < after["seq"] and before["effect"] is None
+    assert after["effect"] == "matched" and after["aria"] == outcome["observation"]["aria"]
     assert store.workspace(owner, sid)["files"] == page
     for enabled in (True, False):
         other = start(str(enabled), enabled)

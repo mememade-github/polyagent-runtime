@@ -311,6 +311,7 @@ def test_deliver_only_the_approved_range_from_a_previous_run(instance, inline): 
                 assert not any(e["kind"] == "tool.completed" for e in events)
                 continue
             assert state["status"] == "succeeded" and state["untrusted"]
+            assert state["result_origin"] == "tool_receipt"
             expected = "hor" if inline else page["text"]
             assert state["result"] == expected and state["model_usage"]["requests"] == 0
             assert c.get(route, headers=auth(reviewer)).status_code == 403

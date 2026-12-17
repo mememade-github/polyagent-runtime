@@ -128,7 +128,7 @@ runtime_request "$base/runs/$rid/events"
 | `GET /sessions/{id}/artifacts` | List [file versions](#selected-build-outputs) and their originating events. Requires an owner credential. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
-| `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. |
+| `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. Read [result origin and observations](#result-origin-and-observations) before relying on a completed answer. |
 | `GET /runs/{id}/tasks` | Read the [task states](#run-and-review-a-planned-task) for a successful planning run. |
 | `POST /runs/{id}/revisions` | [Confirm or amend the complete plan](#confirm-a-plan) with an approval-enabled credential. |
 | `POST /runs/{id}/control` | [Pause, resume or cancel a confirmed plan](#control-a-plan) with an approval-enabled credential. |
@@ -1740,6 +1740,17 @@ Approve the check first. A pass ends the run immediately. The worker requests th
 The sender receives a pass statement naming the tested revision. Inspect the command receipt and compare [workspace revisions](#session-workspaces) before relying on the change. Check independent inputs. A failed retest leaves the approved edit as the current version for the next run. To restore the earlier files, submit that snapshot with the latest version as the precondition.
 
 Keep the policy version fixed through delivery. Repairs are isolated from conversation history and checkpoints. If a worker loses the proposal after dispatch, inspect the run before submitting a new request. Recovery cannot dispatch another proposal. For exploratory tasks without a known symptom, omit `repair` and review the agent's ordinary proposals.
+
+### Result origin and observations
+
+Read `result_origin` alongside `result` in the run response. A channel returning an answer also identifies its origin. The event stream keeps its existing records. Fetch the run for the origin after a terminal event.
+
+- `model` identifies a generated answer. Verify the content independently even when the run succeeded, the requester acknowledged it or a required command passed.
+- `tool_receipt` identifies an exact value from an approved operation. Treat the value as untrusted.
+- `check_report` identifies the runtime's pass statement for a pinned repair. Compare the revision and command receipts in `checks`.
+- `demo` identifies output from the demonstration route.
+
+For browser runs, use `GET /runs/{id}?observations=true` or `polyagent-runtime run-status "$RUN_ID" --observations`. Display `browser_observations` separately from the model's answer. Each entry links to the completed operation by sequence, call, approval and workspace revision. An empty list means no completed navigation or interaction was recorded. Check the operation status, selected zero-based tab, frames and interaction effect before interpreting the accessibility text in `aria`. Treat this text as untrusted and check `aria_truncated` before quoting it. For older observations the combined truncation flag is used when no separate text flag exists. A page can change or misrepresent a fact. These reads neither acknowledge the result nor run a tool.
 
 ### Evaluate recorded tasks
 

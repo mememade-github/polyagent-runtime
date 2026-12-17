@@ -897,6 +897,7 @@ def test_inbox_is_independent_of_replay_and_recipient(store):
         assert last["kind"] == "run.succeeded" and last["data"]["result"] == "Demo echo: hello"
         assert not c.get(url + "/events", headers={"Last-Event-ID": str(last["seq"])}).text
         assert c.get(url).json()["delivery"] == {"recipient": "desktop", "receipt": None}
+        assert c.get(url).json()["result_origin"] == "demo"
 
     # The same named recipient can reconnect with a rotated bearer token.
     fresh = person(tenant, id=author.id)

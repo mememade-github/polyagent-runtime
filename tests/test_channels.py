@@ -139,6 +139,7 @@ def test_reconnect_and_receive_once(system):
         store.install_policy(policy, 2)
         outcome = first.send(client, query).json()
         assert outcome["result"] == "received 215", outcome
+        assert outcome["result_origin"] == "model"
         assert first.send(client, query).json() == outcome
         ack = Receipt(message=query.message, event_id=outcome["event_id"])
         assert other.send(client, ack).status_code == 404

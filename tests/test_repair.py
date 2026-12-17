@@ -147,6 +147,7 @@ def test_bound_repair(instance, mode):  # noqa: F811
     grant(store, pending, "run_command")
     result = step()
     assert result["result"] == "Check passed on workspace revision 2."
+    assert result["result_origin"] == "check_report"
     assert result["checks"][0]["tested"] == 2
     assert guest.inputs == ["return a-b", "return a+b"] and len(fake.requests) == 1
     assert not store.history(OWNER, result["session_id"], "agent", guest.image)

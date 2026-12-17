@@ -773,8 +773,8 @@ def create_app(
         store.acknowledge(caller.owner, str(run_id), caller.id, body.event_id)
 
     @app.get("/runs/{run_id}")
-    def run(run_id: UUID, caller: Caller):
-        return store.get_run(caller.owner, str(run_id))
+    def run(run_id: UUID, caller: Caller, observations: bool = False):
+        return store.get_run(caller.owner, str(run_id), observations=observations)
 
     @app.get("/runs/{run_id}/summary")
     def arrival_summary(run_id: UUID, caller: Caller):
