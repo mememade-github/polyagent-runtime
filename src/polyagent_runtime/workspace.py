@@ -118,17 +118,21 @@ class Browser(Arguments):
     frame: str
 
 
-class ListStep(Arguments):
+class PagedStep(Arguments):
+    all_pages: bool = False
+
+
+class ListStep(PagedStep):
     tool: Literal["workspace_list"]
     args: ListFiles
 
 
-class ReadStep(Arguments):
+class ReadStep(PagedStep):
     tool: Literal["workspace_read"]
     args: ReadFile
 
 
-class SymbolsStep(Arguments):
+class SymbolsStep(PagedStep):
     tool: Literal["workspace_symbols"]
     args: Symbols
 
@@ -161,6 +165,11 @@ def ordered_steps(steps, browser, checks):
     for step in steps:
         item = step.model_dump()
         args = item["args"]
+        if item.get("all_pages"):
+            if args["offset"] != 0:
+                raise WorkspaceError("invalid_arguments")
+        else:
+            item.pop("all_pages", None)
         encoded = json.dumps(args)
         if len(encoded) > 4096 or r"\u0000" in encoded:
             raise WorkspaceError("invalid_arguments")

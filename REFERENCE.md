@@ -1699,7 +1699,7 @@ A stop retires the route even when the daemon is unavailable. Inspect the record
 
 ### Require workspace observations in order
 
-For a one-time sequence on an agent workspace, specify each operation and its exact arguments in `required_steps`. Set `max_tool_calls` to the sequence length. With no steps, the model still chooses which optional tools to use. A prompt or the `browser` permission alone cannot guarantee execution.
+For a one-time sequence on an agent workspace, specify each operation and its exact arguments in `required_steps`. Set `max_tool_calls` to the sequence length for fixed steps. With no steps, the model still chooses which optional tools to use. A prompt or the `browser` permission alone cannot guarantee execution.
 
 ```json
 {
@@ -1714,6 +1714,21 @@ For a one-time sequence on an agent workspace, specify each operation and its ex
 ```
 
 Choose from `workspace_list`, `workspace_read`, `workspace_symbols`, `workspace_browser` (enable `browser`), `run_command` and `read_output` (reference an earlier command step in this run). Apart from [read-only plans](#request-a-read-only-plan), do not combine the sequence with another workflow, document requirements, questions, streaming, MCP, interactive browsing, uploads or collection. Review each proposal with origin `required_step` and its workspace binding. A refusal stops the sequence. The model receives the observations for its answer after the last approved step. Success requires matching receipts for every step. A command that exits with a nonzero code still supplies an observation. Use [required checks](#required-command-outputs) for a passing exit and expected stdout. Each check must correspond to a command in the sequence. A specified execution count must match.
+
+To require a complete listing, literal search, file or Python symbol list without knowing the number of pages, set `all_pages` on the corresponding step. Start at offset zero and reserve enough calls for the pages and any later operations, up to eight calls in total.
+
+```json
+{
+  "prompt": "Return every matching file path in order.",
+  "workspace": true,
+  "max_tool_calls": 4,
+  "required_steps": [
+    {"tool": "workspace_list", "args": {"query": "lantern", "offset": 0}, "all_pages": true}
+  ]
+}
+```
+
+Each non-null `next` requires a new approval with the same query or path. A refusal cancels the run. If the remaining calls cannot cover the known steps, the run fails with `required_step_limit` before asking the model. Prior approved effects remain. Unused slots expire with the sequence. In a later `read_output` step, refer to the command by its one-based position in the submitted list. Verify the actual command number after expansion in the approval. Compare the final answer with the receipts separately.
 
 Drain pending work and update workers and the API together before accepting sequences. Older workers do not enforce them.
 

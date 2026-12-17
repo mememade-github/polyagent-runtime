@@ -396,6 +396,20 @@ class SessionModel(BaseChatModel):
             return True
         return False
 
+    def _desktop_guidance(self, wire):
+        guidance = "The latest state is the current screen. Controls are options only."
+        if self._more:
+            guidance += (
+                " If the requested observations and actions are complete, answer now."
+                " Otherwise propose only the next requested step. For input, call"
+                " desktop_input with the latest reference and a listed control."
+            )
+        self._remind(
+            wire,
+            guidance + " When asked for the state name alone, copy it without explanation,"
+            " quotes or Markdown.",
+        )
+
     def _observation_guidance(self, wire, call, content, page_text):
         if page_text:
             # A control may still be pending. Preserve the ordinary interactive
@@ -521,7 +535,10 @@ class SessionModel(BaseChatModel):
                 " If the prompt conflicts with the limit, report the discrepancy."
                 " Otherwise follow the requested answer format exactly.",
             )
-        self._observation_guidance(wire, call, result.content, page_text)
+        if call["name"] in desktop.TOOLS:
+            self._desktop_guidance(wire)
+        else:
+            self._observation_guidance(wire, call, result.content, page_text)
         if self._more:
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (

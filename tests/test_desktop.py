@@ -171,6 +171,12 @@ def test_agent_device_chain(store, device, monkeypatch):
             ]
             assert [r["reconciled"] for r in result] == [False, True, False]
             assert result[-1]["after"] == frame(2)
+            first, observed, edited, saved = model.requests
+            assert "latest reference" not in first["messages"][-1]["content"]
+            for request in (observed, edited, saved):
+                hint = request["messages"][-1]
+                assert hint["role"] == "user" and "Controls are options only" in hint["content"]
+                assert ("latest reference" in hint["content"]) == (request is not saved)
             wire = json.dumps(model.requests)
             assert "edited" in wire and "saved" in wire and "read_document" not in wire
             for private in [

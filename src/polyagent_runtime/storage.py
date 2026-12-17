@@ -1422,6 +1422,30 @@ def _repair_scope(db, run, request, call):
     )
 
 
+def _expand_pages(steps, completed):
+    """Resolve offsets only from earlier, approved receipts. Never inspect unread files."""
+    if not any(s.get("all_pages") for s in steps):
+        return steps
+    expanded = []
+    positions = {}
+    for number, step in enumerate(steps, 1):
+        positions[number] = len(expanded) + 1
+        args = step["args"]
+        if step["tool"] == "read_output":
+            args = {**args, "step": positions[args["step"]]}
+        expanded.append({"tool": step["tool"], "args": args})
+        while step.get("all_pages") and len(expanded) <= len(completed):
+            call, receipt, _ = completed[len(expanded) - 1]
+            _require(call["name"] == step["tool"] and _arguments(call) == args, "outside_task")
+            offset = receipt["result"]["next"]
+            if offset is None:
+                break
+            _require(type(offset) is int and offset > args["offset"], "conflict")
+            args = {**args, "offset": offset}
+            expanded.append({"tool": step["tool"], "args": args})
+    return expanded
+
+
 def _task_scope(db, run, request, call):
     """Validate pinned operations. Return the slot for a new counted command, if any."""
     slot = None
@@ -1449,6 +1473,8 @@ def _task_scope(db, run, request, call):
             (i for i, (c, _, _) in enumerate(prior) if c["id"] == call["id"]), len(prior)
         )
         if "required_steps" in request:
+            ordered = _expand_pages(ordered, prior[:position])
+            _require(len(ordered) <= request.get("max_tool_calls", 1), "required_step_limit")
             _require(
                 all(ws.observed_step(c["name"], r["result"]) for c, r, _ in prior[:position]),
                 "required_step_failed",
@@ -2728,7 +2754,11 @@ class Store:
             _require(
                 workspace
                 and recipient
-                and len(required_steps) == max_tool_calls
+                and len(required_steps) <= max_tool_calls
+                and (
+                    len(required_steps) == max_tool_calls
+                    or any(isinstance(s, ws.PagedStep) and s.all_pages for s in required_steps)
+                )
                 and (not planning or all(s.tool in OBSERVATIONS for s in required_steps))
                 and not (
                     procedure
@@ -4814,6 +4844,14 @@ class Store:
         except ws.WorkspaceError as exc:
             raise StorageError(str(exc)) from None
         return bound, tree["files"], updated
+
+    def ordered_calls(self, run_id, generation):
+        """Determine the next approved operation's position after a page or restart."""
+        with self._leased(run_id, generation) as (db, run):
+            request = _event(db, run, "run.queued")
+            calls = _expand_pages(request["required_steps"], _completed(db, run))
+            _require(len(calls) <= request.get("max_tool_calls", 1), "required_step_limit")
+            return calls
 
     def pending_check(self, run_id: str, generation: int) -> dict | None:
         """Only propose untested commands. A failed observation still needs a repair."""
@@ -7081,6 +7119,7 @@ class Store:
                 _require(_receipt(db, run, approved), "conflict")
             if steps := request.get("required_steps"):
                 receipts = _completed(db, run)
+                steps = _expand_pages(steps, receipts)
                 if len(steps) != len(receipts) or any(
                     step != {"tool": call["name"], "args": _arguments(call)}
                     or not ws.observed_step(call["name"], receipt["result"])

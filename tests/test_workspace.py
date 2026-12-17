@@ -2704,6 +2704,171 @@ def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
         assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
 
 
+@pytest.mark.parametrize("case", ["list", "search", "empty", "deny", "limit", "skip", "plan"])
+def test_required_all_pages(db, case):
+    store, owner, sid = db
+    files = {f"unit{i}.py": "needle" for i in range(7)}
+    store.put_workspace(owner, sid, files, 0)
+    query = {"search": "needle", "empty": "absent"}.get(case, "")
+    step = {"tool": "workspace_list", "args": {"query": query, "offset": 0}, "all_pages": True}
+    expected = [(step["tool"], step["args"])]
+    steps = [step]
+    if case == "plan":
+        source = "".join(f"def fn{i}(): pass\n" for i in range(6)) + "#" + "a " * 1000
+        store.put_workspace(owner, sid, {"mod.py": source}, 1)
+        steps = []
+        expected = []
+        for tool, offset in (("workspace_symbols", 5), ("workspace_read", 2048)):
+            args = {"path": "mod.py", "offset": 0}
+            steps.append({"tool": tool, "args": args, "all_pages": True})
+            expected.extend([(tool, args), (tool, {**args, "offset": offset})])
+    elif case not in ("empty", "limit", "skip"):
+        expected.append((step["tool"], {**step["args"], "offset": 5}))
+    req = {
+        "workspace": True,
+        "prompt": "Inspect all pages.",
+        "planning": case == "plan",
+        "max_tool_calls": 1 if case == "limit" else 6,
+        "required_steps": steps,
+    }
+    reply = (
+        '{"tasks":[{"id":"a","goal":"verify","success":"matches","after":[]}]}'
+        if case == "plan"
+        else "done"
+    )
+    p = Principal(tenant=owner[0], user=owner[1], id="owner", token=token_urlsafe())
+    executor = Executor(store.workspace_image, 991)
+    with FakeInference(KEY, replies=[text(reply)]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gw, mode="agent", embedded_worker=False)
+        with TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer " + p.token.get_secret_value(),
+                "Idempotency-Key": "all",
+            },
+        ) as client:
+            url = f"/sessions/{sid}/runs"
+            if case == "list":
+                for bad in [
+                    {**step, "args": {"query": "", "offset": 5}},
+                    {"tool": "run_command", "args": COMMAND, "all_pages": True},
+                ]:
+                    assert (
+                        client.post(
+                            url, json={**req, "max_tool_calls": 1, "required_steps": [bad]}
+                        ).status_code
+                        == 422
+                    )
+            response = client.post(url, json=req)
+            response.raise_for_status()
+            run = response.json()["id"]
+            assert client.post(url, json=req).json()["id"] == run
+            if case == "limit":
+                assert (
+                    client.post(
+                        url, json={**req, "required_steps": [{**step, "all_pages": False}]}
+                    ).status_code
+                    == 409
+                )
+        grants = set()
+        for i, (tool, args) in enumerate(expected):
+            assert Worker(store, gw, "agent", executor=executor).once()
+            a = store.get_run(owner, run)["approval"]
+            assert not fake.requests and a["origin"] == "required_step" and a["id"] not in grants
+            assert (a["call"]["name"], a["call"]["args"]) == (tool, args)
+            grants.add(a["id"])
+            store.decide(owner, a["id"], a["digest"], case != "deny" or i == 0, "reviewer")
+        if case == "skip":
+            job = store.claim("resume", 60, "agent")
+            g = job["generation"]
+            store.execute_workspace(run, g, job["approved"], executor)
+            with pytest.raises(StorageError, match="outside_task"):
+                store.request_approval(
+                    run, g, proposal(step["tool"], {"query": "", "offset": 6}), 60
+                )
+            store.finish(run, g, "done", 0)
+            assert (
+                store.get_run(owner, run)["error"] == "required_step_missing" and not fake.requests
+            )
+            return
+        if case != "deny":
+            assert Worker(store, gw, "agent", executor=executor).once()
+        state = store.get_run(owner, run)
+        records = [e["data"] for e in store.events(owner, run) if e["kind"] == "tool.completed"]
+        if case in ("deny", "limit"):
+            assert len(records) == 1 and not fake.requests
+            if case == "limit":
+                assert state["error"] == "required_step_limit"
+            else:
+                assert state["status"] == "cancelled"
+            return
+        (sent,) = fake.requests
+        assert sent["tool_choice"] == "none" and len(records) == len(expected)
+        pages = [json.loads(m["content"]) for m in sent["messages"] if m["role"] == "tool"]
+        if case == "plan":
+            assert [s["name"] for page in pages[:2] for s in page["symbols"]] == [
+                f"fn{i}" for i in range(6)
+            ]
+            assert pages[2]["text"] + pages[3]["text"] == source
+            assert state["draft"]["tasks"] == json.loads(reply)["tasks"]
+        else:
+            assert [m["path"] for page in pages for m in page["matches"]] == (
+                [] if case == "empty" else sorted(files)
+            )
+            assert state["result"] == "done"
+
+
+def test_all_pages_keeps_command_output_reference(db):
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires an isolated KVM executor")
+    store, owner, sid = db
+    files = {f"unit{i}.py": "print('x'*1200+'TIDE')" for i in range(6)}
+    store.put_workspace(owner, sid, files, 0)
+    command = {"tool": "run_command", "args": {"argv": ["python", "unit0.py"]}}
+    page = {"step": 2, "stream": "stdout", "offset": 1200, "length": 4}
+    req = {
+        "workspace": True,
+        "prompt": "Read every file name, run unit0.py and report its marker.",
+        "max_tool_calls": 6,
+        "required_steps": [
+            {"tool": "workspace_list", "args": {"query": "", "offset": 0}, "all_pages": True},
+            command,
+            {"tool": "read_output", "args": page},
+        ],
+    }
+    p = Principal(tenant=owner[0], user=owner[1], id="author", token=token_urlsafe())
+    guest = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    with FakeInference(KEY, replies=[text("TIDE")]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gw, mode="agent", embedded_worker=False)
+        with TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer " + p.token.get_secret_value(),
+                "Idempotency-Key": "numbering",
+            },
+        ) as client:
+            run = client.post(f"/sessions/{sid}/runs", json=req).raise_for_status().json()["id"]
+        for tool, args in [("workspace_list", {"query": "", "offset": i}) for i in [0, 5]] + [
+            (command["tool"], command["args"]),
+            ("read_output", {**page, "step": 3}),
+        ]:
+            assert Worker(store, gw, "agent", executor=guest).once()
+            a = store.get_run(owner, run)["approval"]
+            assert not fake.requests and (a["call"]["name"], a["call"]["args"]) == (tool, args)
+            store.decide(owner, a["id"], a["digest"], True, "reviewer")
+        assert Worker(store, gw, "agent", executor=guest).once()
+        records = [
+            e["data"]["result"] for e in store.events(owner, run) if e["kind"] == "tool.completed"
+        ]
+        assert len(records) == 4 and records[2]["command"]["code"] == 0
+        (sent,) = fake.requests
+        last = [m for m in sent["messages"] if m["role"] == "tool"][-1]
+        assert "TIDE" in last["content"] and sent["tool_choice"] == "none"
+        assert store.get_run(owner, run)["result"] == "TIDE"
+
+
 @pytest.mark.parametrize("deny", [True, False])
 def test_required_plan_reads_precede_drafting(db, deny):
     store, owner, sid = db

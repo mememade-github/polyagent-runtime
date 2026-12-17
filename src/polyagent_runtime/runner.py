@@ -357,9 +357,16 @@ class Worker:
                 # The final approved step goes through the normal SDK replay so the
                 # model sees the ordered observations before composing its answer.
                 steps = job.get("required_steps")
-                if steps and job["step"] < len(steps):
+                if steps and any(s.get("all_pages") for s in steps):
                     if job["approved"]:
                         execute(job["approved"])
+                    steps = self.store.ordered_calls(run, generation)
+                    # On the last step the SDK reopens the committed receipt.
+                    # Unused page slots never become discretionary tool calls.
+                    job["max_tool_calls"] = len(steps)
+                elif steps and job["step"] < len(steps) and job["approved"]:
+                    execute(job["approved"])
+                if steps and job["step"] < len(steps):
                     step = steps[job["step"]]
                     call = {
                         "id": str(uuid4()),
