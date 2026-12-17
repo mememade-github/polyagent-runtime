@@ -2619,6 +2619,62 @@ def test_queued_background_command_cannot_outlive_its_run_deadline(db):
     assert not store.jobs(owner, run_id=run)["items"]
 
 
+@pytest.mark.parametrize("repeats", [1, 2])
+@pytest.mark.parametrize("after_read", [False, True])
+def test_model_cannot_spend_a_required_retest_slot_on_a_patch(db, repeats, after_read):
+    from polyagent_runtime.workspace import RequiredCheck
+
+    store, owner, sid = db
+    files = {"code.py": "a", "test.py": "print(1)"}
+    store.put_workspace(owner, sid, files, 0)
+    argv = ["python", "test.py"]
+    run = store.enqueue(
+        owner,
+        sid,
+        "reserve",
+        "Verify",
+        "agent",
+        workspace=True,
+        max_tool_calls=repeats + int(after_read),
+        required_checks=[RequiredCheck(argv=argv, expected_stdout="1", executions=repeats)],
+    )
+    patch = scripted("workspace_patch", {"changes": [change("replace", "code.py", "a", "b")]})
+    replies = [patch, scripted("run_command", {"argv": argv})]
+    if after_read:
+        replies.insert(0, scripted("workspace_read", {"path": "code.py", "offset": 0}))
+    with FakeInference(KEY, replies=replies) as fake:
+        worker = Worker(
+            store,
+            Gateway(fake.url, "local-agent", KEY),
+            "agent",
+            executor=Executor(store.workspace_image, 991),
+        )
+        if after_read:
+            assert worker.once()
+            a = store.get_run(owner, run)["approval"]
+            assert a["call"]["name"] == "workspace_read"
+            assert "workspace_patch" in {t["function"]["name"] for t in fake.requests[0]["tools"]}
+            store.decide(owner, a["id"], a["digest"], True, "reviewer")
+        assert worker.once()
+        state = store.get_run(owner, run)
+        assert state["approval"]["call"]["name"] == "run_command"
+        assert state["approval"]["step"] == 1 + int(after_read)
+        assert len(fake.requests) == len(replies)
+        assert f"{repeats + int(after_read)} calls remain" in json.dumps(
+            fake.requests[0]["messages"]
+        )
+        assert f"{repeats} calls remain" in json.dumps(fake.requests[-2]["messages"])
+        for req in fake.requests[-2:]:
+            assert "workspace_patch" not in {t["function"]["name"] for t in req["tools"]}
+        assert "unknown_tool" in fake.requests[-1]["messages"][-1]["content"]
+        assert store.workspace(owner, sid)["files"] == files
+        assert all(
+            e["data"]["call"]["name"] != "workspace_patch"
+            for e in store.events(owner, run)
+            if e["kind"] == "approval.requested"
+        )
+
+
 @pytest.mark.parametrize("case", ["deny", "no_change", "limit"])
 def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
     from hashlib import sha256
@@ -2690,6 +2746,8 @@ def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
         original, correction = fake.requests[1:]
         assert correction["messages"][:-1] == original["messages"]
         assert correction["tool_choice"] == "auto" and correction["parallel_tool_calls"] is False
+        assert "Reserve calls for the change" in original["messages"][-1]["content"]
+        assert "3 calls remain" in json.dumps(original["messages"])
         assert "premature untrusted answer" not in json.dumps(correction)
         assert "untrusted content" not in correction["messages"][-1]["content"]
         if case == "no_change":

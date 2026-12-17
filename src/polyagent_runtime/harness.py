@@ -294,6 +294,8 @@ class SessionModel(BaseChatModel):
     _planning: bool = PrivateAttr(default=False)
     _required_command: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
+    _can_read_before_repair: bool = PrivateAttr(default=False)
+    _patch_fits: bool = PrivateAttr(default=True)
     _repair_path: str | None = PrivateAttr(default=None)
     _turns: int = PrivateAttr(default=0)
     _usage: Usage = PrivateAttr(default_factory=Usage)
@@ -354,6 +356,12 @@ class SessionModel(BaseChatModel):
         return False
 
     def _propose(self, wire) -> AIMessage:
+        # Keep an approved patch available for SDK replay. Only filter new
+        # proposals, including validation of calls outside the offered set.
+        if not self._patch_fits:
+            self._definitions = [
+                t for t in self._definitions if t["function"]["name"] != "workspace_patch"
+            ]
         while self._attempts < 3:
             self._attempts += 1
             choice = "required" if self._repair_path else "auto"
@@ -547,11 +555,13 @@ class SessionModel(BaseChatModel):
                 )
                 # A failed baseline can be mistaken for a failed retest. Keep
                 # the reminder separate from untrusted output on this turn.
-                self._remind(
-                    wire,
-                    "Continue from the initial check result."
-                    " Follow the next requested step, if any.",
-                )
+                reminder = "Continue from the initial check result. Follow the next requested step, if any."
+                if self._can_read_before_repair:
+                    reminder += (
+                        " For a requested repair, read the named source file first if still needed."
+                        " Reserve calls for the change and the final checks."
+                    )
+                self._remind(wire, reminder)
             return self._propose(wire)
         command = execution.get("command", {})
         if (
@@ -622,16 +632,21 @@ def _has_output_file(exchanges):
     return False
 
 
+def _calls_left(job):
+    return job.get("max_tool_calls", 1) - job.get("step", int(bool(job["approved"])))
+
+
 def _check_reminder(job):
     required = job["check_commands"]
     if job.get("task") or job.get("procedure") or job.get("planning"):
         return "\nBefore answering, run each required argv on the final revision: " + json.dumps(
             required
         )
+    left = _calls_left(job)
     if not job["approved"]:
         return (
             f"\nRequired checks on the final revision: {json.dumps(required)}."
-            " Follow the user's order. Request the first operation now."
+            f" {left} calls remain. Follow the user's order. Request the first operation now."
         )
 
     # Only a receipt lets the SDK send the continuation. Even a patch that
@@ -645,11 +660,13 @@ def _check_reminder(job):
         elif call["name"] == "run_command" and call["args"]["argv"] in pending:
             pending.remove(call["args"]["argv"])
     if pending:
-        return "\nBefore answering, run each required argv on the final revision: " + json.dumps(
-            pending
+        return (
+            f"\nBefore answering, run each required argv on the final revision: {json.dumps(pending)}."
+            f" {left} calls remain. Follow the user's order. When the next step is a check,"
+            " run the supplied command directly."
         )
     return (
-        "\nUse the observed check results to decide what comes next in the user's instructions."
+        f"\n{left} calls remain. Use the observed check results to decide what comes next in the user's instructions."
         " Do not rerun the same checks unless the workspace changes or the user asks."
     )
 
@@ -734,7 +751,7 @@ def invoke(
         if approved:
             for prior, content in job.get("previous", ()):
                 model._previous.extend(_exchange(_replay(prior, image), content))
-            model._more = job.get("step", 1) < job.get("max_tool_calls", 1)
+            model._more = _calls_left(job) > 0
             model._read = _replay(approved, image)
             proposal = approved
     elif job["mode"] == "demo":
@@ -768,11 +785,12 @@ def invoke(
             receipt = read(approved)
             # Use the execution status, never text printed by the program.
             checks = job.get("check_commands", ())
+            left = _calls_left(job)
             model._required_command = name == "run_command" and arguments["argv"] in checks
             if (
                 model._required_command
                 # One patch invalidates every check on the previous revision.
-                and job.get("max_tool_calls", 1) - job.get("step", 1) >= 1 + len(checks)
+                and left >= 1 + len(checks)
                 and not (job.get("planning") or job.get("task") or job.get("procedure"))
                 and not any(
                     c["name"] == "workspace_patch"
@@ -781,6 +799,7 @@ def invoke(
                 )
             ):
                 command = receipt["command"]
+                model._can_read_before_repair = left >= 2 + len(checks)
                 model._initial_check_failed = command["status"] == "exited" and command["code"] != 0
             return receipt["content"]
 
@@ -807,7 +826,7 @@ def invoke(
         # The next model request follows the approved tool's receipt. A tool absent
         # now may become available later, subject to the next policy decision.
         step = job.get("step", 1)
-        left = job["max_tool_calls"] - step
+        left = _calls_left(job)
         if not left or not job.get("check_commands"):
             instructions += f" Step {step} is complete. Up to {left} further tool calls remain, each subject to approval."
             if left:
@@ -847,6 +866,9 @@ def invoke(
             prompt += "\nPredecessor summaries: " + json.dumps(job["summaries"], ensure_ascii=False)
     if model._agent and job.get("check_commands") and not model._repair_path:
         prompt += _check_reminder(job)
+        if not (job.get("task") or job.get("procedure") or job.get("planning")):
+            # A patch invalidates every check, including repeated executions.
+            model._patch_fits = _calls_left(job) > len(job["check_commands"])
     if model._agent and job.get("required_reads"):
         targets = ", ".join(f"{r['path']}@{r['version']}" for r in job["required_reads"])
         prompt += f"\nBefore answering, request each required document: {targets}."
