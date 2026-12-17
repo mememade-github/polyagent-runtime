@@ -418,6 +418,14 @@ class SessionModel(BaseChatModel):
             properties["path"]["enum"] = [self._repair_path]
             self._definitions = [patch]
             return self._propose(wire)
+        if call["name"] == "run_command" and "check" in json.loads(result.content):
+            self._remind(
+                wire,
+                "For this command on this revision, check.execution is the receipt number"
+                " and check.executions is the exact limit. Count receipts, not requested calls."
+                " If the prompt conflicts with the limit, report the discrepancy."
+                " Otherwise follow the requested answer format exactly.",
+            )
         if self._more:
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (

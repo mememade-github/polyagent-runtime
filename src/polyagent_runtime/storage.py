@@ -1423,7 +1423,8 @@ def _repair_scope(db, run, request, call):
 
 
 def _task_scope(db, run, request, call):
-    """Validate against the operator's pinned operations, including on revision and replay."""
+    """Validate pinned operations. Return the slot for a new counted command, if any."""
+    slot = None
     _require(("desktop" in request) == (call["name"] in desktop.TOOLS), "outside_task")
     if "repair" in request:
         _require(_repair_scope(db, run, request, call), "outside_task")
@@ -1437,6 +1438,7 @@ def _task_scope(db, run, request, call):
                 # Re-reading a completed call consumes no new execution.
                 used = sum(c["version"] == version and c["id"] != call["id"] for c, _, _ in prior)
                 _require(used < item["executions"], "outside_task")
+                slot = {"execution": used + 1, "executions": item["executions"]}
     if pin := request.get("procedure"):
         _procedure_scope(db, run, request)
         prior = _completed(db, run)
@@ -1449,7 +1451,7 @@ def _task_scope(db, run, request, call):
             "outside_task",
         )
     if "task" not in request:
-        return
+        return slot
     if call["name"] == "read_document":
         allowed = _arguments(call) in request.get("required_reads", [])
     elif call["name"] == "run_command" and isinstance(call.get("args"), dict):
@@ -6703,7 +6705,7 @@ class Store:
                 "conflict",
             )
             request = _event(db, run, "run.queued")
-            _task_scope(db, run, request, call)
+            slot = _task_scope(db, run, request, call)
             receipt = _receipt(db, run, approved)
             if receipt:
                 if "repair" in request:
@@ -6728,6 +6730,8 @@ class Store:
                 "step": approved["step"],
             }
             result = {"version": call["version"]}
+            if slot:
+                result["check"] = slot
             collecting = call["name"] == "workspace_collect"
             uploading = call["name"] == "workspace_upload"
             browsing = (
@@ -6961,7 +6965,7 @@ class Store:
                     command.pop("artifact")
                     command.update(status="artifact_error", reason="storage_limit")
                     result["content"] = ws.content(
-                        {"command": command, "version": result["version"]}
+                        {k: v for k, v in result.items() if k in ("command", "version", "check")}
                     )
             self._append(db, run, "tool.completed", {**operation, "result": result})
             if body:

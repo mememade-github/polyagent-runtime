@@ -1147,6 +1147,9 @@ def test_review_omitted_check_on_final_revision(db, case):
         assert recorded == approvals
         assert "premature" not in json.dumps(fake.requests[-1])
         assert "Use the observed check results" in fake.requests[-1]["messages"][1]["content"]
+        for event in store.events(owner, run):
+            if event["kind"] == "tool.completed":
+                assert "check" not in event["data"]["result"]
         assert "The initial failing check" not in fake.requests[-1]["messages"][0]["content"]
         assert len(fake.requests) == len(replies)
 
@@ -1247,6 +1250,22 @@ def test_counted_check_uses_distinct_grants_and_receipts(db, case):
                 if not allow:
                     state = store.get_run(owner, run)
                     break
+            completed = [
+                e["data"] for e in store.events(owner, run) if e["kind"] == "tool.completed"
+            ]
+            commands = [d for d in completed if "command" in d["result"]]
+            assert [d["approval_id"] for d in commands] == grants[: len(launches)]
+            expected = [(1, 1), (2, 1), (2, 2)] if case == "edit" else [(1, 1), (1, 2)]
+            for d, (version, index) in zip(commands, expected[: len(launches)], strict=True):
+                result = d["result"]
+                assert result["version"] == version
+                assert result["check"] == {"execution": index, "executions": 2}
+                assert json.loads(result["content"])["check"] == result["check"]
+            for d in completed:
+                if d not in commands:
+                    assert "check" not in d["result"]
+            sent = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
+            assert sent == [d["result"]["content"] for d in completed]
             checks = state["checks"]
             assert [(s["execution"], s["executions"]) for s in checks] == [(1, 2), (2, 2)]
             if case == "denied":
@@ -1318,7 +1337,9 @@ def test_counted_command_disallows_terminal_and_revised_repetitions(db):
     def replay():
         return store.execute_workspace(run, job["generation"], job["approved"], Guest())
 
-    assert replay() == replay() and launches == [argv]
+    recorded = replay()
+    assert recorded["check"] == {"execution": 1, "executions": 1}
+    assert replay() == recorded and launches == [argv]
     store.request_approval(
         run,
         job["generation"],

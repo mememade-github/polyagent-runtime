@@ -86,8 +86,9 @@ class Patch(Arguments):
 
 class Command(Arguments):
     """Run argv once in a fresh offline Linux VM with Python 3.11 and BusyBox.
-    Use python-locked with wheels.lock for approved wheels, or python-build to hash build.out.
-    Use python-export NAME SCRIPT with wheels.lock only for an authorized synthetic artifact.
+    Copy the requested argv exactly. For an ordinary Python script use python SCRIPT.
+    Only with wheels.lock use python-locked for approved wheels, python-build to hash build.out,
+    or python-export NAME SCRIPT for an authorized synthetic artifact.
     NAME is a new flat .txt, .log, .png or .wav file up to 48 KiB. Other changes are discarded."""
 
     argv: list[str] = Field(min_length=1, max_length=64)
