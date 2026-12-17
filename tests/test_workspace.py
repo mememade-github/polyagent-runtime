@@ -1151,6 +1151,188 @@ def test_review_omitted_check_on_final_revision(db, case):
         assert len(fake.requests) == len(replies)
 
 
+@pytest.mark.parametrize("case", ["recover", "excess", "wrong_first", "denied", "edit"])
+def test_counted_check_uses_distinct_grants_and_receipts(db, case):
+    from hashlib import sha256
+
+    from polyagent_runtime.executor import payload
+
+    store, owner, sid = db
+    store.put_workspace(owner, sid, {"check.py": "v1"}, 0)
+    argv = ["python", "check.py"]
+    command = {"argv": argv}
+    launches = []
+
+    class Guest:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "count-test"
+
+        def run(self, files, args, *, before_start, check):
+            assert args == argv
+            before_start("d" * 64, self.daemon_id())()
+            launches.append(files["check.py"])
+            return {
+                "status": "exited",
+                "code": 0,
+                "stdout": "wrong" if case == "wrong_first" and len(launches) == 1 else "ok",
+                "stdout_truncated": False,
+                "stderr": "",
+                "stderr_truncated": False,
+                "image": self.image,
+                "input_sha256": sha256(payload(files, args)).hexdigest(),
+            }
+
+    req = {
+        "prompt": "Run twice",
+        "workspace": True,
+        "max_tool_calls": 4,
+        "required_checks": [{**command, "expected_stdout": "ok", "executions": 2}],
+    }
+    replies = [scripted("run_command", command)]
+    if case == "edit":
+        replies.append(
+            scripted("workspace_patch", {"changes": [change("replace", "check.py", "v1", "v2")]})
+        )
+    if case == "wrong_first":
+        replies.append(scripted("run_command", command))
+    else:
+        replies.extend([text("premature")] * (2 if case == "edit" else 1))
+    replies.append(scripted("run_command", command) if case == "excess" else text("done"))
+    p = Principal(tenant=owner[0], user=owner[1], id="requester", token=token_urlsafe())
+    with FakeInference(KEY, replies=replies) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gw, mode="agent", embedded_worker=False)
+        with TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer " + p.token.get_secret_value(),
+                "Idempotency-Key": "repeat",
+            },
+        ) as c:
+            endpoint = f"/sessions/{sid}/runs"
+            run = c.post(endpoint, json=req).json()["id"]
+            assert c.post(endpoint, json=req).json()["id"] == run
+            assert (
+                c.post(
+                    endpoint,
+                    json={
+                        **req,
+                        "required_checks": [{**req["required_checks"][0], "executions": 1}],
+                    },
+                ).status_code
+                == 409
+            )
+            grants = []
+            for _ in range(5):
+                assert Worker(store, gw, "agent", executor=Guest()).once()
+                state = c.get("/runs/" + run).json()
+                if state["status"] != "awaiting_approval":
+                    break
+                a = state["approval"]
+                if a["call"]["name"] == "run_command":
+                    assert a["call"]["args"] == command
+                    if grants and case != "wrong_first":
+                        assert a["origin"] == "required_check"
+                    if case == "edit" and len(grants) == 1:
+                        assert [s["status"] for s in state["checks"]] == [
+                            "stale_revision",
+                            "missing",
+                        ]
+                    assert a["id"] not in grants
+                    grants.append(a["id"])
+                allow = case != "denied" or len(grants) < 2
+                store.decide(owner, a["id"], a["digest"], allow, "reviewer")
+                if not allow:
+                    state = store.get_run(owner, run)
+                    break
+            checks = state["checks"]
+            assert [(s["execution"], s["executions"]) for s in checks] == [(1, 2), (2, 2)]
+            if case == "denied":
+                assert state["status"] == "cancelled" and launches == ["v1"]
+                assert checks[1]["status"] == "missing"
+                return
+            assert launches == (["v1", "v2", "v2"] if case == "edit" else ["v1", "v1"])
+            assert [s["approval_id"] for s in checks] == grants[-2:]
+            assert len({s["call_id"] for s in checks}) == 2
+            assert all(s["tested"] == s["revision"] == (2 if case == "edit" else 1) for s in checks)
+            if case in ("excess", "wrong_first"):
+                assert state["status"] == "failed" and state["result"] is None
+                assert state["error"] == (
+                    "outside_task" if case == "excess" else "required_check_failed"
+                )
+                if case == "wrong_first":
+                    assert [s["status"] for s in checks] == ["wrong_output", "passed"]
+            else:
+                assert state["status"] == "succeeded" and state["result"] == "done"
+                assert all(s["status"] == "passed" for s in checks)
+
+
+def test_counted_command_disallows_terminal_and_revised_repetitions(db):
+    from hashlib import sha256
+
+    from polyagent_runtime.executor import payload
+    from polyagent_runtime.workspace import RequiredCheck
+
+    store, owner, sid = db
+    argv = ["python", "check.py"]
+    store.put_workspace(owner, sid, {"check.py": "print('ok')"}, 0)
+    run = store.enqueue(
+        owner,
+        sid,
+        "count",
+        "test",
+        "agent",
+        workspace=True,
+        max_tool_calls=4,
+        required_checks=[RequiredCheck(argv=argv, expected_stdout="ok", executions=1)],
+    )
+    first = store.claim("first", 60, "agent")
+    terminal = {"argv": argv, "rows": 24, "columns": 80}
+    with pytest.raises(StorageError, match="outside_task"):
+        store.request_approval(run, first["generation"], proposal("open_terminal", terminal), 60)
+    job = grant(db, run, first["generation"], proposal("run_command", {"argv": argv}))
+    launches = []
+
+    class Guest:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "count-test"
+
+        def run(self, files, args, *, before_start, check):
+            before_start("a" * 64, self.daemon_id())()
+            launches.append(args)
+            return {
+                "status": "exited",
+                "code": 0,
+                "stdout": "ok",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "image": self.image,
+                "input_sha256": sha256(payload(files, args)).hexdigest(),
+            }
+
+    def replay():
+        return store.execute_workspace(run, job["generation"], job["approved"], Guest())
+
+    assert replay() == replay() and launches == [argv]
+    store.request_approval(
+        run,
+        job["generation"],
+        proposal("open_terminal", {**terminal, "argv": [*argv, "extra"]}),
+        60,
+    )
+    a = store.get_run(owner, run)["approval"]
+    with pytest.raises(StorageError, match="outside_task"):
+        store.revise(owner, a["id"], a["digest"], terminal, "reviewer")
+    assert store.get_run(owner, run)["approval"]["id"] == a["id"]
+    store.decide(owner, a["id"], a["digest"], False, "reviewer")
+    assert launches == [argv]
+
+
 def test_check_requires_workspace_and_approved_command(db):
     store, owner, sid = db
     p = Principal(tenant=owner[0], user=owner[1], id="requester", token=token_urlsafe())
@@ -1167,6 +1349,10 @@ def test_check_requires_workspace_and_approved_command(db):
             for bad in (
                 {"workspace": False},
                 {"max_tool_calls": 2, "required_checks": [check, check]},
+                *(
+                    {"required_checks": [{**check, "executions": value}]}
+                    for value in (True, 0, -1, 2, "1")
+                ),
                 {"required_checks": [{**check, "expected_stdout": ""}]},
                 {"required_checks": [{**check, "expected_artifact_sha256": "0" * 64}]},
                 {"required_checks": [{**check, "argv": ["a" * 5000]}]},

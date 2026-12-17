@@ -540,6 +540,18 @@ class Check(Command):
         return item
 
 
+class RequiredCheck(Check):
+    """An optional exact number of separately approved runs per revision."""
+
+    executions: int | None = Field(default=None, ge=1)
+
+    def requirement(self):
+        item = super().requirement()
+        if self.executions is not None:
+            item["executions"] = self.executions
+        return item
+
+
 def assess(expected, command):
     """Compare the captured observation outside the guest. Never trust test prose."""
     if command["status"] != "exited":

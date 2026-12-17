@@ -1034,8 +1034,17 @@ def _workspace_chain(db, run, request, *, revisions=None):
                 and command["image"] == call["image"],
                 "conflict",
             )
-            observed[tuple(call["args"]["argv"])] = (call, command, receipt["approval_id"])
+            entries = observed.setdefault(tuple(call["args"]["argv"]), [])
+            if entries and entries[-1][0]["version"] != version:
+                entries.clear()
+            entries.append((call, command, receipt["approval_id"]))
     return version, digest, observed
+
+
+def _check_slots(required):
+    for item in required:
+        for index in range(item.get("executions", 1)):
+            yield item, index
 
 
 def _checks(db, run):
@@ -1046,11 +1055,17 @@ def _checks(db, run):
         return []
     version, digest, observed = _workspace_chain(db, run, request)
     results = []
-    for item in required:
-        entry = observed.get(tuple(item["argv"]))
+    for item, index in _check_slots(required):
+        entries = observed.get(tuple(item["argv"]), [])
         result = {"argv": item["argv"], "revision": version, "digest": digest, "status": "missing"}
-        if entry:
-            call, command, approval_id = entry
+        if "executions" in item:
+            _require(len(entries) <= item["executions"], "conflict")
+            result.update(execution=index + 1, executions=item["executions"])
+        else:
+            # A legacy check tests only the latest completion of that argv.
+            entries = entries[-1:]
+        if index < len(entries):
+            call, command, approval_id = entries[index]
             status = (
                 "stale_revision"
                 if call["version"] != version
@@ -1412,6 +1427,16 @@ def _task_scope(db, run, request, call):
     _require(("desktop" in request) == (call["name"] in desktop.TOOLS), "outside_task")
     if "repair" in request:
         _require(_repair_scope(db, run, request, call), "outside_task")
+    if call["name"] in ("run_command", "open_terminal"):
+        for item in request.get("required_checks", []):
+            if "executions" in item and item["argv"] == call["args"].get("argv"):
+                # Interactive receipts cannot attest to exact standard output.
+                _require(call["name"] == "run_command", "outside_task")
+                version, _, observed = _workspace_chain(db, run, request)
+                prior = observed.get(tuple(item["argv"]), [])
+                # Re-reading a completed call consumes no new execution.
+                used = sum(c["version"] == version and c["id"] != call["id"] for c, _, _ in prior)
+                _require(used < item["executions"], "outside_task")
     if pin := request.get("procedure"):
         _procedure_scope(db, run, request)
         prior = _completed(db, run)
@@ -2639,12 +2664,18 @@ class Store:
         _require(required_checks is None or type(required_checks) is list)
         if required_checks:
             _require(workspace and all(isinstance(check, ws.Check) for check in required_checks))
-            _require(len(required_checks) + len(required_reads or []) <= max_tool_calls)
             _require(len({tuple(c.argv) for c in required_checks}) == len(required_checks))
             try:
                 request["required_checks"] = [c.requirement() for c in required_checks]
             except (ws.WorkspaceError, ExecutionError):
                 raise StorageError("invalid_check") from None
+            items = request["required_checks"]
+            _require(
+                sum(c.get("executions", 1) for c in items) + len(required_reads or [])
+                <= max_tool_calls
+            )
+            if any("executions" in c for c in items):
+                _require(repair is None and task is None, "invalid_check")
         if repair is not None:
             _require(
                 isinstance(repair, ws.Repair)
@@ -4001,7 +4032,9 @@ class Store:
                 "browser_upload": request.get("browser_upload", False) and self.browser,
                 "browser_collection": request.get("browser_collection", False) and self.browser,
                 "repair": request.get("repair"),
-                "check_commands": [c["argv"] for c in request.get("required_checks", [])],
+                "check_commands": [
+                    c["argv"] for c, _ in _check_slots(request.get("required_checks", []))
+                ],
                 "step": approved["step"] if approved else 0,
                 "previous": _previous(db, run, approved),
             }

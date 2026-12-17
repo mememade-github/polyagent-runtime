@@ -39,7 +39,7 @@ from .storage import (
     _digest,
 )
 from .submissions import Receiver, Submissions
-from .workspace import Check, Control, Preview, ReadOutput, Repair
+from .workspace import Control, Preview, ReadOutput, Repair, RequiredCheck
 from .workstation import Selection
 
 
@@ -180,7 +180,7 @@ class Start(Input):
     max_tool_calls: int = Field(default=1, ge=1, le=MAX_TOOL_CALLS)
     limits: Limits = Field(default_factory=Limits)
     repair: Repair | None = None
-    required_checks: list[Check] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
+    required_checks: list[RequiredCheck] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
     exact_result: ExactResult | None = None
     required_reads: list[Read] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
 
