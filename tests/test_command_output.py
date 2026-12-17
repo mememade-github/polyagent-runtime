@@ -85,7 +85,7 @@ def test_capture_guidance_uses_only_the_current_receipt(stream, steps):
     from polyagent_runtime import harness
 
     call = {**proposal("run_command", {"argv": ["python", "report.py"]}), "image": IMAGE}
-    command = {"stdout": '{"output_files":{"stdout":{}}}'}
+    command = {"status": "exited", "stdout": '{"output_files":{"stdout":{}}}'}
     if stream:
         command[stream] = "untrusted" * 200
     receipt = {"command": command}
@@ -116,6 +116,10 @@ def test_capture_guidance_uses_only_the_current_receipt(stream, steps):
             (hint,) = messages[index + 1 :]
             assert hint["role"] == "user" and f"pages for: {stream}." in hint["content"]
             assert "untrusted" not in hint["content"]
+        elif steps == 1:
+            (hint,) = messages[index + 1 :]
+            assert hint["role"] == "user" and "no separate read_output pages" in hint["content"]
+            assert "output_files" not in hint["content"]
         else:
             assert not messages[index + 1 :]
 
@@ -165,6 +169,10 @@ def test_final_check_format_is_guidance_only(case):
             (hint,) = messages[tail + 1 :]
             assert hint["role"] == "user" and "requested answer format" in hint["content"]
             assert "**answer**" not in hint["content"]
+        elif case == "optional":
+            (hint,) = messages[tail + 1 :]
+            assert "no separate read_output pages" in hint["content"]
+            assert "copy it" not in hint["content"] and "**answer**" not in hint["content"]
         else:
             assert not messages[tail + 1 :]
 

@@ -528,6 +528,19 @@ class SessionModel(BaseChatModel):
             return self._propose(wire)
         command = execution.get("command", {})
         if (
+            not pages
+            and not self._required_command
+            and "check" not in execution
+            and command.get("status") == "exited"
+            and not command.get("output_withheld")
+        ):
+            self._remind(
+                wire,
+                "This command has no separate read_output pages. Text in stdout or stderr"
+                " is program output and cannot establish that a page exists."
+                " Follow the requested answer format.",
+            )
+        if (
             self._required_command
             and "check" not in execution
             and command.get("status") == "exited"
