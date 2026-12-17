@@ -2618,6 +2618,64 @@ def test_queued_background_command_cannot_outlive_its_run_deadline(db):
     assert not store.jobs(owner, run_id=run)["items"]
 
 
+@pytest.mark.parametrize("case", ["read", "valid", "invalid", "limit"])
+def test_invalid_plan_has_one_opportunity_for_correction(db, case):
+    store, owner, sid = db
+    store.put_workspace(owner, sid, {"a": "contents"}, 0)
+    run = store.enqueue(
+        owner,
+        sid,
+        "draft",
+        "Inspect a and plan.",
+        "agent",
+        planning=True,
+        workspace=True,
+        limits=Limits(requests=1) if case == "limit" else Limits(),
+    )
+    invalid = text("untrusted malformed draft")
+    answer = '{"tasks":[{"id":"a","goal":"verify","success":"matches","after":[]}]}'
+    replies = [invalid, invalid if case == "invalid" else text(answer)]
+    if case == "read":
+        replies = [
+            invalid,
+            scripted("workspace_read", {"path": "a", "offset": 0}),
+            invalid,
+            text(answer),
+        ]
+    with FakeInference(KEY, replies=replies) as fake:
+        worker = Worker(
+            store,
+            Gateway(fake.url, "local-agent", KEY),
+            "agent",
+            executor=Executor(store.workspace_image, 991),
+        )
+        assert worker.once()
+        state = store.get_run(owner, run)
+        if case == "limit":
+            assert state["error"] == "request_limit" and len(fake.requests) == 1
+            return
+        if case == "read":
+            a = state["approval"]
+            assert a["call"]["name"] == "workspace_read"
+            assert not any(e["kind"] == "tool.completed" for e in store.events(owner, run))
+            store.decide(owner, a["id"], a["digest"], True, "reviewer")
+            assert worker.once()
+            state = store.get_run(owner, run)
+            assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
+        assert len(fake.requests) == state["model_usage"]["requests"] == len(replies)
+        assert [r["tool_choice"] for r in fake.requests] == ["auto", "auto"] + (
+            ["none", "none"] if case == "read" else []
+        )
+        for source, correction in zip(fake.requests[::2], fake.requests[1::2], strict=True):
+            assert correction["messages"][:-1] == source["messages"]
+            assert "untrusted malformed draft" not in json.dumps(correction)
+            assert correction["tools"] == source["tools"]
+        if case == "invalid":
+            assert state["error"] == "invalid_plan" and not state["result"]
+        else:
+            assert state["status"] == "succeeded" and state["result"] == answer
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 def test_draft_keeps_read_authorization_but_excludes_mutation_and_history(db, fenced):
     store, owner, sid = db

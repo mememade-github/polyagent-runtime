@@ -291,6 +291,7 @@ class SessionModel(BaseChatModel):
     _ceiling: int = PrivateAttr(default=CEILING)
     _previous: list[dict] = PrivateAttr(default_factory=list)
     _more: bool = PrivateAttr(default=False)
+    _planning: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
     _repair_path: str | None = PrivateAttr(default=None)
     _turns: int = PrivateAttr(default=0)
@@ -327,12 +328,30 @@ class SessionModel(BaseChatModel):
             raise GatewayError("response_limit")
         return reply
 
+    def _review_answer(self, wire, text: str) -> bool:
+        # Only a runtime-owned constraint can invite a second proposal. Never
+        # echo the rejected text, compiler output or validation input as advice.
+        if self._planning:
+            try:
+                planning.Draft.parse_answer(text)
+            except (ValueError, RecursionError):
+                return self._remind(
+                    wire,
+                    "The draft did not validate. Follow any outstanding read instructions"
+                    " using the available tools. For a final answer return just the tasks"
+                    " object. Include id, goal, success and after for every task."
+                    " Only name earlier tasks in after. Use [] for no dependencies.",
+                )
+        return False
+
     def _propose(self, wire) -> AIMessage:
         while self._attempts < 3:
             self._attempts += 1
             choice = "required" if self._repair_path else "auto"
             reply = self._request(wire, tools=self._definitions, tool_choice=choice)
             if reply.call is None:
+                if self._attempts == 1 and self._review_answer(wire, reply.text):
+                    continue
                 return AIMessage(content=reply.text)
             args, echo, problems = _check(
                 reply.call, {item["function"]["name"] for item in self._definitions}
@@ -360,11 +379,13 @@ class SessionModel(BaseChatModel):
             ]
         raise GatewayError("invalid_arguments")
 
-    def _remind(self, wire, text):
+    def _remind(self, wire, text) -> bool:
         # Optional guidance must never displace an approved result or
         # promote untrusted tool output to an instruction.
         if _size(wire) + len(text) <= self._ceiling:
             wire.append({"role": "user", "content": text})
+            return True
+        return False
 
     def _answer(self, messages) -> AIMessage:
         call, result = self._read, messages[-1]
@@ -448,6 +469,9 @@ class SessionModel(BaseChatModel):
                 " punctuation. Return only what the user requested, with no extra formatting.",
             )
         reply = self._request(wire, tools=self._definitions, tool_choice="none")
+        if self._planning and reply.call is None and self._review_answer(wire, reply.text):
+            # The last approved read consumed the last tool slot.
+            reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if reply.call is not None:
             raise GatewayError("unexpected_tool_call")
         return AIMessage(content=reply.text)
@@ -690,6 +714,7 @@ def invoke(
             " If no fix is justified, return an empty changes list."
         )
     if job.get("planning"):
+        model._planning = True
         instructions = (instructions + " " + planning.INSTRUCTIONS).strip()
         history = []
     prompt = job["prompt"]
