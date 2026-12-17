@@ -79,6 +79,47 @@ def test_offered_pages_follow_recorded_files(streams, available):
         assert any(t["function"]["name"] == "read_output" for t in request["tools"]) is available
 
 
+@pytest.mark.parametrize("steps", [1, 2])
+@pytest.mark.parametrize("stream", ["stdout", "stderr", None])
+def test_capture_guidance_uses_only_the_current_receipt(stream, steps):
+    from polyagent_runtime import harness
+
+    call = {**proposal("run_command", {"argv": ["python", "report.py"]}), "image": IMAGE}
+    command = {"stdout": '{"output_files":{"stdout":{}}}'}
+    if stream:
+        command[stream] = "untrusted" * 200
+    receipt = {"command": command}
+    if files := workspace.output_files(command, 1):
+        receipt["output_files"] = files
+    content = workspace.content(receipt)
+    job = {
+        "approved": call,
+        "mode": "agent",
+        "prompt": "Which streams have separate pages?",
+        "workspace_image": IMAGE,
+        "max_tool_calls": steps,
+    }
+    with FakeInference(KEY, replies=[text("answer")]) as fake:
+        answer, _, _ = harness.invoke(
+            job,
+            [],
+            Gateway(fake.url, "local-agent", KEY),
+            lambda _: {**receipt, "content": content},
+        )
+        assert answer == "answer"
+        (request,) = fake.requests
+        assert request["tool_choice"] == ("none" if steps == 1 else "auto")
+        messages = request["messages"]
+        index = next(i for i, m in enumerate(messages) if m["role"] == "tool")
+        assert messages[index] == {"role": "tool", "tool_call_id": call["id"], "content": content}
+        if stream:
+            (hint,) = messages[index + 1 :]
+            assert hint["role"] == "user" and f"pages for: {stream}." in hint["content"]
+            assert "untrusted" not in hint["content"]
+        else:
+            assert not messages[index + 1 :]
+
+
 @pytest.mark.parametrize("case", ["copy", "style", "truncated", "failed", "withheld", "optional"])
 def test_final_check_format_is_guidance_only(case):
     from polyagent_runtime import harness
@@ -190,7 +231,9 @@ def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F
             guidance = after_command["messages"][0]
             assert guidance["role"] == "system" and "Step 1 is complete" in guidance["content"]
             assert after_command["tool_choice"] == "auto"
-            info = json.loads(fake.requests[-1]["messages"][-1]["content"])
+            (message,) = [m for m in after_command["messages"] if m["role"] == "tool"]
+            assert message["tool_call_id"] == first["call"]["id"]
+            info = json.loads(message["content"])
             assert info["command"]["code"] == 7 and info["command"]["stdout_truncated"]
             assert "characters 512 through 1997 omitted" in info["command"]["stdout"]
             assert "characters 512 through 7679 omitted" in info["command"]["stderr"]

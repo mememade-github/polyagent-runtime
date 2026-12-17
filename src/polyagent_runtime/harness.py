@@ -493,6 +493,16 @@ class SessionModel(BaseChatModel):
             self._definitions = [patch]
             return self._propose(wire)
         execution = json.loads(result.content) if call["name"] == "run_command" else {}
+        # A shortened model preview and a page in the capture are distinct.
+        # Only project known stream names from the receipt, never program text.
+        pages = [key for key in ("stdout", "stderr") if key in execution.get("output_files", {})]
+        if pages:
+            self._remind(
+                wire,
+                "This command has separate read_output pages for: " + ", ".join(pages) + "."
+                " The inline preview omits part of the capture. A page reference does not"
+                " mean the omitted text has been read or authorize another call.",
+            )
         if "check" in execution:
             self._remind(
                 wire,
