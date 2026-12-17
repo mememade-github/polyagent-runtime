@@ -1,0 +1,47 @@
+# Layer over compose.yaml on a trusted Linux host. Start the receiver first.
+services:
+  alerts:
+    image: "${COMPOSE_PROJECT_NAME}-runtime:local"
+    pull_policy: never
+    entrypoint: ["python", "-I", "-m", "polyagent_runtime.alerts"]
+    command: ["receive", "--socket-directory", "/run/runtime-alerts"]
+    user: "10001:10001"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    environment:
+      RUNTIME_ALERT_DIRECTORY: /var/lib/runtime-alerts
+    volumes:
+      - alert-socket:/run/runtime-alerts
+      - alert-ledger:/var/lib/runtime-alerts
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -I
+        - -c
+        - |
+          from pathlib import Path
+          from polyagent_runtime.alerts import pending
+          if not Path("/run/runtime-alerts/alerts.sock").is_socket():
+              raise SystemExit(1)
+          pending()
+      interval: 30s
+      timeout: 4s
+      start_period: 10s
+      retries: 3
+  api:
+    environment:
+      RUNTIME_ALERT_DIRECTORY: /run/runtime-alerts
+    volumes:
+      - alert-socket:/run/runtime-alerts:ro
+  worker:
+    environment:
+      RUNTIME_ALERT_DIRECTORY: /run/runtime-alerts
+    volumes:
+      - alert-socket:/run/runtime-alerts:ro
+
+volumes:
+  alert-socket:
+  alert-ledger:

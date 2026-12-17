@@ -15,7 +15,8 @@ RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 RUN useradd --user-group --uid 10001 --no-create-home --home-dir /nonexistent \
-    --shell /usr/sbin/nologin runtime
+    --shell /usr/sbin/nologin runtime \
+    && install -d -m 0700 -o runtime -g runtime /run/runtime-alerts /var/lib/runtime-alerts
 COPY --from=build /opt/runtime /opt/runtime
 ENV PATH=/opt/runtime/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \

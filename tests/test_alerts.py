@@ -30,10 +30,10 @@ def directory(monkeypatch):
 
 
 @contextmanager
-def listening(root):
+def listening(root, *args):
     sock = root / "alerts.sock"
     prior = sock.stat().st_ctime_ns if sock.is_socket() else None
-    proc = subprocess.Popen([*COMMAND, "receive"], stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen([*COMMAND, "receive", *args], stderr=subprocess.PIPE, text=True)
     try:
         end = time.monotonic() + 12
         while proc.poll() is None and time.monotonic() < end:
@@ -54,6 +54,36 @@ def listening(root):
 def records(root):
     with closing(sqlite3.connect(root / "alerts.db")) as db:
         return [json.loads(r[0]) for r in db.execute("SELECT record FROM alerts ORDER BY rowid")]
+
+
+def test_private_receipts_with_shared_socket(directory, tmp_path, monkeypatch):
+    endpoint = directory / "socket"
+    endpoint.mkdir(mode=0o700)
+    args = ("--socket-directory", str(endpoint))
+    with listening(endpoint, *args):
+        with monkeypatch.context() as sender:
+            sender.setenv("RUNTIME_ALERT_DIRECTORY", str(endpoint))
+            alerts.report("database_unavailable")
+        (first,) = alerts.pending()
+        assert first["fault"] == "database_unavailable"
+        assert not (endpoint / "alerts.db").exists()
+        # A second ledger must not take over a live endpoint.
+        tmp_path.chmod(0o700)
+        duplicate = subprocess.run(
+            [*COMMAND, "receive", *args],
+            check=False,
+            env={**os.environ, "RUNTIME_ALERT_DIRECTORY": str(tmp_path)},
+            timeout=5,
+        )
+        assert duplicate.returncode != 0
+        with monkeypatch.context() as sender:
+            sender.setenv("RUNTIME_ALERT_DIRECTORY", str(endpoint))
+            alerts.report("transaction_failed")
+    with listening(endpoint, *args):
+        assert [r["fault"] for r in alerts.pending()] == [
+            "database_unavailable",
+            "transaction_failed",
+        ]
 
 
 def test_outage_restart_and_refusal(directory, capfd):

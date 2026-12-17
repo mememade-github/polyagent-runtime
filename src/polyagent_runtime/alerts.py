@@ -36,8 +36,9 @@ class Notice(BaseModel):
     container: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
 
-def _directory():
-    directory = Path(os.environ["RUNTIME_ALERT_DIRECTORY"])
+def _directory(directory=None):
+    if directory is None:
+        directory = Path(os.environ["RUNTIME_ALERT_DIRECTORY"])
     info = directory.lstat()
     if (
         directory.resolve(strict=True) != directory
@@ -108,18 +109,21 @@ def report(fault, *, run_id=None, event_id=None, container=None):
         _signal(b"unconfirmed", data)
 
 
-def receive():
+def receive(socket_directory: Path | None = None):
     """Commit each notice before acknowledging. One listener per private directory."""
     import fcntl
 
     root = _directory()
-    address = root / "alerts.sock"
+    endpoint = _directory(socket_directory) if socket_directory is not None else root
+    address = endpoint / "alerts.sock"
     with (
-        (root / "receiver.lock").open("a") as lock,
+        ExitStack() as locks,
         closing(sqlite3.connect(root / "alerts.db", timeout=0.1)) as ledger,
         socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server,
     ):
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for directory in dict.fromkeys((root, endpoint)):
+            lock = locks.enter_context((directory / "receiver.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if ledger.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise ValueError("local alert WAL required")
         ledger.execute("PRAGMA synchronous=FULL")
@@ -253,7 +257,7 @@ def inspect(identifier):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("receive")
+    actions.add_parser("receive").add_argument("--socket-directory", type=Path)
     actions.add_parser("pending").add_argument("--after", type=UUID)
     actions.add_parser("inspect").add_argument("id", type=UUID)
     args = parser.parse_args()
@@ -261,7 +265,7 @@ if __name__ == "__main__":
 
     try:
         if args.action == "receive":
-            receive()
+            receive(args.socket_directory)
         elif args.action == "pending":
             print(json.dumps(pending(args.after)))
         else:
