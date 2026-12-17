@@ -291,7 +291,10 @@ class Worker:
                 return self.store.execute_read(run, generation, call)
             if not self.executor or not job["workspace_image"]:
                 raise StorageError("workspace_disabled")
-            return self.store.execute_workspace(run, generation, call, self.executor)
+            result = self.store.execute_workspace(run, generation, call, self.executor)
+            if job.get("required_steps") and not ws.observed_step(call["name"], result):
+                raise StorageError("required_step_failed")
+            return result
 
         def renew():
             self.store.renew(run, generation, 120)
@@ -336,6 +339,35 @@ class Worker:
                     self.store.finish(
                         run, generation, None, usage.total, usage_partial=usage.partial
                     )
+                    return True
+                if (
+                    job.get("task")
+                    and not job["approved"]
+                    and job["max_tool_calls"] == 1
+                    and job["check_commands"]
+                ):
+                    # The assignment permits only this one command.
+                    call = self.store.pending_check(run, generation)
+                    if not call:
+                        raise StorageError("required_check_failed")
+                    self.store.request_approval(
+                        run, generation, call, APPROVAL_SECONDS, required_check=True
+                    )
+                    return True
+                # The final approved step goes through the normal SDK replay so the
+                # model sees the ordered observations before composing its answer.
+                steps = job.get("required_steps")
+                if steps and job["step"] < len(steps):
+                    if job["approved"]:
+                        execute(job["approved"])
+                    step = steps[job["step"]]
+                    call = {
+                        "id": str(uuid4()),
+                        "name": step["tool"],
+                        "policy": ws.POLICY,
+                        "args": step["args"],
+                    }
+                    self.store.request_approval(run, generation, call, APPROVAL_SECONDS)
                     return True
                 if job.get("repair") and (
                     not job["approved"] or job["approved"]["name"] != "workspace_read"

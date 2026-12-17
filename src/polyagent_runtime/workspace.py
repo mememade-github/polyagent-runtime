@@ -8,7 +8,7 @@ from difflib import unified_diff
 from hashlib import sha256
 from io import StringIO
 from itertools import islice
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlencode
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -112,6 +112,75 @@ class Browser(Arguments):
     )
     back: bool
     frame: str
+
+
+class ListStep(Arguments):
+    tool: Literal["workspace_list"]
+    args: ListFiles
+
+
+class ReadStep(Arguments):
+    tool: Literal["workspace_read"]
+    args: ReadFile
+
+
+class BrowserStep(Arguments):
+    tool: Literal["workspace_browser"]
+    args: Browser
+
+
+class CommandStep(Arguments):
+    tool: Literal["run_command"]
+    args: Command
+
+
+class OutputStep(Arguments):
+    tool: Literal["read_output"]
+    args: ReadOutput
+
+
+RequiredStep = Annotated[
+    ListStep | ReadStep | BrowserStep | CommandStep | OutputStep, Field(discriminator="tool")
+]
+
+
+def ordered_steps(steps, browser, checks):
+    """Check the caller's order before storing it. Runtime bindings still require review."""
+    ordered = []
+    commands = []
+    for step in steps:
+        item = step.model_dump()
+        args = item["args"]
+        encoded = json.dumps(args)
+        if len(encoded) > 4096 or r"\u0000" in encoded:
+            raise WorkspaceError("invalid_arguments")
+        if SECRET.search(json.dumps(args, ensure_ascii=False)):
+            raise WorkspaceError("sensitive_content")
+        if item["tool"] == "workspace_browser":
+            if not browser:
+                raise WorkspaceError("browser_disabled")
+            validate_navigation(args)
+        elif item["tool"] == "run_command":
+            payload({}, args["argv"])
+            commands.append(args["argv"])
+        elif item["tool"] == "read_output" and (
+            args["step"] > len(ordered) or ordered[args["step"] - 1]["tool"] != "run_command"
+        ):
+            raise WorkspaceError("invalid_arguments")
+        ordered.append(item)
+    for check in checks:
+        count = commands.count(check["argv"])
+        if not count or count != check.get("executions", count):
+            raise WorkspaceError("invalid_check")
+    return ordered
+
+
+def observed_step(tool, result):
+    if tool == "run_command":
+        return result["command"]["status"] == "exited"
+    if tool == "workspace_browser":
+        return result["command"]["status"] == "observed"
+    return True
 
 
 def validate_navigation(args):

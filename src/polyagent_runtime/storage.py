@@ -1439,15 +1439,23 @@ def _task_scope(db, run, request, call):
                 used = sum(c["version"] == version and c["id"] != call["id"] for c, _, _ in prior)
                 _require(used < item["executions"], "outside_task")
                 slot = {"execution": used + 1, "executions": item["executions"]}
+    ordered = request.get("required_steps")
     if pin := request.get("procedure"):
         _procedure_scope(db, run, request)
+        ordered = pin["steps"]
+    if ordered is not None:
         prior = _completed(db, run)
         position = next(
             (i for i, (c, _, _) in enumerate(prior) if c["id"] == call["id"]), len(prior)
         )
+        if "required_steps" in request:
+            _require(
+                all(ws.observed_step(c["name"], r["result"]) for c, r, _ in prior[:position]),
+                "required_step_failed",
+            )
         _require(
-            position < len(pin["steps"])
-            and pin["steps"][position] == {"tool": call["name"], "args": _arguments(call)},
+            position < len(ordered)
+            and ordered[position] == {"tool": call["name"], "args": _arguments(call)},
             "outside_task",
         )
     if "task" not in request:
@@ -2488,6 +2496,7 @@ class Store:
         desktop_name: str | None = None,
         allow_questions: bool = False,
         repair: ws.Repair | None = None,
+        required_steps: list[ws.RequiredStep] | None = None,
         required_checks: list[ws.Check] | None = None,
         required_reads: list[dict] | None = None,
         exact_result: ExactResult | None = None,
@@ -2715,6 +2724,38 @@ class Store:
                 "invalid_task",
             )
             request["task"] = task.model_dump(exclude_none=True)
+        if required_steps:
+            _require(
+                workspace
+                and recipient
+                and len(required_steps) == max_tool_calls
+                and not (
+                    procedure
+                    or repair
+                    or task
+                    or planning
+                    or required_reads
+                    or exact_result
+                    or mcp
+                    or channel
+                    or allow_questions
+                    or partial_output
+                    or arrival
+                    or workstation
+                    or browser_interactions
+                    or browser_upload
+                    or browser_collection
+                ),
+                "invalid_steps",
+            )
+            try:
+                request["required_steps"] = ws.ordered_steps(
+                    required_steps, browser, request.get("required_checks", [])
+                )
+            except ws.WorkspaceError as exc:
+                raise StorageError(str(exc)) from None
+            except ExecutionError:
+                raise StorageError("invalid_arguments") from None
         branch = task is not None and task.branch_files is not None
         if branch:
             names = task.branch_files
@@ -3098,6 +3139,10 @@ class Store:
                         mcp_calls.NAME in permissions[1]
                         and rules.permits_mcp(subject, labels, mcp),
                         "policy_tool",
+                    )
+                if required_steps:
+                    _require(
+                        all(step.tool in permissions[1] for step in required_steps), "policy_tool"
                     )
                 if exact_result:
                     _require(exact_result.tool in permissions[1], "policy_tool")
@@ -4023,6 +4068,7 @@ class Store:
                 "planning": request.get("planning", False),
                 "task": request.get("task"),
                 "procedure": request.get("procedure"),
+                "required_steps": request.get("required_steps"),
                 "summaries": request.get("summaries"),
                 "allow_questions": request.get("allow_questions", False),
                 "max_tool_calls": request.get("max_tool_calls", 1),
@@ -4963,6 +5009,8 @@ class Store:
                 "attempts": attempts,
                 **({"origin": "required_check"} if required_check else {}),
             }
+            if "required_steps" in request:
+                data["origin"] = "required_step"
             if "repair" in request and not required_check:
                 data["origin"] = "repair_read" if step == 2 else "required_proposal"
             self._append(db, run, "input.requested" if question else "approval.requested", data)
@@ -7031,6 +7079,15 @@ class Store:
                 _require(isinstance(result, str) and "\x00" not in result)
             if approved := _approved(db, run):
                 _require(_receipt(db, run, approved), "conflict")
+            if steps := request.get("required_steps"):
+                receipts = _completed(db, run)
+                if len(steps) != len(receipts) or any(
+                    step != {"tool": call["name"], "args": _arguments(call)}
+                    or not ws.observed_step(call["name"], receipt["result"])
+                    for step, (call, receipt, _) in zip(steps, receipts, strict=True)
+                ):
+                    self._stop(db, run, "required_step_missing", tokens)
+                    return
             if _read_evidence(db, run)["missing"]:
                 self._append(db, run, "run.failed", {"error": "required_read_missing", **tokens})
                 _release(db, run, "failed")

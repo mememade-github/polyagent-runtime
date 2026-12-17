@@ -2869,6 +2869,176 @@ SITE = {
 }
 
 
+@pytest.mark.parametrize(
+    "case", ["complete", "deny", "timeout", "wrong_output", "premature", "handover"]
+)
+def test_ordered_observations_require_individual_grants_and_receipts(db, case):
+    from hashlib import sha256
+
+    from polyagent_runtime.executor import payload
+
+    store, owner, sid = db
+    store.put_workspace(owner, sid, {"a.py": "print(1)", "b.py": "print(2)"}, 0)
+    launches = []
+
+    class Guest:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "ordered-test"
+
+        def run(self, files, args, *, before_start, check):
+            before_start("d" * 64, self.daemon_id())()
+            launches.append(args)
+            return {
+                "status": "timeout" if case in ("timeout", "handover") else "exited",
+                "code": 0,
+                "stdout": f"{len(launches)}\n",
+                "stdout_truncated": False,
+                "stderr": "",
+                "stderr_truncated": False,
+                "image": self.image,
+                "input_sha256": sha256(payload(files, args)).hexdigest(),
+            }
+
+    actions = [{"tool": "run_command", "args": {"argv": ["python", p]}} for p in ("a.py", "b.py")]
+    req = {
+        "prompt": "Execute both and report just the first output",
+        "workspace": True,
+        "max_tool_calls": 2,
+        "required_steps": actions,
+        "required_checks": [
+            {**actions[1]["args"], "expected_stdout": "wrong" if case == "wrong_output" else "2\n"}
+        ],
+    }
+    p = Principal(tenant=owner[0], user=owner[1], id="requester", token=token_urlsafe())
+    with FakeInference(KEY, replies=[text("1")]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        app = create_app(store, [p], gw, mode="agent", embedded_worker=False)
+        with TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer " + p.token.get_secret_value(),
+                "Idempotency-Key": "ordered",
+            },
+        ) as c:
+            endpoint = f"/sessions/{sid}/runs"
+            for invalid in [
+                {"max_tool_calls": 3},
+                {"required_steps": [actions[0]] * 2},
+                {"required_steps": [{"tool": "workspace_browser", "args": BROWSE}, actions[1]]},
+                {
+                    "required_steps": [
+                        {
+                            "tool": "workspace_list",
+                            "args": {"offset": 0, "query": "password=hidden"},
+                        },
+                        actions[1],
+                    ]
+                },
+                {"required_steps": [{"tool": "workspace_patch", "args": {}}, actions[1]]},
+            ]:
+                assert c.post(endpoint, json={**req, **invalid}).status_code == 422
+            response = c.post(endpoint, json=req)
+            response.raise_for_status()
+            run = response.json()["id"]
+            assert c.post(endpoint, json=req).json()["id"] == run
+            assert (
+                c.post(endpoint, json={**req, "required_steps": actions[::-1]}).status_code == 409
+            )
+        if case == "premature":
+            job = store.claim("early", 60, "agent")
+            with pytest.raises(StorageError, match="outside_task"):
+                store.request_approval(
+                    run, job["generation"], proposal("run_command", actions[1]["args"]), 60
+                )
+            store.finish(run, job["generation"], "1", 0)
+            assert store.get_run(owner, run)["error"] == "required_step_missing"
+            assert not launches and not fake.requests
+            return
+        grants = []
+        for _ in range(3):
+            assert Worker(store, gw, "agent", executor=Guest()).once()
+            state = store.get_run(owner, run)
+            if state["status"] != "awaiting_approval":
+                break
+            a = state["approval"]
+            assert not fake.requests and len(launches) == len(grants)
+            assert a["origin"] == "required_step" and a["id"] not in grants
+            assert {"tool": a["call"]["name"], "args": a["call"]["args"]} == actions[len(grants)]
+            if not grants:
+                with pytest.raises(StorageError, match="outside_task"):
+                    store.revise(owner, a["id"], a["digest"], actions[1]["args"], "reviewer")
+            grants.append(a["id"])
+            allow = case != "deny" or len(grants) == 1
+            store.decide(owner, a["id"], a["digest"], allow, "reviewer")
+            if case == "handover":
+                job = store.claim("handover", 60, "agent")
+                g = job["generation"]
+                result = store.execute_workspace(run, g, job["approved"], Guest())
+                assert result["command"]["status"] == "timeout"
+                with pytest.raises(StorageError, match="required_step_failed"):
+                    store.request_approval(run, g, proposal("run_command", actions[1]["args"]), 60)
+                store.finish(run, g, "1", 0)
+                assert store.get_run(owner, run)["error"] == "required_step_missing"
+                assert launches == [actions[0]["args"]["argv"]] and not fake.requests
+                return
+            if not allow:
+                state = store.get_run(owner, run)
+                break
+        records = [e["data"] for e in store.events(owner, run) if e["kind"] == "tool.completed"]
+        expected = 1 if case in ("timeout", "deny") else 2
+        assert launches == [s["args"]["argv"] for s in actions[:expected]]
+        assert [r["approval_id"] for r in records] == grants[:expected]
+        if case in ("timeout", "deny"):
+            assert not fake.requests and state["result"] is None
+            if case == "timeout":
+                assert state["error"] == "required_step_failed" and len(grants) == 1
+            else:
+                assert state["status"] == "cancelled" and len(grants) == 2
+            return
+        (last,) = fake.requests
+        assert last["tool_choice"] == "none"
+        assert [m["content"] for m in last["messages"] if m["role"] == "tool"] == [
+            r["result"]["content"] for r in records
+        ]
+        if case == "wrong_output":
+            assert state["error"] == "required_check_failed" and state["result"] is None
+        else:
+            assert state["status"] == "succeeded" and state["result"] == "1"
+
+
+def test_one_assigned_command_is_proposed_before_inference(db):
+    from test_storage import _draft
+
+    from polyagent_runtime.planning import Assignment
+    from polyagent_runtime.workspace import Check
+
+    store, owner, sid = db
+    store.put_workspace(owner, sid, SEED, 0)
+    binding = _draft(store, owner, sid, workspace=True)
+    run = store.enqueue(
+        owner,
+        sid,
+        "assigned",
+        "inspect",
+        "agent",
+        workspace=True,
+        recipient="author",
+        task=Assignment(**binding, id="first", criterion="Check note"),
+        required_checks=[Check(**COMMAND, expected_stdout="ok")],
+    )
+    with FakeInference(KEY, replies=[text("premature")]) as fake:
+        gateway = Gateway(fake.url, "local-agent", KEY)
+        assert Worker(store, gateway, "agent", executor=Executor(store.workspace_image, 991)).once()
+        a = store.get_run(owner, run)["approval"]
+        assert a["origin"] == "required_check"
+        assert a["call"]["name"] == "run_command" and a["call"]["args"] == COMMAND
+        store.decide(owner, a["id"], a["digest"], False, "reviewer")
+        assert not fake.requests and store.get_run(owner, run)["status"] == "cancelled"
+        assert not any(e["kind"] == "tool.started" for e in store.events(owner, run))
+
+
 def test_browser_needs_enabled_host_and_run(db):
     disabled, owner, sid = db
     enabled = Store(disabled.dsn, workspace_image=disabled.workspace_image, browser=True)

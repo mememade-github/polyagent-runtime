@@ -643,6 +643,8 @@ Check `revision` on the tasks response for the latest decision. Compare its `cha
 
 ### Run independent verifications
 
+When an assignment has only one required command and one tool slot, the worker proposes that command directly with origin `required_check`. The assignee still needs approval and a separate result review.
+
 Before starting a branch, check the shared [deadline and allowance](#request-limits) in the plan's task view. For each ready task, send a separate assignment to the original session. To use a new child session, add `"branch_files":["square.py"]` inside `task` in the [assignment example](#run-and-review-a-planned-task). List every required workspace file exactly once. Omit anything that the guest should not read. The server copies just these files from the pinned parent. For a plan without a workspace use `"branch_files":[]`. Omit the field to keep serial execution in the parent.
 
 Each branch needs its own request key, approval and result review. Use multiple workers for concurrent execution. While children are active, the parent accepts other ready branches of the same plan and blocks ordinary submissions, serial assignments and uploads. No further run or upload can target a child session. Inspect each child's `session_id` and `run_id` in the task view. Use each child’s run ID for individual controls. Use the [plan control endpoint](#control-a-plan) to act on every active child.
@@ -1691,6 +1693,26 @@ polyagent-runtime stop-release --approve "$STOP_DIGEST"
 
 A stop retires the route even when the daemon is unavailable. Inspect the recorded guest separately. If the server dies during execution, the next authorized launcher acquires the target lock and reconciles the recorded guest on its original daemon before executing. Preserve the record if the daemon is inaccessible. Do not treat an inactive route as evidence that a guest was destroyed. Keep calls disabled after restoring a database until all later stops and other decisions have been reconciled.
 
+### Require workspace observations in order
+
+For a one-time sequence on an agent workspace, specify each operation and its exact arguments in `required_steps`. Set `max_tool_calls` to the sequence length. With no steps, the model still chooses which optional tools to use. A prompt or the `browser` permission alone cannot guarantee execution.
+
+```json
+{
+  "prompt": "Run both scripts in order. Report only what the first printed.",
+  "workspace": true,
+  "max_tool_calls": 2,
+  "required_steps": [
+    {"tool": "run_command", "args": {"argv": ["python", "observe.py"]}},
+    {"tool": "run_command", "args": {"argv": ["python", "second.py"]}}
+  ]
+}
+```
+
+Choose from `workspace_list`, `workspace_read`, `workspace_browser` (enable `browser`), `run_command` and `read_output` (reference an earlier command step in this run). Do not combine the sequence with another workflow, document requirements, questions, streaming, MCP, interactive browsing, uploads or collection. Review each proposal with origin `required_step` and its workspace binding. A refusal stops the sequence. The model receives the observations for its answer after the last approved step. Success requires matching receipts for every step. A command that exits with a nonzero code still supplies an observation. Use [required checks](#required-command-outputs) for a passing exit and expected stdout. Each check must correspond to a command in the sequence. A specified execution count must match.
+
+Drain pending work and update workers and the API together before accepting sequences. Older workers do not enforce them.
+
 ### Required command outputs
 
 Set `required_checks` on a workspace run to check exact standard output against an owner-supplied example. Include the final newline when expected.
@@ -2674,6 +2696,7 @@ To run a selected case, set `PYTEST_ADDOPTS='-rs tests/test_workspace.py -k fina
 | Workspace | [Session workspaces](#session-workspaces) | [workspace](src/polyagent_runtime/workspace.py), [storage](src/polyagent_runtime/storage.py) | [workspace](tests/test_workspace.py) |
 | Guidance | [Pin workspace guidance](#pin-workspace-guidance) | [guidance](src/polyagent_runtime/guidance.py), [harness](src/polyagent_runtime/harness.py) | [guidance](tests/test_guidance.py) |
 | Patch checks | [Require checks on workspace patches](#require-checks-on-workspace-patches) | [guidance](src/polyagent_runtime/guidance.py), [storage](src/polyagent_runtime/storage.py), [runner](src/polyagent_runtime/runner.py) | [patch_hooks](tests/test_patch_hooks.py) |
+| Ordered observations | [Require workspace observations in order](#require-workspace-observations-in-order) | [api](src/polyagent_runtime/api.py), [workspace](src/polyagent_runtime/workspace.py), [runner](src/polyagent_runtime/runner.py), [storage](src/polyagent_runtime/storage.py) | [workspace](tests/test_workspace.py) |
 | Checks | [Required command outputs](#required-command-outputs) | [harness](src/polyagent_runtime/harness.py), [runner](src/polyagent_runtime/runner.py), [storage](src/polyagent_runtime/storage.py) | [workspace](tests/test_workspace.py) |
 | Repair | [Repair a known workspace failure](#repair-a-known-workspace-failure) | [harness](src/polyagent_runtime/harness.py), [runner](src/polyagent_runtime/runner.py), [storage](src/polyagent_runtime/storage.py), [workspace](src/polyagent_runtime/workspace.py) | [repair](tests/test_repair.py), [workspace](tests/test_workspace.py) |
 | Output | [Read a captured command stream](#read-a-captured-command-stream) | [workspace](src/polyagent_runtime/workspace.py), [runner](src/polyagent_runtime/runner.py), [storage](src/polyagent_runtime/storage.py) | [command_output](tests/test_command_output.py) |
