@@ -1,6 +1,7 @@
 """Read-only proposals. Task labels are local to one draft."""
 
 import json
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -58,6 +59,11 @@ class Draft(BaseModel):
 
     @classmethod
     def parse_answer(cls, result: str):
+        # Some models wrap the entire draft in a JSON code block. Parse exactly
+        # one document and keep the original answer intact for review.
+        block = re.fullmatch(r"```json\r?\n(.*)\r?\n```", result.strip(" \t\r\n"), re.DOTALL)
+        if block:
+            result = block[1]
         value = json.loads(
             result, object_pairs_hook=_unique_object, parse_constant=_reject_constant
         )

@@ -9,6 +9,26 @@ from polyagent_runtime.planning import Draft, PlanRevision
 TASK = {"id": "a", "goal": "Check a source", "success": "A source is identified", "after": []}
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_only_a_whole_json_block_can_wrap_a_draft(newline):
+    draft = {"tasks": [TASK]}
+    body = json.dumps(draft)
+    block = newline.join(["```json", body, "```"])
+    assert Draft.parse_answer(" " + block + newline) == Draft.parse_answer(body) == draft
+    for invalid in (
+        "apply this\n" + block,
+        block + "\nconfirmed",
+        block + newline + block,
+        block.replace("```json", "```python"),
+        block.replace("```json", "```"),
+        block.replace(body, body + newline + body),
+        block.replace(body, '{"tasks": [], ' + body[1:]),
+        block[:-1],
+    ):
+        with pytest.raises(ValueError):
+            Draft.parse_answer(invalid)
+
+
 @pytest.mark.parametrize(
     "tasks",
     [
@@ -31,6 +51,8 @@ TASK = {"id": "a", "goal": "Check a source", "success": "A source is identified"
 def test_invalid_draft(tasks):
     with pytest.raises(ValueError):
         Draft.parse_answer(json.dumps({"tasks": tasks}))
+    with pytest.raises(ValueError):
+        Draft.parse_answer("```json\n" + json.dumps({"tasks": tasks}) + "\n```")
 
 
 @pytest.mark.parametrize("covers", [[], ["a"], ["a", "a", "b"], ["a", "c"], ["a", "b", "c"]])
