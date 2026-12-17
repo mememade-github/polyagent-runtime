@@ -7010,7 +7010,23 @@ class Store:
                             "terminal.withheld",
                             {"call_id": call["id"], "id": control["id"], "reason": "pausing"},
                         )
+                    if allowed and control["action"] == "cpu":
+                        self._live_terminal(db, run, generation, call["id"])
                     yield allowed
+                    if allowed and control["action"] == "cpu":
+                        # Only acknowledge a verified host update, in the same
+                        # transaction as the final authority and pause checks.
+                        self._append(
+                            db,
+                            run,
+                            "terminal.ack",
+                            {
+                                "id": control["id"],
+                                "call_id": call["id"],
+                                "status": "applied",
+                                "millicpus": control["millicpus"],
+                            },
+                        )
                     return
                 allowed = db.execute(
                     """SELECT 1 FROM previews WHERE run_id=%s AND generation=%s AND call_id=%s

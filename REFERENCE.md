@@ -1496,8 +1496,11 @@ Use an approval-enabled credential of the same owner to send one control per `PO
 | --- | --- | --- |
 | `write` | `text`, 1–512 UTF-8 bytes | Write to the PTY, including any newline supplied |
 | `resize` | `rows`, `columns`, each 1–500 | Set the PTY window size |
+| `cpu` | `millicpus`, integer 500–1000 | Set the running PTY launcher's CPU quota in thousandths of one CPU. Start at 1000, reduce to 500 for half a CPU or return to 1000. |
 | `interrupt` | None | Send SIGINT to the original program's process group |
 | `stop` | None | Send SIGKILL to that group and close the guest on command termination |
+
+For `cpu`, check `terminal.ack` for the matching ID and `millicpus`. The worker checks the running launcher's Docker configuration after updating it. A missing confirmation leaves the outcome unknown. The limit lasts only for this call. It cannot increase the original allocation, extend the deadline or change the VM's memory or virtual CPU count. The lower bound keeps at least half the original CPU quota available for the launcher. This operation requires live CPU quota updates on the control daemon. A failed update or inspection ends the exchange. It is unavailable for Python cells.
 
 A 202 response confirms that the request is recorded. An identical retry by the same credential returns the same ID. Changing the request under that ID returns 409. Wait for `terminal.ack` or `terminal.withheld` before issuing another control. The latter means a pause prevented delivery. The runtime never replays the withheld control. At most 32 controls fit in a single call. Check its status and the write byte count. A partial write needs a separate decision for the remaining bytes. Even a full write only confirms delivery to the PTY. Check the program output for its effect. An unacknowledged control may be lost or have an unknown outcome. Do not resend it under a fresh ID without checking.
 

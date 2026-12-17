@@ -69,9 +69,9 @@ def payload(files: dict[str, str], argv: list[str] | None, *, screen=None, brows
     return data
 
 
-def _docker(*args):
+def _docker(*args, timeout=15):
     return subprocess.check_output(
-        [*DOCKER, *args], env=ENV, stderr=subprocess.DEVNULL, timeout=15, text=True
+        [*DOCKER, *args], env=ENV, stderr=subprocess.DEVNULL, timeout=timeout, text=True
     ).strip()
 
 
@@ -318,8 +318,15 @@ class Executor:
         if not re.fullmatch(r"[a-f0-9]{64}", container):
             raise _refused("invalid_container", container)
 
-        def inspect():
-            spec = json.loads(_docker("inspect", container))[0]
+        millicpus = 1000
+
+        def inspect(*, updated=False):
+            raw = (
+                _docker("inspect", container, timeout=2)
+                if updated
+                else _docker("inspect", container)
+            )
+            spec = json.loads(raw)[0]
             cfg = spec["HostConfig"]
             profile = spec["Config"]["Labels"].get("org.polyagent.resources")
             if (
@@ -365,7 +372,9 @@ class Executor:
                 or "no-new-privileges" not in cfg["SecurityOpt"]
                 or cfg["Memory"] != memory << 20
                 or cfg["PidsLimit"] != 32
-                or cfg["NanoCpus"] != 1000000000
+                or cfg["NanoCpus"] != millicpus * 1_000_000
+                or updated
+                and spec["State"]["Status"] != "running"
                 or cfg["LogConfig"]["Type"] != "none"
             ):
                 raise _refused("unsafe_executor", container)
@@ -385,6 +394,7 @@ class Executor:
                 inspect()
 
             def checked_handle(frame):
+                nonlocal millicpus
                 if "preview" in frame:
                     check_guest()
                 action = handle(frame)
@@ -392,6 +402,24 @@ class Executor:
                     check_guest()
                     if check:
                         check()
+                    if action["action"] == "cpu":
+                        # Only the trusted controller can change the launcher.
+                        # Nothing about this operation goes down the guest pipe.
+                        target = action["millicpus"]
+                        if (
+                            not control_guard
+                            or type(target) is not int
+                            or not 500 <= target <= 1000
+                        ):
+                            raise ExecutionError("invalid_control")
+                        with control_guard(action) as allowed:
+                            if allowed:
+                                _docker(
+                                    "update", f"--cpus={target / 1000:.3f}", container, timeout=2
+                                )
+                                millicpus = target
+                                inspect(updated=True)
+                        return None
                 return action
 
             if before_start:

@@ -1840,6 +1840,103 @@ def test_revoke_preview_while_waiting_to_write(db, monkeypatch, expire):
             store.cancel(owner, run)
 
 
+def test_cpu_control_requires_a_bounded_quota():
+    from polyagent_runtime.workspace import Control
+
+    base = {"id": uuid4().hex, "call_id": "tty", "generation": 1}
+    for invalid in [None, True, "500", 499, 1001]:
+        with pytest.raises(ValueError):
+            Control(**base, action="cpu", millicpus=invalid).message()
+    with pytest.raises(ValueError):
+        Control(**base, action="resize", rows=20, columns=40, millicpus=750).message()
+    assert Control(**base, action="cpu", millicpus=750).message()["millicpus"] == 750
+
+
+def test_live_cpu_quota_on_same_terminal(db):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from polyagent_runtime import executor as backend
+    from polyagent_runtime.workspace import Control
+
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, _ = db
+    run, generation = setup_run(db)
+    operation = proposal(
+        "open_terminal",
+        {
+            "argv": ["python", "-u", "-c", "print('ready'); print(input().upper())"],
+            "rows": 24,
+            "columns": 80,
+        },
+    )
+    job = grant(db, run, generation, operation)
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    current = job["generation"]
+    terminal = {"call_id": operation["id"], "generation": current}
+    with ThreadPoolExecutor() as pool:
+        worker = pool.submit(store.execute_workspace, run, current, job["approved"], executor)
+
+        def wait_for(kind, identifier=None):
+            end = time.monotonic() + 20
+            while True:
+                for e in store.events(owner, run):
+                    if e["kind"] == kind and (not identifier or e["data"]["id"] == identifier):
+                        return e["data"]
+                assert time.monotonic() < end and not worker.done()
+                time.sleep(0.1)
+
+        try:
+            assert "ready" in wait_for("terminal.output")["text"]
+            with store._transaction("worker") as conn:
+                row = conn.execute(
+                    "SELECT container_id FROM guests WHERE run_id=%s", (run,)
+                ).fetchone()
+            container = row["container_id"]
+
+            def quota(value):
+                spec = json.loads(backend._docker("inspect", container))[0]
+                assert spec["HostConfig"]["NanoCpus"] == value * 1_000_000
+                return spec["State"]["Pid"]
+
+            pid = quota(1000)
+            for amount in (500, 1000):
+                control = Control(**terminal, action="cpu", id=uuid4().hex, millicpus=amount)
+                store.terminal_input(owner, run, control, "reviewer")
+                ack = wait_for("terminal.ack", control.id)
+                assert ack["millicpus"] == amount and ack["status"] == "applied"
+                assert quota(amount) == pid > 0
+                store.terminal_input(owner, run, control, "reviewer")
+                with pytest.raises(StorageError, match="conflict"):
+                    store.terminal_input(
+                        owner, run, control.model_copy(update={"millicpus": 750}), "reviewer"
+                    )
+                assert (
+                    sum(
+                        e["kind"] == "terminal.dispatch" and e["data"]["id"] == control.id
+                        for e in store.events(owner, run)
+                    )
+                    == 1
+                )
+            store.terminal_input(
+                owner,
+                run,
+                Control(**terminal, action="write", id=uuid4().hex, text="resumed\n"),
+                "reviewer",
+            )
+            worker.result(timeout=12)
+            assert "RESUMED" in "".join(
+                e["data"]["text"]
+                for e in store.events(owner, run)
+                if e["kind"] == "terminal.output"
+            )
+            assert not backend._present(container)
+        finally:
+            if not worker.done():
+                store.cancel(owner, run)
+
+
 def test_pause_service_after_settlement_and_resume_from_new_client(db):
     import time
     from concurrent.futures import ThreadPoolExecutor
