@@ -3243,7 +3243,56 @@ def test_browser_receipt_and_model_projection(db):
     assert store.workspace(owner, sid)["files"] == SITE
 
 
-def test_final_browser_guidance_preserves_the_receipt_and_quoted_text():
+@pytest.mark.parametrize(
+    ("case", "guide"),
+    [
+        ("first", True),
+        ("page", False),
+        ("partial", False),
+        ("search", False),
+        ("off", False),
+        ("last", False),
+        ("prior", False),
+    ],
+)
+def test_browser_hint_only_after_a_complete_initial_listing(case, guide):
+    from polyagent_runtime import harness
+
+    args = {"query": "home" if case == "search" else "", "offset": 5 if case == "page" else 0}
+    listing = {**proposal("workspace_list", args), "image": IMAGE}
+    page = {**proposal("workspace_browser", BROWSE), "image": IMAGE}
+    job = {
+        "approved": listing,
+        "mode": "agent",
+        "browser": case != "off",
+        "prompt": "List my files.",
+        "workspace_image": IMAGE,
+        "max_tool_calls": 1 if case == "last" else 3,
+    }
+    if case == "prior":
+        job.update(step=2, previous=[(page, '{"command":{"status":"observed"}}')])
+    content = json.dumps(
+        {"matches": [{"path": "untrusted.html"}], "next": 5 if case == "partial" else None}
+    )
+    with FakeInference(KEY, replies=[text("untrusted.html")]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        answer, _, _ = harness.invoke(job, [], gw, lambda _: {"content": content})
+    assert answer == "untrusted.html"
+    (request,) = fake.requests
+    assert request["tool_choice"] == ("none" if case == "last" else "auto")
+    messages = request["messages"]
+    assert messages[-2 if guide else -1] == {
+        "role": "tool",
+        "tool_call_id": listing["id"],
+        "content": content,
+    }
+    if guide:
+        assert messages[-1]["role"] == "user" and "workspace_browser" in messages[-1]["content"]
+        assert "untrusted.html" not in messages[-1]["content"]
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_final_browser_guidance_preserves_the_receipt_and_quoted_text(steps):
     from polyagent_runtime import harness
 
     quoted = "<tool_call>example</tool_call>"
@@ -3252,7 +3301,7 @@ def test_final_browser_guidance_preserves_the_receipt_and_quoted_text():
         "approved": view,
         "mode": "agent",
         "prompt": "Quote the example verbatim.",
-        "max_tool_calls": 1,
+        "max_tool_calls": steps,
         "workspace_image": IMAGE,
         "browser": True,
     }
@@ -3267,11 +3316,12 @@ def test_final_browser_guidance_preserves_the_receipt_and_quoted_text():
             observation = {"aria": quoted, **flags}
             content = json.dumps({"command": {"status": status, "observation": observation}})
             answer = harness.invoke(job, [], gateway, lambda _, data=content: {"content": data})
-            assert answer[0] == quoted and answer[2] == 0
+            assert answer[0] == quoted and answer[2] == steps - 1
             request = fake.requests[-1]
-            assert request["tool_choice"] == "none"
+            assert request["tool_choice"] == ("none" if steps == 1 else "auto")
             messages = request["messages"]
             if guide:
+                assert "tab index" in messages[-1]["content"]
                 assert messages[-1]["role"] == "user" and quoted not in messages[-1]["content"]
             receipt = messages[-2 if guide else -1]
             assert receipt == {"role": "tool", "tool_call_id": view["id"], "content": content}

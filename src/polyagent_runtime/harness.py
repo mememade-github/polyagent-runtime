@@ -396,6 +396,50 @@ class SessionModel(BaseChatModel):
             return True
         return False
 
+    def _browser_guidance(self, wire, call, content, page_text):
+        if page_text:
+            # A control may still be pending. Preserve the ordinary interactive
+            # exchange and avoid privileging one tab over earlier observations.
+            if self._more and any(
+                t["function"]["name"] == "workspace_interact" for t in self._definitions
+            ):
+                return
+            if any(
+                item["role"] == "assistant"
+                and item["tool_calls"][0]["function"]["name"]
+                in ("workspace_browser", "workspace_interact")
+                for item in self._previous
+            ):
+                if not self._more:
+                    self._remind(
+                        wire,
+                        "Use the recorded evidence. The visible page content is in command.observation.aria."
+                        " When copying text, omit the accessibility tree prefix and preserve the original"
+                        " punctuation. Return only what the user requested, with no extra formatting.",
+                    )
+                return
+            self._remind(
+                wire,
+                "The page has been observed. A request to observe a tab and return its value"
+                " asks for the displayed value, unless it explicitly asks for the tab index."
+                " Use command.observation.aria. Preserve punctuation and omit role labels"
+                " and extra formatting.",
+            )
+        if (
+            self._more
+            and call["name"] == "workspace_list"
+            and not self._previous
+            and call["args"] == {"query": "", "offset": 0}
+            and json.loads(content).get("next") is None
+            and any(t["function"]["name"] == "workspace_browser" for t in self._definitions)
+        ):
+            self._remind(
+                wire,
+                "The last operation listed workspace paths. It did not open a page."
+                " For any outstanding browser request, use workspace_browser in the user's"
+                " specified order. If only a listing was requested, answer directly.",
+            )
+
     def _answer(self, messages) -> AIMessage:
         call, result = self._read, messages[-1]
         if result.tool_call_id != call["id"] or not isinstance(result.content, str):
@@ -457,6 +501,7 @@ class SessionModel(BaseChatModel):
                 " If the prompt conflicts with the limit, report the discrepancy."
                 " Otherwise follow the requested answer format exactly.",
             )
+        self._browser_guidance(wire, call, result.content, page_text)
         if self._more:
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (
@@ -485,13 +530,6 @@ class SessionModel(BaseChatModel):
                 wire,
                 "Follow the requested answer format. When asked for a value alone, copy it"
                 " without adding prose, quotes or Markdown. Preserve any punctuation in the actual value.",
-            )
-        if page_text:
-            self._remind(
-                wire,
-                "Use the recorded evidence. The visible page content is in command.observation.aria."
-                " When copying text, omit the accessibility tree prefix and preserve the original"
-                " punctuation. Return only what the user requested, with no extra formatting.",
             )
         reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if self._planning and reply.call is None and self._review_answer(wire, reply.text):
