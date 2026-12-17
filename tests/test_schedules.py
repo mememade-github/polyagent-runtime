@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import pytest
-from fake_inference import text
+from fake_inference import text, tool_call
 from fastapi.testclient import TestClient
 from test_authorization import OWNER, instance  # noqa: F401
 from test_channels import message, system  # noqa: F401
@@ -82,6 +82,34 @@ def test_signed_service_event_expiry_and_inbox(service):
         assert device.send(client, event).json() == ack
         assert not worker.once()
         assert len(store.events(OWNER, ack["id"])) > 0
+
+
+def test_text_service_without_tools(service):
+    start, policy, device, other, _, store, fake, worker = service
+    for label in policy.classes.values():
+        label.tools = []
+    store.install_policy(policy, 1)
+    now = int(time.time())
+    event = Event(kind="event", message="total", issued=now, expires=now + 90, prompt="42 * 7")
+    with TestClient(start()) as client:
+        device.send(client, event).raise_for_status()
+        fake.replies[:] = [text("294"), tool_call('{"path":"/memories/a","version":1}')]
+        assert worker.once()
+        assert device.send(client, Query(message="total")).json()["result"] == "294"
+        repeat = event.model_copy(update={"message": "unexpected"})
+        run = device.send(client, repeat).raise_for_status().json()["id"]
+        assert worker.once()
+        assert store.get_run(OWNER, run)["status"] == "failed"
+        assert len(fake.requests) == 2
+        for request in fake.requests:
+            assert not {"tools", "parallel_tool_calls", "tool_choice"} & request.keys()
+        attachment = event.model_copy(update={"message": "file", "files": {"a.txt": "7"}})
+        direct = channels.Message(kind="direct", message="direct", prompt=event.prompt)
+        for sender, item in [(device, attachment), (other, direct)]:
+            run = sender.send(client, item).raise_for_status().json()["id"]
+            assert worker.once()
+            assert store.get_run(OWNER, run)["error"] == "policy_tools"
+        assert len(fake.requests) == 2
 
 
 def test_restart_dst_clock_reversal_and_review(service, monkeypatch):

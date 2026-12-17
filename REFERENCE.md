@@ -515,6 +515,8 @@ After disconnection, use `Playback(kind="inspect", message=message, event_id=eve
 
 Run `migrate` before enabling automation. Give the [channel device](#receive-a-request-from-a-channel-device) a dedicated service identity. Include the same stable `service` name in the channel on the credential and on the policy subject. Restrict its purpose, allowed classes, tools and model destinations. A service signs events and schedules. An ordinary device signs direct requests. Neither can approve a tool.
 
+For text-only automation, set the applicable class tools to `[]` and omit files. The worker sends only the signed event or schedule prompt to the authorized model and rejects tool calls. Attachments still require a workspace and permitted tools.
+
 Use the signed exchange above. For a service notification, send `Event(kind="event", message=external_id, issued=start, expires=end, prompt=instruction, files=files)`. Use integer Unix seconds and a stable ID outside the reserved `s.` prefix. The database admits a new event from `issued` inclusive until `expires` exclusive. A retry with identical contents retrieves the admitted run even after that window. Use the original message ID for polling and receipts.
 
 Each service credential has one current calendar. Sign revision 1, then consecutive replacements. The server stores the signed text and optional files in PostgreSQL. Protect this database as session content. An example using the same client follows.

@@ -4113,13 +4113,23 @@ class Store:
             if background:
                 return claim
             policy_tools = []
-            if "workspace_guide" in request:
+            channel = request.get("channel", {})
+            plain_service = (
+                channel.get("source", {}).get("service")
+                and ("event" in channel or "schedule" in channel)
+                and not channel["attachments"]
+                and not run["workspace_image"]
+            )
+            service_text = False
+            if "workspace_guide" in request or plain_service:
                 _, current = authorization.current(db)
                 if current:
                     member, labels, _, grants = authorization.context(
                         db, current, run, request.get("recipient"), request
                     )
-                    if grants:
+                    if grants and plain_service:
+                        service_text = not grants[1]
+                    elif grants:
                         if not current.allows_patch(member, labels):
                             grants[1].discard("workspace_patch")
                         policy_tools = sorted(grants[1])
@@ -4127,8 +4137,9 @@ class Store:
                 **claim,
                 "owner": owner,
                 "prompt": request["prompt"],
-                "frame": bool(request.get("channel", {}).get("frame")),
-                "speech": bool(request.get("channel", {}).get("speech")),
+                "frame": bool(channel.get("frame")),
+                "speech": bool(channel.get("speech")),
+                "service_text": service_text,
                 "partial_output": request.get("partial_output", False),
                 "mcp": request.get("mcp"),
                 "memory_index": request.get("memory_index"),

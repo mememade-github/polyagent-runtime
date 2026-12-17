@@ -402,7 +402,7 @@ class Worker:
                     else:
                         self.store.finish(run, generation, None, None)
                     return True
-                if job.get("frame") or job.get("speech"):
+                if job.get("frame") or job.get("speech") or job.get("service_text"):
                     gateway = _RunGateway(self.gateway, self.store, run, generation)
                     try:
                         response = gateway.complete(
