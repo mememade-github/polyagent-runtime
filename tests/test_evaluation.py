@@ -217,6 +217,12 @@ def test_artifact_expectation_requires_successful_build(argv, output, failure):
         ("previous_turn", "reused_session"),
         ("wrong_request", "wrong_request"),
         ("unreleased", "unresolved"),
+        ("delivery", "passed"),
+        ("delivery_missing", "unverified_delivery"),
+        ("delivery_stale", "unverified_delivery"),
+        ("delivery_other", "unverified_delivery"),
+        ("delivery_wrong_answer", "wrong_answer"),
+        ("delivery_no_recipient", "collection_error"),
     ],
 )
 def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
@@ -331,7 +337,23 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 {"step": 2, "call_id": "c", "approval_id": "d", "digest": "read", "result": read},
             ),
         ]
-    rid = str(uuid4())
+    rid, terminal_id = str(uuid4()), str(uuid4())
+    delivery = None
+    if fault and fault.startswith("delivery"):
+        task["require_receipt"] = True
+        if fault != "delivery_no_recipient":
+            task["request"]["recipient"] = "reader"
+        if fault == "delivery_wrong_answer":
+            task["answer"] = "a different answer"
+        delivery = {
+            "recipient": "other" if fault == "delivery_other" else "reader",
+            "receipt": None
+            if fault == "delivery_missing"
+            else {
+                "event_id": str(uuid4()) if fault == "delivery_stale" else terminal_id,
+                "received_at": "2026-01-01T00:00:01+00:00",
+            },
+        }
     args = SimpleNamespace(
         suite=tmp_path / "cases",
         attempts=tmp_path / "attempts",
@@ -394,6 +416,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
                 200,
                 json={
                     "id": rid,
+                    "delivery": delivery,
                     "session_id": session,
                     "result": "ok" if status == "succeeded" else None,
                     "status": status,
@@ -430,7 +453,7 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
             seq = i + int(fault == "previous_turn" or (fault == "cursor" and i > 2))
             event = {
                 "seq": seq,
-                "id": str(uuid4()),
+                "id": terminal_id if i == len(events) else str(uuid4()),
                 "kind": kind,
                 "schema_version": 1,
                 "session_id": session,
@@ -456,6 +479,13 @@ def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
     assert ev.evaluate(args, "private") == int(verdict != "passed")
     row = json.loads(args.report.read_text().splitlines()[1])
     assert row["verdict"] == verdict
+    if delivery and fault != "delivery_no_recipient":
+        assert row["receipt_match"] == (fault in ("delivery", "delivery_wrong_answer"))
+        assert row["delivery_sha256"] == ev._digest(delivery)
+        assert row["effects_match"]
+        assert row["answer_match"] == (fault != "delivery_wrong_answer")
+    else:
+        assert "receipt_match" not in row
     if fault == "required_check":
         assert row["choices"]["runtime_checks"] == [1]
         assert row["choices"]["expected"] == row["choices"]["proposed"] == 1

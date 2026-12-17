@@ -51,8 +51,12 @@ class Task(ws.Arguments):
     request: dict
     steps: list[Step] = Field(max_length=MAX_TOOL_CALLS)
     answer: str | None
+    require_receipt: bool = False
 
     def validate_plan(self):
+        if self.require_receipt:
+            recipient = self.request.get("recipient")
+            _require(isinstance(recipient, str) and recipient.strip())
         _require(
             self.request.get("mode") in ("local", "demo", "agent") and self.request.get("prompt")
         )
@@ -695,6 +699,20 @@ def _compare(client, port, token, row, task):
         _require(isinstance(run["result"], str) and run["result"] == terminal["data"]["result"])
         if task.answer is not None:
             row["answer_match"] = run["result"] == task.answer
+    if task.require_receipt:
+        # The receipt is read separately from the immutable event stream.
+        # Preserve both observations even if the answer or effects are wrong.
+        delivery = run.get("delivery")
+        receipt = delivery.get("receipt") if isinstance(delivery, dict) else None
+        row["delivery_sha256"] = _digest(delivery)
+        row["receipt_match"] = (
+            isinstance(receipt, dict)
+            and delivery.get("recipient") == task.request["recipient"]
+            and events[0]["data"].get("recipient") == task.request["recipient"]
+            and isinstance(terminal["id"], str)
+            and bool(terminal["id"])
+            and receipt.get("event_id") == terminal["id"]
+        )
     row["choices"] = _choices(events, task.steps)
     row["effects_match"] = None
     if run["guest_allocated"] or run["unconfirmed_command"]:
@@ -762,6 +780,8 @@ def _compare(client, port, token, row, task):
         return "wrong_status"
     if row["answer_match"] is False:
         return "wrong_answer"
+    if row.get("receipt_match") is False:
+        return "unverified_delivery"
     return "equivalent_edit" if different_edits else "passed"
 
 
