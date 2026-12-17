@@ -79,6 +79,55 @@ def test_offered_pages_follow_recorded_files(streams, available):
         assert any(t["function"]["name"] == "read_output" for t in request["tools"]) is available
 
 
+@pytest.mark.parametrize("case", ["copy", "style", "truncated", "failed", "withheld", "optional"])
+def test_final_check_format_is_guidance_only(case):
+    from polyagent_runtime import harness
+
+    argv = ["python", "measure.py"]
+    call = {**proposal("run_command", {"argv": argv}), "image": IMAGE}
+    command = {
+        "status": "exited",
+        "code": int(case == "failed"),
+        "stdout": "**answer**\n",
+        "stdout_truncated": case == "truncated",
+        "output_withheld": case == "withheld",
+    }
+    if case == "withheld":
+        command.pop("stdout")
+    requested = "Return the number in bold." if case == "style" else "Copy the output exactly."
+    job = {
+        "approved": call,
+        "mode": "agent",
+        "prompt": requested,
+        "max_tool_calls": 1,
+        "workspace_image": IMAGE,
+        "check_commands": [] if case == "optional" else [argv],
+    }
+    receipt = {"command": command}
+    content = workspace.content(receipt)
+    reply = "**49**" if case == "style" else "**answer**"
+    with FakeInference(KEY, replies=[text(reply)]) as fake:
+        got = harness.invoke(
+            job,
+            [],
+            Gateway(fake.url, "local-agent", KEY),
+            lambda _: {**receipt, "content": content},
+        )
+        assert got[0] == reply
+        (request,) = fake.requests
+        assert request["tool_choice"] == "none"
+        messages = request["messages"]
+        assert any(m["role"] == "user" and m["content"].startswith(requested) for m in messages)
+        tail = next(i for i, m in enumerate(messages) if m["role"] == "tool")
+        assert messages[tail] == {"role": "tool", "tool_call_id": call["id"], "content": content}
+        if case in ("copy", "style"):
+            (hint,) = messages[tail + 1 :]
+            assert hint["role"] == "user" and "requested answer format" in hint["content"]
+            assert "**answer**" not in hint["content"]
+        else:
+            assert not messages[tail + 1 :]
+
+
 @pytest.mark.parametrize("approve", [True, False])
 def test_read_output_after_guest_exit_and_worker_change(db, approve):  # noqa: F811
     if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):

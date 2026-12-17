@@ -292,6 +292,7 @@ class SessionModel(BaseChatModel):
     _previous: list[dict] = PrivateAttr(default_factory=list)
     _more: bool = PrivateAttr(default=False)
     _planning: bool = PrivateAttr(default=False)
+    _required_command: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
     _repair_path: str | None = PrivateAttr(default=None)
     _turns: int = PrivateAttr(default=0)
@@ -447,7 +448,8 @@ class SessionModel(BaseChatModel):
             properties["path"]["enum"] = [self._repair_path]
             self._definitions = [patch]
             return self._propose(wire)
-        if call["name"] == "run_command" and "check" in json.loads(result.content):
+        execution = json.loads(result.content) if call["name"] == "run_command" else {}
+        if "check" in execution:
             self._remind(
                 wire,
                 "For this command on this revision, check.execution is the receipt number"
@@ -469,6 +471,21 @@ class SessionModel(BaseChatModel):
                     " Follow the next requested step, if any.",
                 )
             return self._propose(wire)
+        command = execution.get("command", {})
+        if (
+            self._required_command
+            and "check" not in execution
+            and command.get("status") == "exited"
+            and command.get("code") == 0
+            and command.get("stdout")
+            and command.get("stdout_truncated") is False
+            and not command.get("output_withheld")
+        ):
+            self._remind(
+                wire,
+                "Follow the requested answer format. When asked for a value alone, copy it"
+                " without adding prose, quotes or Markdown. Preserve any punctuation in the actual value.",
+            )
         if page_text:
             self._remind(
                 wire,
@@ -663,9 +680,9 @@ def invoke(
             receipt = read(approved)
             # Use the execution status, never text printed by the program.
             checks = job.get("check_commands", ())
+            model._required_command = name == "run_command" and arguments["argv"] in checks
             if (
-                name == "run_command"
-                and arguments["argv"] in checks
+                model._required_command
                 # One patch invalidates every check on the previous revision.
                 and job.get("max_tool_calls", 1) - job.get("step", 1) >= 1 + len(checks)
                 and not (job.get("planning") or job.get("task") or job.get("procedure"))
