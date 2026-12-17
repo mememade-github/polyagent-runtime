@@ -1714,6 +1714,8 @@ The limit applies to that vector on each workspace revision. A patch starts a ne
 
 If the model answers before all checks have run on the latest revision, the worker can ask for the first outstanding command in request order. The pending approval and its `approval.requested` event carry `origin: required_check`. Review the full command and current files. Each remaining command needs a fresh decision, a tool slot and a budgeted model follow-up. After each receipt the model can propose another operation. If it answers early again, the worker recomputes outstanding checks on the current revision. The worker leaves model tool proposals and pinned procedure steps unchanged. It discards the premature answer and asks for a new one after the approved command.
 
+For an ordinary agent run, if the first required command exits nonzero before any edit and enough tool slots remain for a patch and all checks, budget for one more model request when the model immediately answers in text. The worker asks it to follow the remaining user instructions if any. Review each new proposal separately. For diagnosis only, decline any proposed edit. A text answer cannot turn a failed check into a pass.
+
 Check `checks` on the run. For each row, compare the tested revision to the run's published revision. Inspect the receipt using the call and approval IDs. A missing run, stale revision, launch error, timeout, signal, nonzero exit, withheld or truncated output, empty standard output or wrong text cannot pass. Inspect separate independent cases before accepting a solution.
 
 ### Repair a known workspace failure

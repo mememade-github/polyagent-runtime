@@ -2618,6 +2618,91 @@ def test_queued_background_command_cannot_outlive_its_run_deadline(db):
     assert not store.jobs(owner, run_id=run)["items"]
 
 
+@pytest.mark.parametrize("case", ["deny", "no_change", "limit"])
+def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
+    from hashlib import sha256
+
+    from polyagent_runtime.executor import payload
+    from polyagent_runtime.workspace import Check
+
+    store, owner, sid = db
+    files = {"check.py": "check", "code.py": "source"}
+    store.put_workspace(owner, sid, files, 0)
+    argv = ["python", "check.py"]
+    launches = []
+
+    class Guest:
+        image = store.workspace_image
+
+        def daemon_id(self):
+            return "first-check"
+
+        def run(self, tree, command, *, before_start, check):
+            assert tree == files and command == argv
+            before_start("d" * 64, self.daemon_id())()
+            launches.append(command)
+            return {
+                "status": "exited",
+                "code": 1,
+                "stdout": "untrusted content",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "image": self.image,
+                "input_sha256": sha256(payload(tree, command)).hexdigest(),
+            }
+
+    prompt = (
+        "Report the cause only."
+        if case == "no_change"
+        else "Test, inspect code.py, repair and retest."
+    )
+    run = store.enqueue(
+        owner,
+        sid,
+        "test",
+        prompt,
+        "agent",
+        workspace=True,
+        max_tool_calls=4,
+        limits=Limits(requests=2) if case == "limit" else Limits(),
+        required_checks=[Check(argv=argv, expected_stdout="ok")],
+    )
+    read = {"path": "code.py", "offset": 0}
+    replies = [
+        scripted("run_command", {"argv": argv}),
+        text("premature untrusted answer"),
+        text("test failed") if case == "no_change" else scripted("workspace_read", read),
+    ]
+    with FakeInference(KEY, replies=replies) as fake:
+        worker = Worker(store, Gateway(fake.url, "local-agent", KEY), "agent", executor=Guest())
+        assert worker.once()
+        a = store.get_run(owner, run)["approval"]
+        store.decide(owner, a["id"], a["digest"], True, "reviewer")
+        assert worker.once()
+        state = store.get_run(owner, run)
+        assert launches == [argv] and store.workspace(owner, sid)["files"] == files
+        if case == "limit":
+            assert state["error"] == "request_limit" and len(fake.requests) == 2
+            return
+        assert len(fake.requests) == state["model_usage"]["requests"] == 3
+        original, correction = fake.requests[1:]
+        assert correction["messages"][:-1] == original["messages"]
+        assert correction["tool_choice"] == "auto" and correction["parallel_tool_calls"] is False
+        assert "premature untrusted answer" not in json.dumps(correction)
+        assert "untrusted content" not in correction["messages"][-1]["content"]
+        if case == "no_change":
+            assert state["error"] == "required_check_failed" and not state["result"]
+            return
+        b = state["approval"]
+        assert state["status"] == "awaiting_approval" and b["id"] != a["id"]
+        assert b["call"]["name"] == "workspace_read" and b["call"]["args"] == read
+        assert "origin" not in b
+        store.decide(owner, b["id"], b["digest"], False, "reviewer")
+        assert store.get_run(owner, run)["status"] == "cancelled"
+        assert sum(e["kind"] == "tool.completed" for e in store.events(owner, run)) == 1
+
+
 @pytest.mark.parametrize("case", ["read", "valid", "invalid", "limit"])
 def test_invalid_plan_has_one_opportunity_for_correction(db, case):
     store, owner, sid = db

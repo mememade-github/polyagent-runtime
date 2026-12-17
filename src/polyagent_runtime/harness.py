@@ -342,6 +342,14 @@ class SessionModel(BaseChatModel):
                     " object. Include id, goal, success and after for every task."
                     " Only name earlier tasks in after. Use [] for no dependencies.",
                 )
+        elif self._initial_check_failed:
+            return self._remind(
+                wire,
+                "The first required check failed. No change or retest has occurred."
+                " If the user requested further work, propose the next requested operation"
+                " now instead of describing it. For diagnosis alone, give the diagnosis."
+                " Do not change anything without a request.",
+            )
         return False
 
     def _propose(self, wire) -> AIMessage:
