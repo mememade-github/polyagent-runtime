@@ -34,6 +34,7 @@ def test_only_a_whole_json_block_can_wrap_a_draft(newline):
     [
         [],
         [TASK, TASK],
+        [{key: value for key, value in TASK.items() if key != "after"}],
         [{**TASK, "after": ["a"]}],
         [{**TASK, "after": ["missing"]}],
         [{**TASK, "after": ["b"]}, {**TASK, "id": "b", "after": ["a"]}],
