@@ -160,6 +160,7 @@ def test_bound_repair(instance, mode):  # noqa: F811
     "observation",
     [
         {"code": 0, "stdout": "11\n"},
+        {"status": "signalled", "code": -15},
         {"stdout": "other"},
         {"stdout": ""},
         {"stderr": "File not found"},

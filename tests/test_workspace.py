@@ -2925,7 +2925,8 @@ def test_model_cannot_spend_a_required_retest_slot_on_a_patch(db, repeats, after
 
 
 @pytest.mark.parametrize("case", ["deny", "no_change", "limit"])
-def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
+@pytest.mark.parametrize("status,code", [("exited", 1), ("signalled", -15)])
+def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case, status, code):
     from hashlib import sha256
 
     from polyagent_runtime.executor import payload
@@ -2948,8 +2949,8 @@ def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
             before_start("d" * 64, self.daemon_id())()
             launches.append(command)
             return {
-                "status": "exited",
-                "code": 1,
+                "status": status,
+                "code": code,
                 "stdout": "untrusted content",
                 "stderr": "",
                 "stdout_truncated": False,
@@ -2988,6 +2989,9 @@ def test_premature_answer_after_failed_check_requires_a_new_proposal(db, case):
         assert worker.once()
         state = store.get_run(owner, run)
         assert launches == [argv] and store.workspace(owner, sid)["files"] == files
+        assert state["checks"][0]["status"] == (
+            "signalled" if status == "signalled" else "nonzero_exit"
+        )
         if case == "limit":
             assert state["error"] == "request_limit" and len(fake.requests) == 2
             return

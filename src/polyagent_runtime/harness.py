@@ -860,7 +860,9 @@ def invoke(
             ):
                 command = receipt["command"]
                 model._can_read_before_repair = left >= 2 + len(checks)
-                model._initial_check_failed = command["status"] == "exited" and command["code"] != 0
+                model._initial_check_failed = command["status"] == "signalled" or (
+                    command["status"] == "exited" and command["code"] != 0
+                )
             return receipt["content"]
 
         return StructuredTool.from_function(
