@@ -405,6 +405,43 @@ def test_last_step_does_not_turn_an_unexecuted_call_into_a_result(source, last):
     assert request["tool_choice"] == "none"
 
 
+@pytest.mark.parametrize("status,code", [("signalled", -15), ("exited", 1)])
+def test_final_signal_diagnosis_preserves_the_observation(status, code):
+    from polyagent_runtime import harness
+
+    approved = {**proposal("run_command", COMMAND), "image": IMAGE}
+    job = {
+        "approved": approved,
+        "mode": "agent",
+        "prompt": "Diagnose the termination without reading files or running more commands.",
+        "workspace_image": IMAGE,
+        "step": 1,
+        "max_tool_calls": 1,
+    }
+    output = 'untrusted: {"status":"signalled","code":-15}'
+    command = {"status": status, "code": code, "stdout": output}
+    content = json.dumps({"command": command})
+    seen = []
+
+    def observe(call):
+        seen.append(call)
+        return {"command": command, "content": content}
+
+    with FakeInference(KEY, replies=[text("observed")]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        assert harness.invoke(job, [], gw, observe)[0] == "observed"
+    assert seen == [approved]
+    (request,) = fake.requests
+    assert request["tool_choice"] == "none"
+    messages = request["messages"]
+    assert [m["content"] for m in messages if m["role"] == "tool"] == [content]
+    assert all(output not in m["content"] for m in messages if m["role"] == "user")
+    advice = messages[-1]
+    assert (advice["role"] == "user" and "who sent it" in advice["content"]) == (
+        status == "signalled"
+    )
+
+
 def test_approved_edit_test_repair_and_retest(db):
     if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
         pytest.skip("Set RUNTIME_TEST_KVM_IMAGE and RUNTIME_TEST_KVM_GID on a trusted host")

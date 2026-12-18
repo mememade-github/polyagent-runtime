@@ -619,6 +619,13 @@ class SessionModel(BaseChatModel):
                     )
                 self._remind(wire, reminder)
             return self._propose(wire)
+        if self._optional_checks and command.get("status") == "signalled":
+            self._remind(
+                wire,
+                "A negative return code identifies the signal. It cannot tell you who sent it."
+                " The program can signal itself. Report only observed facts. If the cause is"
+                " unknown, say so without guessing. Follow the requested answer format.",
+            )
         if (
             not pages
             and not self._required_command
