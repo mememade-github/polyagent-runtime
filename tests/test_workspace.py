@@ -3657,6 +3657,33 @@ def test_browser_hint_only_after_a_complete_initial_listing(case, guide):
         assert "untrusted.html" not in hint and "home" not in hint
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_empty_content_search_does_not_establish_missing_paths(limit):
+    from polyagent_runtime import harness
+
+    args = {"query": "private-text", "offset": 0}
+    listing = {**proposal("workspace_list", args), "image": IMAGE}
+    job = {
+        "approved": listing,
+        "mode": "agent",
+        "prompt": "Find the test file.",
+        "workspace_image": IMAGE,
+        "max_tool_calls": limit,
+    }
+    content = json.dumps({"matches": [], "next": None})
+    with FakeInference(KEY, replies=[text("unknown")]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        answer, _, _ = harness.invoke(job, [], gw, lambda _: {"content": content})
+    assert answer == "unknown"
+    (request,) = fake.requests
+    assert request["tool_choice"] == ("none" if limit == 1 else "auto")
+    receipt, hint = request["messages"][-2:]
+    assert receipt["role"] == "tool" and receipt["content"] == content
+    assert hint["role"] == "user" and "file contents" in hint["content"]
+    assert "private-text" not in hint["content"]
+    assert ("empty query" in hint["content"]) == (limit == 2)
+
+
 @pytest.mark.parametrize("steps", [1, 2])
 def test_final_browser_guidance_preserves_the_receipt_and_quoted_text(steps):
     from polyagent_runtime import harness
