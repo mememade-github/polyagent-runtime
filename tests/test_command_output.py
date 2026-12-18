@@ -125,7 +125,8 @@ def test_capture_guidance_uses_only_the_current_receipt(stream, steps):
 
 
 @pytest.mark.parametrize("case", ["copy", "style", "truncated", "failed", "withheld", "optional"])
-def test_final_check_format_is_guidance_only(case):
+@pytest.mark.parametrize("steps", [1, 2])
+def test_final_check_format_is_guidance_only(case, steps):
     from polyagent_runtime import harness
 
     argv = ["python", "measure.py"]
@@ -144,7 +145,7 @@ def test_final_check_format_is_guidance_only(case):
         "approved": call,
         "mode": "agent",
         "prompt": requested,
-        "max_tool_calls": 1,
+        "max_tool_calls": steps,
         "workspace_image": IMAGE,
         "check_commands": [] if case == "optional" else [argv],
     }
@@ -160,7 +161,7 @@ def test_final_check_format_is_guidance_only(case):
         )
         assert got[0] == reply
         (request,) = fake.requests
-        assert request["tool_choice"] == "none"
+        assert request["tool_choice"] == ("none" if steps == 1 else "auto")
         messages = request["messages"]
         assert any(m["role"] == "user" and m["content"].startswith(requested) for m in messages)
         tail = next(i for i, m in enumerate(messages) if m["role"] == "tool")
@@ -169,12 +170,42 @@ def test_final_check_format_is_guidance_only(case):
             (hint,) = messages[tail + 1 :]
             assert hint["role"] == "user" and "requested answer format" in hint["content"]
             assert "**answer**" not in hint["content"]
-        elif case == "optional":
+        elif case == "optional" and steps == 1:
             (hint,) = messages[tail + 1 :]
             assert "no separate read_output pages" in hint["content"]
             assert "copy it" not in hint["content"] and "**answer**" not in hint["content"]
         else:
             assert not messages[tail + 1 :]
+
+
+def test_early_check_allows_a_new_proposal_but_does_not_execute_it():
+    from polyagent_runtime import harness
+
+    first = ["python", "first.py"]
+    second = ["python", "second.py"]
+    job = {
+        "approved": {**proposal("run_command", {"argv": first}), "image": IMAGE},
+        "mode": "agent",
+        "prompt": "Run both checks and give the second value alone.",
+        "max_tool_calls": 4,
+        "workspace_image": IMAGE,
+        "check_commands": [first, second],
+    }
+    command = {"status": "exited", "code": 0, "stdout": "first\n", "stdout_truncated": False}
+    receipt = {"command": command}
+    seen = []
+
+    def read(call):
+        seen.append(call)
+        return {**receipt, "content": workspace.content(receipt)}
+
+    with FakeInference(KEY, replies=[scripted("run_command", {"argv": second})]) as fake:
+        proposal_next, _, _ = harness.invoke(job, [], Gateway(fake.url, "local-agent", KEY), read)
+        assert seen == [job["approved"]]
+        assert proposal_next["name"] == "run_command"
+        assert proposal_next["args"] == {"argv": second}
+        assert proposal_next["id"] != job["approved"]["id"]
+        assert fake.requests[0]["tool_choice"] == "auto"
 
 
 @pytest.mark.parametrize("approve", [True, False])

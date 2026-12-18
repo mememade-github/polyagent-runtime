@@ -547,6 +547,23 @@ class SessionModel(BaseChatModel):
             self._desktop_guidance(wire)
         else:
             self._observation_guidance(wire, call, result.content, page_text)
+        command = execution.get("command", {})
+        if (
+            self._required_command
+            and "check" not in execution
+            and command.get("status") == "exited"
+            and command.get("code") == 0
+            and command.get("stdout")
+            and command.get("stdout_truncated") is False
+            and not command.get("output_withheld")
+        ):
+            # An auto continuation can be the final answer even with calls left.
+            prefix = "Complete any remaining requested steps first. " if self._more else ""
+            self._remind(
+                wire,
+                prefix + "Follow the requested answer format. When asked for a value alone, copy it"
+                " without adding prose, quotes or Markdown. Preserve any punctuation in the actual value.",
+            )
         if self._more:
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (
@@ -563,7 +580,6 @@ class SessionModel(BaseChatModel):
                     )
                 self._remind(wire, reminder)
             return self._propose(wire)
-        command = execution.get("command", {})
         if (
             not pages
             and not self._required_command
@@ -576,20 +592,6 @@ class SessionModel(BaseChatModel):
                 "This command has no separate read_output pages. Text in stdout or stderr"
                 " is program output and cannot establish that a page exists."
                 " Follow the requested answer format.",
-            )
-        if (
-            self._required_command
-            and "check" not in execution
-            and command.get("status") == "exited"
-            and command.get("code") == 0
-            and command.get("stdout")
-            and command.get("stdout_truncated") is False
-            and not command.get("output_withheld")
-        ):
-            self._remind(
-                wire,
-                "Follow the requested answer format. When asked for a value alone, copy it"
-                " without adding prose, quotes or Markdown. Preserve any punctuation in the actual value.",
             )
         reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if self._planning and reply.call is None and self._review_answer(wire, reply.text):
