@@ -565,7 +565,15 @@ class SessionModel(BaseChatModel):
                 " If the prompt conflicts with the limit, report the discrepancy."
                 " Otherwise follow the requested answer format exactly.",
             )
-        if call["name"] in desktop.TOOLS:
+        if call["name"] == "open_terminal":
+            self._remind(
+                wire,
+                "This terminal receipt omits the transcript. Do not infer silence or who sent"
+                " a signal. The program can signal itself. When asked for only the final status,"
+                " return command.status alone without quotes, explanation or Markdown."
+                " Otherwise follow the requested format.",
+            )
+        elif call["name"] in desktop.TOOLS:
             self._desktop_guidance(wire)
         else:
             self._observation_guidance(wire, call, result.content, page_text)

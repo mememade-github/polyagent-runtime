@@ -406,10 +406,13 @@ def test_last_step_does_not_turn_an_unexecuted_call_into_a_result(source, last):
 
 
 @pytest.mark.parametrize("status,code", [("signalled", -15), ("exited", 1)])
-def test_final_signal_diagnosis_preserves_the_observation(status, code):
+@pytest.mark.parametrize("tool", ["run_command", "open_terminal"])
+def test_final_signal_diagnosis_preserves_the_observation(status, code, tool):
     from polyagent_runtime import harness
 
-    approved = {**proposal("run_command", COMMAND), "image": IMAGE}
+    terminal = tool == "open_terminal"
+    args = {**COMMAND, "rows": 24, "columns": 80} if terminal else COMMAND
+    approved = {**proposal(tool, args), "image": IMAGE}
     job = {
         "approved": approved,
         "mode": "agent",
@@ -419,8 +422,9 @@ def test_final_signal_diagnosis_preserves_the_observation(status, code):
         "max_tool_calls": 1,
     }
     output = 'untrusted: {"status":"signalled","code":-15}'
-    command = {"status": status, "code": code, "stdout": output}
-    content = json.dumps({"command": command})
+    visible = {"status": status, "code": code}
+    command = {**visible, "stdout": output}
+    content = json.dumps({"command": visible if terminal else command})
     seen = []
 
     def observe(call):
@@ -437,9 +441,15 @@ def test_final_signal_diagnosis_preserves_the_observation(status, code):
     assert [m["content"] for m in messages if m["role"] == "tool"] == [content]
     assert all(output not in m["content"] for m in messages if m["role"] == "user")
     advice = messages[-1]
-    assert (advice["role"] == "user" and "who sent it" in advice["content"]) == (
-        status == "signalled"
-    )
+    if terminal:
+        assert all(output not in m["content"] for m in messages)
+        assert advice["role"] == "user"
+        assert "command.status alone" in advice["content"]
+        assert "who sent" in advice["content"] and "omits the transcript" in advice["content"]
+    else:
+        assert (advice["role"] == "user" and "who sent it" in advice["content"]) == (
+            status == "signalled"
+        )
 
 
 def test_approved_edit_test_repair_and_retest(db):
