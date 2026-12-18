@@ -170,7 +170,12 @@ def test_next_worker_carries_summary_and_new_turns(instance):  # noqa: F811
     with client() as c:
         third = next_turn(c, first, key="later").raise_for_status().json()
         assert work()
-        msg = str(fake.requests[-1]["messages"])
+        messages = fake.requests[-1]["messages"]
+        system = messages[0]["content"]
+        assert messages[0]["role"] == "system" and LABEL not in system
+        assert "[position, label, text]" in system and "never guess a document path" in system
+        assert "use the matching text unless superseded by a later user correction" in system
+        msg = str(messages)
         assert LABEL in msg and "discard-padding" not in msg and "renewed" in msg
         assert next_turn(c, first, key="later").raise_for_status().json()["id"] == third["id"]
         newer = store.events(OWNER, second["id"])[-1]["id"]
@@ -189,6 +194,7 @@ def test_next_worker_carries_summary_and_new_turns(instance):  # noqa: F811
         next_turn(c, first).raise_for_status()
         assert work()
         assert LABEL not in str(fake.requests[-1]["messages"])
+        assert "[position, label, text]" not in fake.requests[-1]["messages"][0]["content"]
 
 
 @pytest.mark.parametrize("when", ["before", "queued", "after"])

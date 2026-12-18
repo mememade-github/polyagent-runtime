@@ -179,7 +179,11 @@ body = {
 
 Use 1–32 non-overlapping half-open Unicode code point ranges from successful answers up to and including `through`. The supported labels are `prohibition`, `correction`, `decision`, `open` and `implementation`. Include every essential answer passage. The server copies exact text and cannot determine whether the selection conveys the intended meaning. The server checks eligible terminal turns after the history boundary in batches. The whole selection must shorten the earlier exchange. Use the same requester and workspace image.
 
-After success, the next ordinary agent turn in this scope automatically uses the latest selection and all subsequent successful pairs. To extend it supply a later boundary, retain the earlier pins and include any new ones. Review the original turns before doing this. A change of policy or invalidation of the session history retires automatic use. A conflicting selection, an unverifiable event range or a summary with no reduction returns `context_changed`. Reconcile outstanding commands before continuing. A pending approval still requires its own decision.
+After success, the next ordinary agent turn in this scope automatically uses the latest selection and all subsequent successful pairs. To extend it supply a later boundary, retain the earlier pins and include any new ones. Review the original turns before doing this. A change of policy or invalidation of the session history retires automatic use.
+
+For a recall question, name the label and ask for its text. Each excerpt contains a session position, a label and the original text. The model can miss an excerpt even when the summary hash matches. Verify a critical answer against the retained event and its character range. Check for later corrections and withdrawals before using it. A missing answer alone does not establish that a source was withdrawn.
+
+A conflicting selection, an unverifiable event range or a summary with no reduction returns `context_changed`. Reconcile outstanding commands before continuing. A pending approval still requires its own decision.
 
 The optional `max_chars` from 256 to 16,384 limits the message contents and function arguments on every request in that turn. The default is 16,384. A request over the limit stops with `context_limit`. Inspect the latest successful selection and revise the cut or use a larger permitted window. Provider token and run limits still apply independently. A tool result can arrive before a follow-up exceeds the limit. Check the original receipt before resubmission.
 
