@@ -6,6 +6,8 @@ import os
 import signal
 import subprocess
 import sys
+import time
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from uuid import UUID
@@ -36,7 +38,7 @@ from .runner import Worker
 from .storage import StorageError, Store
 from .submissions import Receiver
 from .telemetry import configure_tracing
-from .workspace import WorkspaceError
+from .workspace import Control, WorkspaceError
 from .workstation import Folder, operate
 
 
@@ -77,6 +79,70 @@ def route() -> tuple[str, Gateway | None]:
     return mode, gateway
 
 
+def _run_cell(client, run_id, cell, seconds):
+    """Wait for one reviewed input. A timeout may interrupt only that pending cell."""
+    if cell.action != "cell" or not 1 <= seconds <= 90:
+        raise ValueError
+    path = f"/runs/{run_id}"
+    accepted = client.post(path + "/terminal", json=cell.message()).raise_for_status()
+    if accepted.status_code != 202 or accepted.json() != {"id": cell.id}:
+        raise ValueError
+
+    deadline = time.monotonic() + seconds
+    cursor = 0
+    applied = False
+    interrupt = None
+    conflict = False
+    while True:
+        response = client.get(path + "/events", params={"after": cursor}).raise_for_status()
+        for line in response.text.split("\n"):
+            if not line.startswith("data: "):
+                continue
+            event = json.loads(line[6:], object_pairs_hook=unique_fields)
+            if event["run_id"] != str(run_id) or event["seq"] <= cursor:
+                raise ValueError
+            cursor = event["seq"]
+            kind, data = event["kind"], event["data"]
+            if kind in ("run.cancelled", "run.failed", "run.succeeded"):
+                raise ValueError
+            if kind not in ("terminal.ack", "terminal.cell", "terminal.withheld"):
+                continue
+            if data["id"] != cell.id:
+                continue
+            if event["generation"] != cell.generation or data["call_id"] != cell.call_id:
+                raise ValueError
+            if kind == "terminal.cell" and applied:
+                return {"cell": data, "interrupt_requested": interrupt}
+            if kind != "terminal.ack" or data["status"] != "applied":
+                raise ValueError
+            applied = True
+
+        now = time.monotonic()
+        if conflict or now >= deadline + 5:
+            raise ValueError
+        if now >= deadline and applied and interrupt is None:
+            # Stable across retries. The API checks the original target under the
+            # run lock. If completion won the race, fetch its receipt once more.
+            key = sha256(("interrupt:" + cell.id).encode()).hexdigest()[:32]
+            request = Control(
+                id=key,
+                action="interrupt",
+                generation=cell.generation,
+                call_id=cell.call_id,
+                target=cell.id,
+            )
+            result = client.post(path + "/terminal", json=request.message())
+            if result.status_code == 409:
+                conflict = True
+            elif result.status_code == 202 and result.json() == {"id": key}:
+                interrupt = key
+                deadline = now
+            else:
+                raise ValueError
+            continue
+        time.sleep(0.2)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="polyagent-runtime")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -94,6 +160,11 @@ def main():
     view.add_argument(
         "--summary", action="store_true", help="Read only status and the link for a transferred run"
     )
+    cell = commands.add_parser("run-cell", help="Submit one reviewed Python cell on loopback")
+    cell.add_argument("run_id", type=UUID)
+    cell.add_argument("input", type=Path)
+    cell.add_argument("--interrupt-after", type=int, required=True, metavar="SECONDS")
+    cell.add_argument("--port", type=int, default=8787)
     commands.add_parser("migrate")
     emergency = commands.add_parser("emergency-stop")
     emergency.add_argument("tenant")
@@ -272,6 +343,30 @@ def main():
             raise SystemExit(
                 "Station action unconfirmed. Check policy, inputs and outcome before retrying."
             ) from None
+        return
+
+    if args.action == "run-cell":
+        try:
+            with args.input.open("rb") as source:
+                raw = source.read(8193)
+            if len(raw) > 8192:
+                raise ValueError
+            body = Control.model_validate(json.loads(raw.decode(), object_pairs_hook=unique_fields))
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{args.port}",
+                headers={"Authorization": "Bearer " + required("RUNTIME_CLIENT_TOKEN")},
+                trust_env=False,
+                timeout=5,
+            ) as client:
+                outcome = _run_cell(client, args.run_id, body, args.interrupt_after)
+            returned = outcome["cell"]["reply"]["status"] == "returned"
+        except (ValueError, OSError, RecursionError, TypeError, KeyError, httpx.HTTPError):
+            raise SystemExit(
+                "Cell result unconfirmed. Review terminal events before issuing another control."
+            ) from None
+        print(json.dumps(outcome, sort_keys=True))
+        if not returned:
+            raise SystemExit(1)
         return
 
     if args.action == "run-status":

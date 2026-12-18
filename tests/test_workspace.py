@@ -2516,6 +2516,97 @@ def test_revised_patch_excludes_original_call_from_execution_and_model_history(d
             assert store.branch_points(owner, run)[-1]["digest"] == b["call"]["next_sha256"]
 
 
+@pytest.mark.parametrize(
+    "case", ["done", "interrupt", "caught", "race", "refused", "late", "no_ack", "no_reply"]
+)
+def test_run_cell_waits_for_a_bound_reply(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from polyagent_runtime import cli
+    from polyagent_runtime.workspace import Control
+
+    run_id = str(uuid4())
+    cell = Control(
+        action="cell",
+        generation=2,
+        call_id="current",
+        id=uuid4().hex,
+        parent="a" * 64,
+        text="print(1+1)",
+    )
+    clock = iter(range(30))
+    monkeypatch.setattr(
+        cli, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None)
+    )
+    posts = []
+    journal = []
+
+    def event(kind, **data):
+        journal.append(
+            {
+                "run_id": run_id,
+                "generation": 2,
+                "seq": len(journal) + 1,
+                "kind": kind,
+                "data": {"call_id": cell.call_id, "id": cell.id, **data},
+            }
+        )
+
+    def handle(request):
+        assert request.url.path.startswith(f"/runs/{run_id}/")
+        if request.method == "GET":
+            assert request.url.path.endswith("/events")
+            after = int(request.url.params["after"])
+            body = "".join("data: " + json.dumps(row) + "\n\n" for row in journal[after:])
+            return httpx.Response(200, text=body)
+        assert request.url.path.endswith("/terminal")
+        body = json.loads(request.content)
+        posts.append(body)
+        if len(posts) == 1:
+            assert body == cell.message()
+            event("terminal.cell", id="other", reply={"status": "returned"})
+            if case != "no_ack":
+                event("terminal.ack", status="refused" if case == "refused" else "applied")
+            if case == "done":
+                event("terminal.cell", reply={"status": "returned"})
+            if case == "late":
+                event("terminal.cell", call_id="previous", reply={"status": "returned"})
+        else:
+            assert body == {
+                "id": body["id"],
+                "action": "interrupt",
+                "generation": 2,
+                "call_id": "current",
+                "target": cell.id,
+            }
+            assert body["id"] != cell.id
+            if case != "no_reply":
+                status = "interrupted" if case == "interrupt" else "returned"
+                event("terminal.cell", reply={"status": status})
+            if case == "race":
+                return httpx.Response(409)
+        return httpx.Response(202, json={"id": body["id"]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle), base_url="http://test") as client:
+        with pytest.raises(ValueError):
+            cli._run_cell(client, run_id, cell, 0)
+        with pytest.raises(ValueError):
+            cli._run_cell(client, run_id, cell.model_copy(update={"action": "stop"}), 1)
+        assert not posts
+        if case in ("refused", "late", "no_ack", "no_reply"):
+            with pytest.raises(ValueError):
+                cli._run_cell(client, run_id, cell, 2)
+        else:
+            out = cli._run_cell(client, run_id, cell, 2)
+            assert out["cell"] == journal[-1]["data"]
+            assert out["interrupt_requested"] == (
+                posts[1]["id"] if case in ("interrupt", "caught") else None
+            )
+    assert len(posts) == (2 if case in ("interrupt", "caught", "race", "no_reply") else 1)
+
+
 @pytest.mark.parametrize("force", [False, True])
 def test_python_cells_approval_history_interrupt_and_recovery(db, force):
     import base64
