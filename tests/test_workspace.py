@@ -168,11 +168,15 @@ def test_single_workspace_answer_preserves_the_model_response(db):
         store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
         assert worker.once()
         proposal, answer = fake.requests
-        assert "return just that value" not in proposal["messages"][0]["content"]
+        opening = proposal["messages"][0]["content"]
+        assert "return just that value" not in opening
+        assert "standard library" in opening and "pytest" in opening
+        assert proposal["tool_choice"] == "auto"
         assert answer["tool_choice"] == "none"
         system = answer["messages"][0]
         assert system["role"] == "system" and "return just that value" in system["content"]
         assert "0 further tool calls" in system["content"]
+        assert "report any unfinished steps" in system["content"]
         assert {"role": "user", "content": prompt} in answer["messages"]
         assert json.loads(answer["messages"][-1]["content"])["matches"][0]["text"] == "Color: lime"
         assert store.get_run(owner, run)["result"] == "**lime**"

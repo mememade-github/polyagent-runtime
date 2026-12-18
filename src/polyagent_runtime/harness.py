@@ -835,11 +835,16 @@ def invoke(
         )
 
     instructions = WORKSPACE_INSTRUCTIONS if job.get("workspace_image") else ""
-    if (
-        approved
-        and job.get("workspace_image")
-        and not (job.get("planning") or job.get("task") or job.get("procedure"))
-    ):
+    ordinary_workspace = job.get("workspace_image") and not (
+        job.get("planning") or job.get("task") or job.get("procedure") or model._repair_path
+    )
+    if ordinary_workspace and not job.get("check_commands"):
+        instructions += (
+            " The default Python guest has the standard library. Do not assume pytest is installed."
+            " For unspecified tests, list paths first and run the project's test script directly."
+            " For requested repairs, reserve calls to read the source, apply workspace_patch and retest."
+        )
+    if ordinary_workspace and approved:
         # The next model request follows the approved tool's receipt. A tool absent
         # now may become available later, subject to the next policy decision.
         step = job.get("step", 1)
@@ -851,6 +856,8 @@ def invoke(
                     " Continue the user's requested steps in order."
                     " Use read_output only for streams listed in output_files."
                 )
+            elif not job.get("check_commands"):
+                instructions += " Do not simulate a tool call. Instead report any unfinished steps."
             instructions += (
                 " Never guess missing values. If the user asks for a value alone,"
                 " return just that value without explanation, quotes or Markdown."
