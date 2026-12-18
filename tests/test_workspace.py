@@ -214,6 +214,67 @@ def test_rejected_or_conflicting_atomic_patch(db):
     assert store.workspace(owner, sid)["files"] == tree
 
 
+def test_patch_aligns_before_review_and_hands_off_exact_bytes(db, tmp_path):
+    import subprocess
+
+    from polyagent_runtime.git_snapshot import GitSource, prepare
+    from polyagent_runtime.handoff import _apply, plan
+
+    root = tmp_path / "owner"
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root)
+
+    git("init", "-q")
+    git("config", "core.autocrlf", "false")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    original = b"keep\r\none\r\ntwo\r\n"
+    (root / "a").write_bytes(original)
+    git("add", "a")
+    git("commit", "-qm", "seed")
+    base = git("rev-parse", "HEAD").decode().strip()
+    data = json.loads(prepare(root, base, ["a"], 0))
+    store, owner, sid = db
+    source = GitSource.model_validate(data["git_source"])
+    store.put_workspace(owner, sid, data["files"], 0, source)
+    run = store.enqueue(owner, sid, "edit", "fix", "agent", workspace=True)
+    generation = store.claim("first", 60, "agent")["generation"]
+    edits = [change("replace", "a", "one\ntwo", "three\nfour")]
+    job = grant(db, run, generation, proposal("workspace_patch", {"changes": edits}))
+    call = job["approved"]
+    assert call["args"]["changes"] == edits
+    assert call["applied_changes"] == [change("replace", "a", "one\r\ntwo", "three\r\nfour")]
+    expected = b"keep\r\nthree\r\nfour\r\n"
+    assert "+three\r\n" in call["changes"]["a"]["diff"]
+    executor = Executor(store.workspace_image, 991)
+    store.execute_workspace(run, job["generation"], call, executor)
+    store.finish(run, job["generation"], "edited", None)
+    export = store.run_workspace(owner, run, git=True)
+    assert export["edits"] == [call["applied_changes"]]
+    assert export["files"]["a"].encode() == expected
+    review = plan(root, export, export["initial"])
+    commit = _apply(review, review["digest"])["commit"]
+    assert git("show", commit + ":a") == expected
+    assert (root / "a").read_bytes() == original
+
+
+def test_line_endings_follow_each_target_without_changing_literal_history():
+    from polyagent_runtime.workspace import WorkspaceError, prepare_patch, preview
+
+    seed = {"a": "one\ntwo\n"}
+    edits = [change("move", "a", after="b"), change("replace", "b", "one\r\ntwo", "3\r\n4")]
+    assert prepare_patch(seed, edits)[0] == {"b": "3\n4\n"}
+    raw = [change("replace", "a", "one", "3\r\n4")]
+    assert preview(seed, raw)[0] == {"a": "3\r\n4\ntwo\n"}
+    assert prepare_patch(seed, raw)[0] == {"a": "3\n4\ntwo\n"}
+    for content in ("one", "one\ntwo\r\n", "one\rtwo\n"):
+        assert prepare_patch({"a": content}, raw)[2] == raw
+    with pytest.raises(WorkspaceError, match="patch_conflict"):
+        prepare_patch({"a": "x\r\nx\r\nx"}, [change("replace", "a", "x\nx", "ok")])
+
+
 def test_patch_replay_applies_once(db):
     store, owner, sid = db
     run, generation = setup_run(db, {"a": "one", "b": "two"})

@@ -11,8 +11,8 @@ import pytest
 from polyagent_runtime import evaluation as ev
 
 
-def command():
-    tree = {"a": "example"}
+def command(content="example"):
+    tree = {"a": content}
     args = {"argv": ["program", "a"]}
     image = "sha256:" + "e" * 64
     key = ev._digest(tree)
@@ -71,7 +71,11 @@ def repair(tree, task, events, fault):
     if fault == "patch_clipped":
         before["stderr_truncated"] = True
     args = {"changes": [{"kind": "replace", "path": "a", "before": "example", "after": "fixed"}]}
-    new, diff = ev.ws.preview(tree, args["changes"])
+    if fault in ("patch_crlf", "patch_wrong_endings"):
+        args["changes"][0].update(before="example\n", after="fixed\n")
+        new, diff, applied = ev.ws.prepare_patch(tree, args["changes"])
+    else:
+        new, diff = ev.ws.preview(tree, args["changes"])
     key = ev._digest(new)
     edit = {
         **events[1][1]["call"],
@@ -82,6 +86,8 @@ def repair(tree, task, events, fault):
         "next_sha256": key,
     }
     edit.pop("input_sha256")
+    if fault in ("patch_crlf", "patch_wrong_endings"):
+        edit["applied_changes"] = applied if fault == "patch_crlf" else args["changes"]
     if fault in ("patch_equivalent", "patch_different"):
         replacement = "fix" if fault == "patch_different" else "fixed"
         change = {**args["changes"][0], "after": replacement}
@@ -184,6 +190,8 @@ def test_artifact_expectation_requires_successful_build(argv, output, failure):
         ("export_renamed", "unverified_effects"),
         ("export_wrong_text", "unverified_effects"),
         ("patch", "passed"),
+        ("patch_crlf", "passed"),
+        ("patch_wrong_endings", "unverified_effects"),
         ("patch_equivalent", "equivalent_edit"),
         ("patch_different", "unverified_effects"),
         ("patch_wrong_failure", "unverified_effects"),
@@ -226,7 +234,8 @@ def test_artifact_expectation_requires_successful_build(argv, output, failure):
     ],
 )
 def test_effect_chain(fault, verdict, tmp_path, monkeypatch):
-    tree, task, events = command()
+    content = "example\r\n" if fault in ("patch_crlf", "patch_wrong_endings") else "example"
+    tree, task, events = command(content)
     if fault == "required_check":
         task["request"]["required_checks"] = [
             ev.ws.Check(**task["steps"][0]["args"], expected_stdout="ok\n").requirement()

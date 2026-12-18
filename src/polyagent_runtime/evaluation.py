@@ -399,10 +399,14 @@ def _step(stream, index, step, request, files, seen, terminal, previous, events=
             digest = sha256(payload(files, step.args["argv"])).hexdigest()
             _require(call["input_sha256"] == digest)
         elif step.tool == "workspace_patch":
-            updated, diff = ws.preview(files, step.args["changes"])
+            ws.Patch.model_validate(call["args"])
+            aligned = "applied_changes" in call
+            updated, diff, applied = ws.prepare_patch(files, call["args"]["changes"], align=aligned)
+            if aligned:
+                _require(applied == call["applied_changes"] and applied != call["args"]["changes"])
             if call["args"] != step.args:
-                ws.Patch.model_validate(call["args"])
-                _require(ws.preview(files, call["args"]["changes"]) == (updated, diff))
+                expected, _, _ = ws.prepare_patch(files, step.args["changes"], align=aligned)
+                _require(expected == updated)
             _require(
                 "hook" not in call
                 and call["changes"] == diff

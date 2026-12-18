@@ -82,7 +82,7 @@ class Change(Arguments):
 
 
 class Patch(Arguments):
-    """Apply ordered changes atomically. Use before only for unique literal replacement.
+    """Apply ordered changes atomically. Use before for one literal match. Replacements follow uniform LF or CRLF files.
     Use after for the new text or move destination. Use empty strings for unused fields."""
 
     changes: list[Change] = Field(min_length=1, max_length=16)
@@ -719,14 +719,36 @@ def _hash(value):
     return None if value is None else sha256(value.encode()).hexdigest()
 
 
-def preview(tree, changes):
+def _align(change, text):
+    # A mixed file has no single convention. Never redirect a literal match
+    # to a different occurrence or rewrite unrelated bytes.
+    if change["kind"] != "replace" or "\n" not in text:
+        return change
+    crlf = text.count("\r\n")
+    if crlf != text.count("\r") or (crlf and crlf != text.count("\n")):
+        return change
+    eol = "\r\n" if crlf else "\n"
+    return {**change, **{k: re.sub(r"\r?\n", eol, change[k]) for k in ("before", "after")}}
+
+
+def prepare_patch(tree, changes, *, align=True):
     updated = dict(tree)
+    applied = []
     for change in changes:
+        if align:
+            change = _align(change, updated.get(change["path"], ""))
         _change(updated, change)
         validate(updated)
+        applied.append(change)
     diff = compare(tree, updated)
     if not diff:
         raise WorkspaceError("empty_patch")
+    return updated, diff, applied
+
+
+def preview(tree, changes):
+    """Replay literal edits, including Git handoffs approved before line alignment."""
+    updated, diff, _ = prepare_patch(tree, changes, align=False)
     return updated, diff
 
 

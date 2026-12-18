@@ -3330,7 +3330,7 @@ class Store:
                 selection = {
                     "initial": initial,
                     "edits": [
-                        call["args"]["changes"]
+                        call.get("applied_changes", call["args"]["changes"])
                         for call, _, _ in _completed(db, run)
                         if call["name"] == "workspace_patch"
                     ],
@@ -4838,7 +4838,9 @@ class Store:
                         exact_result=request["exact_result"], recipient=request["recipient"]
                     )
             elif name == "workspace_patch":
-                updated, diff = ws.preview(tree["files"], args["changes"])
+                updated, diff, applied = ws.prepare_patch(tree["files"], args["changes"])
+                if applied != args["changes"]:
+                    bound["applied_changes"] = applied
                 bound.update(changes=diff, next_sha256=_digest(updated))
                 if hook := _event(db, run, "run.queued").get("patch_hook"):
                     bound["hook"] = hook
