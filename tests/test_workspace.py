@@ -2035,6 +2035,19 @@ def test_cpu_control_requires_a_bounded_quota():
     assert Control(**base, action="cpu", millicpus=750).message()["millicpus"] == 750
 
 
+def test_memory_control_requires_only_a_bounded_limit():
+    from polyagent_runtime.workspace import Control
+
+    base = {"id": uuid4().hex, "call_id": "tty", "generation": 1}
+    for invalid in [None, True, "800", 767, 897]:
+        with pytest.raises(ValueError):
+            Control(**base, action="memory", memory_mib=invalid).message()
+    for other in ("cpu", "memory"):
+        with pytest.raises(ValueError):
+            Control(**base, action=other, memory_mib=800, millicpus=750).message()
+    assert Control(**base, action="memory", memory_mib=800).message()["memory_mib"] == 800
+
+
 def test_live_cpu_quota_on_same_terminal(db):
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -2078,22 +2091,33 @@ def test_live_cpu_quota_on_same_terminal(db):
                 ).fetchone()
             container = row["container_id"]
 
-            def quota(value):
+            def quota(cpu, memory):
                 spec = json.loads(backend._docker("inspect", container))[0]
-                assert spec["HostConfig"]["NanoCpus"] == value * 1_000_000
+                cfg = spec["HostConfig"]
+                assert cfg["NanoCpus"] == cpu * 1_000_000
+                assert cfg["Memory"] == cfg["MemorySwap"] == memory << 20
                 return spec["State"]["Pid"]
 
-            pid = quota(1000)
-            for amount in (500, 1000):
-                control = Control(**terminal, action="cpu", id=uuid4().hex, millicpus=amount)
+            pid = quota(1000, 896)
+            for action, cpu, memory in (
+                ("cpu", 500, 896),
+                ("memory", 500, 768),
+                ("cpu", 1000, 768),
+                ("memory", 1000, 896),
+            ):
+                field, amount = ("millicpus", cpu) if action == "cpu" else ("memory_mib", memory)
+                control = Control(**terminal, action=action, id=uuid4().hex, **{field: amount})
                 store.terminal_input(owner, run, control, "reviewer")
                 ack = wait_for("terminal.ack", control.id)
-                assert ack["millicpus"] == amount and ack["status"] == "applied"
-                assert quota(amount) == pid > 0
+                assert ack[field] == amount and ack["status"] == "applied"
+                assert quota(cpu, memory) == pid > 0
                 store.terminal_input(owner, run, control, "reviewer")
                 with pytest.raises(StorageError, match="conflict"):
                     store.terminal_input(
-                        owner, run, control.model_copy(update={"millicpus": 750}), "reviewer"
+                        owner,
+                        run,
+                        control.model_copy(update={field: 750 if action == "cpu" else 800}),
+                        "reviewer",
                     )
                 assert (
                     sum(

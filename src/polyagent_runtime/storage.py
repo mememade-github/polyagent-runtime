@@ -7012,10 +7012,12 @@ class Store:
                             "terminal.withheld",
                             {"call_id": call["id"], "id": control["id"], "reason": "pausing"},
                         )
-                    if allowed and control["action"] == "cpu":
+                    quota = allowed and control["action"] in ("cpu", "memory")
+                    if quota:
                         self._live_terminal(db, run, generation, call["id"])
                     yield allowed
-                    if allowed and control["action"] == "cpu":
+                    if quota:
+                        field = "millicpus" if control["action"] == "cpu" else "memory_mib"
                         # Only acknowledge a verified host update, in the same
                         # transaction as the final authority and pause checks.
                         self._append(
@@ -7026,7 +7028,7 @@ class Store:
                                 "id": control["id"],
                                 "call_id": call["id"],
                                 "status": "applied",
-                                "millicpus": control["millicpus"],
+                                field: control[field],
                             },
                         )
                     return

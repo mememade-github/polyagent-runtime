@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .executor import ExecutionError, payload
+from .executor import LAUNCHER_MIB, MIN_TERMINAL_MIB, ExecutionError, payload
 
 POLICY = "offline-kvm-v1"
 INLINE_OUTPUT_LIMIT = 1024
@@ -477,8 +477,9 @@ class Control(Arguments):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
     call_id: str = Field(min_length=1, max_length=64)
     generation: int = Field(ge=1, lt=2**63)
-    action: Literal["write", "resize", "cpu", "interrupt", "stop", "cell", "close"]
+    action: Literal["write", "resize", "cpu", "memory", "interrupt", "stop", "cell", "close"]
     millicpus: int | None = Field(default=None, ge=500, le=1000)
+    memory_mib: int | None = Field(default=None, ge=MIN_TERMINAL_MIB, le=LAUNCHER_MIB)
     parent: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     target: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     file: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}\.(txt|png)$")
@@ -489,9 +490,12 @@ class Control(Arguments):
     def message(self):
         body = self.model_dump(exclude_none=True)
         fields = set(body) - {"id", "call_id", "generation", "action"}
-        required = {"write": {"text"}, "resize": {"rows", "columns"}, "cpu": {"millicpus"}}.get(
-            self.action, set()
-        )
+        required = {
+            "write": {"text"},
+            "resize": {"rows", "columns"},
+            "cpu": {"millicpus"},
+            "memory": {"memory_mib"},
+        }.get(self.action, set())
         if self.action == "cell":
             required = {"text", "parent"}
             if self.file:

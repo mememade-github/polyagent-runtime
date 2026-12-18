@@ -1503,10 +1503,13 @@ Use an approval-enabled credential of the same owner to send one control per `PO
 | `write` | `text`, 1–512 UTF-8 bytes | Write to the PTY, including any newline supplied |
 | `resize` | `rows`, `columns`, each 1–500 | Set the PTY window size |
 | `cpu` | `millicpus`, integer 500–1000 | Set the running PTY launcher's CPU quota in thousandths of one CPU. Start at 1000, reduce to 500 for half a CPU or return to 1000. |
+| `memory` | `memory_mib`, integer 768–896 | Lower or restore the PTY launcher's 896 MiB hard limit. The combined memory and swap limit follows the same value. |
 | `interrupt` | None | Send SIGINT to the original program's process group |
 | `stop` | None | Send SIGKILL to that group and close the guest on command termination |
 
-For `cpu`, check `terminal.ack` for the matching ID and `millicpus`. The worker checks the running launcher's Docker configuration after updating it. A missing confirmation leaves the outcome unknown. The limit lasts only for this call. It cannot increase the original allocation, extend the deadline or change the VM's memory or virtual CPU count. The lower bound keeps at least half the original CPU quota available for the launcher. This operation requires live CPU quota updates on the control daemon. A failed update or inspection ends the exchange. It is unavailable for Python cells.
+For `cpu` or `memory`, check `terminal.ack` for the matching ID and requested value. The worker checks the running launcher's Docker configuration after a live update. For memory it also reads the private cgroup v2 limits `memory.max` and `memory.swap.max` and requires zero swap. Use a daemon and launcher with these controls. A failed update or check ends the exchange. A missing confirmation leaves the outcome unknown.
+
+The limits last only for this call. They cannot exceed the initial allocation, extend the deadline or change the VM's 384 MiB of RAM or its virtual CPU count. The minimum CPU quota is half a CPU. The minimum memory limit leaves room for the guest, the 144 MiB tmpfs and launcher overhead. Lowering a hard limit under load can terminate the launcher. Check the guest record before retrying. Python cells do not accept these controls.
 
 A 202 response confirms that the request is recorded. An identical retry by the same credential returns the same ID. Changing the request under that ID returns 409. Wait for `terminal.ack` or `terminal.withheld` before issuing another control. The latter means a pause prevented delivery. The runtime never replays the withheld control. At most 32 controls fit in a single call. Check its status and the write byte count. A partial write needs a separate decision for the remaining bytes. Even a full write only confirms delivery to the PTY. Check the program output for its effect. An unacknowledged control may be lost or have an unknown outcome. Do not resend it under a fresh ID without checking.
 

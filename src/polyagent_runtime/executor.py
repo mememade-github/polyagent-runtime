@@ -16,6 +16,9 @@ FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*
 MAX_INPUT = 262144
 MAX_OUTPUT = 180224
 TMPFS = "rw,noexec,nosuid,nodev,size=144m"
+# The PTY launcher also carries the 384 MiB guest, tmpfs and QEMU overhead.
+MIN_TERMINAL_MIB = 768
+LAUNCHER_MIB = 896
 DOCKER = ["/usr/bin/docker", "--host=unix:///var/run/docker.sock"]
 ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
 
@@ -73,6 +76,19 @@ def _docker(*args, timeout=15):
     return subprocess.check_output(
         [*DOCKER, *args], env=ENV, stderr=subprocess.DEVNULL, timeout=timeout, text=True
     ).strip()
+
+
+def _verify_memory(container, mib):
+    limits = _docker(
+        "exec",
+        container,
+        "cat",
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory.swap.max",
+        timeout=2,
+    )
+    if limits.splitlines() != [str(mib << 20), "0"]:
+        raise _refused("unsafe_executor", container)
 
 
 def _daemon():
@@ -290,7 +306,7 @@ class Executor:
         collecting = browser is not None and "collection" in browser
         interactions = browser is not None and "action" in browser
         browser = browser is not None
-        memory = 3072 if browser else 896
+        memory = 3072 if browser else LAUNCHER_MIB
         tmpfs = "rw,noexec,nosuid,nodev,size=896m" if browser else TMPFS
         released = None
         user = f"65532:{self.kvm_gid}"
@@ -394,7 +410,7 @@ class Executor:
                 inspect()
 
             def checked_handle(frame):
-                nonlocal millicpus
+                nonlocal millicpus, memory
                 if "preview" in frame:
                     check_guest()
                 action = handle(frame)
@@ -402,23 +418,38 @@ class Executor:
                     check_guest()
                     if check:
                         check()
-                    if action["action"] == "cpu":
+                    if action["action"] in ("cpu", "memory"):
                         # Only the trusted controller can change the launcher.
                         # Nothing about this operation goes down the guest pipe.
-                        target = action["millicpus"]
+                        cpu = action["action"] == "cpu"
+                        target = action["millicpus" if cpu else "memory_mib"]
+                        low, high = (500, 1000) if cpu else (MIN_TERMINAL_MIB, LAUNCHER_MIB)
                         if (
                             not control_guard
                             or type(target) is not int
-                            or not 500 <= target <= 1000
+                            or not low <= target <= high
                         ):
                             raise ExecutionError("invalid_control")
                         with control_guard(action) as allowed:
-                            if allowed:
+                            if not allowed:
+                                return None
+                            if cpu:
                                 _docker(
                                     "update", f"--cpus={target / 1000:.3f}", container, timeout=2
                                 )
                                 millicpus = target
-                                inspect(updated=True)
+                            else:
+                                _docker(
+                                    "update",
+                                    f"--memory={target}m",
+                                    f"--memory-swap={target}m",
+                                    container,
+                                    timeout=2,
+                                )
+                                memory = target
+                            inspect(updated=True)
+                            if not cpu:
+                                _verify_memory(container, memory)
                         return None
                 return action
 
