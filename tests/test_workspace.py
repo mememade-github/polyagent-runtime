@@ -1027,7 +1027,7 @@ def test_required_output_classification(response, status):
     assert assess(item["stdout_sha256"], {**command, **response}) == status
 
 
-@pytest.mark.parametrize("case", ["list", "repair", "full", "wrong", "two"])
+@pytest.mark.parametrize("case", ["list", "repair", "full", "wrong", "two", "spare"])
 def test_review_omitted_check_on_final_revision(db, case):
     from hashlib import sha256
 
@@ -1081,7 +1081,7 @@ def test_review_omitted_check_on_final_revision(db, case):
         "test",
         "agent",
         workspace=True,
-        max_tool_calls=len(plan) + (0 if case == "full" else len(checks)),
+        max_tool_calls=5 if case == "spare" else len(plan) + (0 if case == "full" else len(checks)),
         required_checks=checks,
     )
     replies = (
@@ -1125,6 +1125,13 @@ def test_review_omitted_check_on_final_revision(db, case):
             for req in fake.requests
         ]
         assert "Follow the user's order" in prompts[0]
+        if case == "spare":
+            assert "4 calls remain" in prompts[1]
+            assert "before optional reads" in prompts[1]
+            assert "workspace_patch" in prompts[1]
+            assert fake.requests[1]["tool_choice"] == "auto"
+        else:
+            assert "before optional reads" not in prompts[1]
         if repair or case == "wrong":
             assert "Use the observed check results" in prompts[1]
             assert "unless the workspace changes or the user asks" in prompts[1]

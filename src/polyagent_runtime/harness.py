@@ -662,11 +662,19 @@ def _check_reminder(job):
         elif call["name"] == "run_command" and call["args"]["argv"] in pending:
             pending.remove(call["args"]["argv"])
     if pending:
-        return (
+        reminder = (
             f"\nBefore answering, run each required argv on the final revision: {json.dumps(pending)}."
-            f" {left} calls remain. Follow the user's order. When the next step is a check,"
-            " run the supplied command directly."
+            f" {left} calls remain. Follow the user's order."
         )
+        # Budget the first check, a source read, a patch and every final check.
+        if job["approved"]["name"] == "workspace_list" and left >= 3 + len(required):
+            return (
+                reminder + " If the check is next, call run_command with the supplied argv"
+                " before optional reads."
+                " For a requested repair on failure, save calls to read the source,"
+                " apply workspace_patch and rerun all checks. Command edits are discarded."
+            )
+        return reminder + " When the next step is a check, run the supplied command directly."
     return (
         f"\n{left} calls remain. Use the observed check results to decide what comes next in the user's instructions."
         " Do not rerun the same checks unless the workspace changes or the user asks."
