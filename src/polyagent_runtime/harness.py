@@ -614,6 +614,17 @@ class SessionModel(BaseChatModel):
             reply = self._request(wire, tools=self._definitions, tool_choice="none")
         if reply.call is not None:
             raise GatewayError("unexpected_tool_call")
+        # With no slots left, some models serialize a new call as text.
+        # Keep verbatim quotations, including strings escaped inside receipts.
+        value = reply.text.strip()
+        if self._edited_after_command and value.startswith("<tool_call>"):
+            escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+            if not any(
+                value in m["content"] or escaped in m["content"]
+                for m in wire
+                if m["role"] in ("user", "tool")
+            ):
+                raise GatewayError("incomplete_response")
         return AIMessage(content=reply.text)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
