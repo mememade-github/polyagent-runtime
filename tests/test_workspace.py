@@ -341,8 +341,17 @@ def test_approved_edit_test_repair_and_retest(db):
                     approval["call"]["workspace_sha256"]
                     == client.get(url + "/workspace").json()["digest"]
                 )
+                if i == 4:
+                    assert fake.requests[-1]["messages"][-1]["role"] == "tool"
                 if i == 5:
                     assert "AssertionError" in fake.requests[-1]["messages"][-1]["content"]
+                if i == 6:
+                    retry = fake.requests[-1]
+                    assert "origin" not in approval and retry["tool_choice"] == "auto"
+                    receipt, hint = retry["messages"][-2:]
+                    assert receipt["role"] == "tool" and "published" in receipt["content"]
+                    assert hint["role"] == "user" and "old revision" in hint["content"]
+                    assert "AssertionError" not in hint["content"]
                 decision = client.post(
                     "/approvals/" + approval["id"] + "/decision",
                     json={"digest": approval["digest"], "approve": True},

@@ -294,6 +294,7 @@ class SessionModel(BaseChatModel):
     _more: bool = PrivateAttr(default=False)
     _planning: bool = PrivateAttr(default=False)
     _required_command: bool = PrivateAttr(default=False)
+    _edited_after_command: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
     _can_read_before_repair: bool = PrivateAttr(default=False)
     _patch_fits: bool = PrivateAttr(default=True)
@@ -572,6 +573,13 @@ class SessionModel(BaseChatModel):
                 " without adding prose, quotes or Markdown. Preserve any punctuation in the actual value.",
             )
         if self._more:
+            if self._edited_after_command:
+                self._remind(
+                    wire,
+                    "The patch changed the workspace. Earlier command results cover the old revision."
+                    " If the user requested a retest next, propose run_command now with the"
+                    " original test argv. Wait for its result before answering.",
+                )
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (
                     " In a test, repair and retest sequence, report the final outcome only"
@@ -839,6 +847,11 @@ def invoke(
         job.get("planning") or job.get("task") or job.get("procedure") or model._repair_path
     )
     if ordinary_workspace and not job.get("check_commands"):
+        model._edited_after_command = bool(
+            approved
+            and approved["name"] == "workspace_patch"
+            and any(c["name"] == "run_command" for c, _ in job.get("previous", ()))
+        )
         instructions += (
             " The default Python guest has the standard library. Do not assume pytest is installed."
             " For unspecified tests, list paths first and run the project's test script directly."
