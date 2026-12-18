@@ -294,6 +294,7 @@ class SessionModel(BaseChatModel):
     _more: bool = PrivateAttr(default=False)
     _planning: bool = PrivateAttr(default=False)
     _required_command: bool = PrivateAttr(default=False)
+    _optional_checks: bool = PrivateAttr(default=False)
     _edited_after_command: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
     _can_read_before_repair: bool = PrivateAttr(default=False)
@@ -479,6 +480,19 @@ class SessionModel(BaseChatModel):
                 " For any outstanding browser request, use workspace_browser in the user's"
                 " specified order. If only a listing was requested, answer directly.",
             )
+        elif (
+            self._optional_checks
+            and self._more
+            and not self._previous
+            and call["args"] == {"query": "", "offset": 0}
+            and any(m["path"].endswith(".py") for m in listing.get("matches", []))
+        ):
+            self._remind(
+                wire,
+                "The last operation only listed files. If the user requested tests next,"
+                " run the test script now with run_command. Otherwise follow the user's"
+                " next instruction, or answer if finished.",
+            )
 
     def _answer(self, messages) -> AIMessage:
         call, result = self._read, messages[-1]
@@ -573,6 +587,16 @@ class SessionModel(BaseChatModel):
                 " without adding prose, quotes or Markdown. Preserve any punctuation in the actual value.",
             )
         if self._more:
+            if (
+                self._optional_checks
+                and command.get("status") == "exited"
+                and type(command.get("code")) is int
+                and command["code"] != 0
+            ):
+                reminder = "The command failed."
+                if self._can_read_before_repair:
+                    reminder += " For a requested repair, read the implementation before editing."
+                self._remind(wire, reminder + " Reserve a call for any requested retest.")
             if self._edited_after_command:
                 self._remind(
                     wire,
@@ -858,6 +882,10 @@ def invoke(
         job.get("planning") or job.get("task") or job.get("procedure") or model._repair_path
     )
     if ordinary_workspace and not job.get("check_commands"):
+        model._optional_checks = True
+        model._can_read_before_repair = _calls_left(job) >= 3 and not any(
+            c["name"] == "workspace_read" for c, _ in job.get("previous", ())
+        )
         model._edited_after_command = bool(
             approved
             and approved["name"] == "workspace_patch"

@@ -386,7 +386,13 @@ def test_approved_edit_test_repair_and_retest(db):
                 if i == 4:
                     assert fake.requests[-1]["messages"][-1]["role"] == "tool"
                 if i == 5:
-                    assert "AssertionError" in fake.requests[-1]["messages"][-1]["content"]
+                    receipt, hint = fake.requests[-1]["messages"][-2:]
+                    assert receipt["role"] == "tool" and "AssertionError" in receipt["content"]
+                    assert hint["role"] == "user" and "retest" in hint["content"]
+                    assert (
+                        "AssertionError" not in hint["content"]
+                        and "read the" not in hint["content"]
+                    )
                 if i == 6:
                     retry = fake.requests[-1]
                     assert "origin" not in approval and retry["tool_choice"] == "auto"
