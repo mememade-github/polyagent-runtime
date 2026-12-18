@@ -295,7 +295,7 @@ class SessionModel(BaseChatModel):
     _planning: bool = PrivateAttr(default=False)
     _required_command: bool = PrivateAttr(default=False)
     _optional_checks: bool = PrivateAttr(default=False)
-    _edited_after_command: bool = PrivateAttr(default=False)
+    _after_command: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
     _can_read_before_repair: bool = PrivateAttr(default=False)
     _patch_fits: bool = PrivateAttr(default=True)
@@ -597,7 +597,7 @@ class SessionModel(BaseChatModel):
                 if self._can_read_before_repair:
                     reminder += " For a requested repair, read the implementation before editing."
                 self._remind(wire, reminder + " Reserve a call for any requested retest.")
-            if self._edited_after_command:
+            if self._after_command and call["name"] == "workspace_patch":
                 self._remind(
                     wire,
                     "The patch changed the workspace. Earlier command results cover the old revision."
@@ -641,7 +641,11 @@ class SessionModel(BaseChatModel):
         # With no slots left, some models serialize a new call as text.
         # Keep verbatim quotations, including strings escaped inside receipts.
         value = reply.text.strip()
-        if self._edited_after_command and value.startswith("<tool_call>"):
+        if (
+            self._after_command
+            and call["name"] in ("workspace_read", "workspace_patch")
+            and value.startswith("<tool_call>")
+        ):
             escaped = json.dumps(value, ensure_ascii=False)[1:-1]
             if not any(
                 value in m["content"] or escaped in m["content"]
@@ -888,11 +892,7 @@ def invoke(
         model._can_read_before_repair = _calls_left(job) >= 3 and not any(
             c["name"] == "workspace_read" for c, _ in job.get("previous", ())
         )
-        model._edited_after_command = bool(
-            approved
-            and approved["name"] == "workspace_patch"
-            and any(c["name"] == "run_command" for c, _ in job.get("previous", ()))
-        )
+        model._after_command = any(c["name"] == "run_command" for c, _ in job.get("previous", ()))
         instructions += (
             " The default Python guest has the standard library. Do not assume pytest is installed."
             " For unspecified tests, list paths first and run the project's test script directly."
