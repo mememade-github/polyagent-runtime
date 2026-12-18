@@ -7106,6 +7106,9 @@ class Store:
                         k: v
                         for k, v in command.items()
                         if k not in ("stdout", "stderr", "ack", "unconfirmed_cell")
+                        # Keep the warning. False describes the private capture,
+                        # not whether the program produced any text.
+                        and not (k == "stdout_truncated" and v is False)
                     },
                 }
                 if command.get("cells"):

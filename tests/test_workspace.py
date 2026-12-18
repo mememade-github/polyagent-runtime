@@ -2058,6 +2058,31 @@ def test_memory_control_requires_only_a_bounded_limit():
     assert Control(**base, action="memory", memory_mib=800).message()["memory_mib"] == 800
 
 
+@pytest.mark.parametrize("length", [0, 12, 9000])
+def test_terminal_keeps_the_capture_private_and_warns_only_on_truncation(db, length):
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, _ = db
+    run, generation = setup_run(db)
+    operation = proposal(
+        "open_terminal",
+        {"argv": ["python", "-c", f"print('x'*{length}, end='')"], "rows": 24, "columns": 80},
+    )
+    job = grant(db, run, generation, operation)
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    result = store.execute_workspace(run, job["generation"], job["approved"], executor)
+    receipt = next(e for e in store.events(owner, run) if e["kind"] == "tool.completed")
+    assert receipt["data"]["result"] == result
+    assert result["command"]["stdout"] == "x" * min(length, 8192)
+    assert result["command"]["stdout_truncated"] is (length > 8192)
+    shown = json.loads(result["content"])["command"]
+    assert "stdout" not in shown and shown["status"] == "exited" and shown["code"] == 0
+    if length > 8192:
+        assert shown["stdout_truncated"] is True
+    else:
+        assert "stdout_truncated" not in shown
+
+
 def test_live_cpu_quota_on_same_terminal(db):
     import time
     from concurrent.futures import ThreadPoolExecutor
