@@ -295,6 +295,7 @@ class SessionModel(BaseChatModel):
     _planning: bool = PrivateAttr(default=False)
     _required_command: bool = PrivateAttr(default=False)
     _optional_checks: bool = PrivateAttr(default=False)
+    _patched_after_failure: bool = PrivateAttr(default=False)
     _after_command: bool = PrivateAttr(default=False)
     _initial_check_failed: bool = PrivateAttr(default=False)
     _can_read_before_repair: bool = PrivateAttr(default=False)
@@ -355,6 +356,14 @@ class SessionModel(BaseChatModel):
                 " If the user requested further work, propose the next requested operation"
                 " now instead of describing it. For diagnosis alone, give the diagnosis."
                 " Do not change anything without a request.",
+            )
+        elif self._patched_after_failure:
+            return self._remind(
+                wire,
+                "No command has run on the edited revision. There is no pending approval."
+                " If asked to stop at the edit, report only the change. Omit unverified line numbers."
+                " If asked to rerun the test, use run_command now with the same argv."
+                " Do not describe a future call or claim an unobserved result.",
             )
         return False
 
@@ -603,14 +612,18 @@ class SessionModel(BaseChatModel):
             ):
                 reminder = "The command failed."
                 if self._can_read_before_repair:
-                    reminder += " For a requested repair, read the implementation before editing."
+                    reminder += (
+                        " For a requested repair, call workspace_read on the implementation"
+                        " before editing. A text reply ends the run without requesting approval."
+                    )
                 self._remind(wire, reminder + " Reserve a call for any requested retest.")
             if self._after_command and call["name"] == "workspace_patch":
                 self._remind(
                     wire,
                     "The patch changed the workspace. Earlier command results cover the old revision."
-                    " If the user requested a retest next, propose run_command now with the"
-                    " original test argv. Wait for its result before answering.",
+                    " If asked to stop after editing, report the change now without another call."
+                    " If a retest is requested next, call run_command with the original test argv."
+                    " A text reply ends the run without requesting approval or running a test.",
                 )
             if self._initial_check_failed and wire[0]["role"] == "system":
                 wire[0]["content"] += (
@@ -908,6 +921,16 @@ def invoke(
             c["name"] == "workspace_read" for c, _ in job.get("previous", ())
         )
         model._after_command = any(c["name"] == "run_command" for c, _ in job.get("previous", ()))
+        if approved and approved["name"] == "workspace_patch" and model._more:
+            for previous, content in reversed(job.get("previous", ())):
+                if previous["name"] == "run_command":
+                    command = json.loads(content).get("command", {})
+                    model._patched_after_failure = (
+                        command.get("status") == "exited"
+                        and type(command.get("code")) is int
+                        and command["code"] != 0
+                    )
+                    break
         instructions += (
             " The default Python guest has the standard library. Do not assume pytest is installed."
             " For unspecified tests, list paths first and run the project's test script directly."

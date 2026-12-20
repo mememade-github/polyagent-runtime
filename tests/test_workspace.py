@@ -452,7 +452,8 @@ def test_final_signal_diagnosis_preserves_the_observation(status, code, tool):
         )
 
 
-def test_approved_edit_test_repair_and_retest(db):
+@pytest.mark.parametrize("case", ["direct", "reconsider", "stop"])
+def test_approved_edit_test_repair_and_retest(db, case):
     if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
         pytest.skip("Set RUNTIME_TEST_KVM_IMAGE and RUNTIME_TEST_KVM_GID on a trusted host")
     store, owner, sid = db
@@ -472,7 +473,14 @@ def test_approved_edit_test_repair_and_retest(db):
         ("workspace_patch", {"changes": [change("replace", "maths.py", "a-b", "a+b")]}),
         ("run_command", COMMAND),
     ]
+    limit = len(plan)
+    prompt = "fix and test"
+    if case == "stop":
+        plan.pop()
+        prompt = "Stop after fixing the failed test. Do not run it again."
     replies = [scripted(name, args) for name, args in plan] + [text("Fixed")]
+    if case != "direct":
+        replies.insert(5, text("First text answer"))
     with FakeInference(KEY, replies=replies) as fake:
         gateway = Gateway(fake.url, "local-agent", KEY)
         app = create_app(store, [agent], gateway, mode="agent", embedded_worker=False)
@@ -487,7 +495,7 @@ def test_approved_edit_test_repair_and_retest(db):
             response = client.post(
                 url + "/runs",
                 headers={"Idempotency-Key": "repair"},
-                json={"prompt": "fix and test", "workspace": True, "max_tool_calls": len(plan)},
+                json={"prompt": prompt, "workspace": True, "max_tool_calls": limit},
             )
             run = response.json()["id"]
 
@@ -503,7 +511,7 @@ def test_approved_edit_test_repair_and_retest(db):
                 assert approval["step"] == i
                 assert approval["call"]["name"] == name and approval["call"]["args"] == args
                 assert approval["call"]["image"] == executor.image
-                assert len(fake.requests) == i
+                assert len(fake.requests) == i + int(i == 6 and case == "reconsider")
                 assert (
                     approval["call"]["workspace_sha256"]
                     == client.get(url + "/workspace").json()["digest"]
@@ -521,7 +529,7 @@ def test_approved_edit_test_repair_and_retest(db):
                 if i == 6:
                     retry = fake.requests[-1]
                     assert "origin" not in approval and retry["tool_choice"] == "auto"
-                    receipt, hint = retry["messages"][-2:]
+                    receipt, hint = fake.requests[5]["messages"][-2:]
                     assert receipt["role"] == "tool" and "published" in receipt["content"]
                     assert hint["role"] == "user" and "old revision" in hint["content"]
                     assert "AssertionError" not in hint["content"]
@@ -541,7 +549,13 @@ def test_approved_edit_test_repair_and_retest(db):
                 **SEED,
                 "maths.py": "def add(a,b): return a+b\n",
             }
-    assert fake.requests[-1]["tool_choice"] == "none"
+    assert len(fake.requests) == len(plan) + 1 + int(case != "direct")
+    if case != "direct":
+        review = fake.requests[6]
+        assert review["tool_choice"] == "auto"
+        assert review["messages"][:-1] == fake.requests[5]["messages"]
+        assert "First text answer" not in str(review["messages"])
+    assert fake.requests[-1]["tool_choice"] == ("auto" if case == "stop" else "none")
     for request in fake.requests:
         assert not request["parallel_tool_calls"] and all(
             t["function"]["strict"] for t in request["tools"]
@@ -550,12 +564,13 @@ def test_approved_edit_test_repair_and_retest(db):
     receipts = [e["data"]["result"] for e in events if e["kind"] == "tool.completed"]
     assert receipts[0]["matches"][0]["line"] == 5 and receipts[1]["text"] == TEST
     commands = [r["command"] for r in receipts if "command" in r]
-    assert [c["code"] for c in commands] == [1, 0]
-    assert "Ran 2 tests" in commands[1]["stderr"]
+    assert [c["code"] for c in commands] == ([1] if case == "stop" else [1, 0])
+    if case != "stop":
+        assert "Ran 2 tests" in commands[1]["stderr"]
+        assert commands[0]["input_sha256"] != commands[1]["input_sha256"]
     assert [e["data"]["input_sha256"] for e in events if e["kind"] == "tool.started"] == [
         c["input_sha256"] for c in commands
     ]
-    assert commands[0]["input_sha256"] != commands[1]["input_sha256"]
 
 
 def test_cancel_after_preflight_prevents_dispatch(db):
