@@ -432,6 +432,7 @@ def create_app(
             "memory_changed": 409,
             "context_changed": 409,
             "unresolved_effect": 409,
+            "guest_cleanup_pending": 409,
             "time_limit": 410,
             "expired": 410,
         }.get(str(exc), 422)

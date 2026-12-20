@@ -1224,19 +1224,58 @@ def test_cancelled_guest_blocks_new_workspace_until_confirmed(db):
     assert store.cancel(owner, run)
     assert store.jobs(owner)["items"][0]["state"] == "stopping"
     checkpoint = store.branch_points(owner, run)[-1]
-    with pytest.raises(StorageError, match="guest_cleanup_pending"):
-        store.branch(owner, run, "recover", checkpoint, "cli")
-    other = Lost()
-    other.daemon_id = lambda: "different"
-    assert not store.reap_guest(other)
-    assert store.get_run(owner, run)["guest_allocated"]
-    with pytest.raises(StorageError, match="guest_cleanup_pending"):
-        store.enqueue(owner, sid, "later", "test", "agent", workspace=True)
-    assert store.reap_guest(Lost())
-    state = store.get_run(owner, run)
-    assert not state["guest_allocated"] and state["status"] == "cancelled"
-    assert store.branch(owner, run, "recover", checkpoint, "cli")["checkpoint"] == checkpoint
-    assert store.enqueue(owner, sid, "later", "test", "agent", workspace=True)
+    caller = Principal(tenant=owner[0], user=owner[1], id="cli", token=token_urlsafe())
+    app = create_app(store, [caller], object(), mode="agent", embedded_worker=False)
+    headers = {"Authorization": "Bearer " + caller.token.get_secret_value()}
+    with TestClient(app, headers=headers) as api:
+
+        def branch():
+            return api.post(
+                f"/runs/{run}/branches", headers={"Idempotency-Key": "recover"}, json=checkpoint
+            )
+
+        def enqueue():
+            return api.post(
+                f"/sessions/{sid}/runs",
+                headers={"Idempotency-Key": "later"},
+                json={"prompt": "test", "workspace": True},
+            )
+
+        blocked = branch()
+        assert blocked.status_code == 409 and blocked.json() == {"detail": "guest_cleanup_pending"}
+        other = Lost()
+        other.daemon_id = lambda: "different"
+        assert not store.reap_guest(other)
+        assert store.get_run(owner, run)["guest_allocated"]
+        blocked = enqueue()
+        assert blocked.status_code == 409 and blocked.json() == {"detail": "guest_cleanup_pending"}
+        assert (
+            api.post(
+                f"/runs/{run}/branches",
+                headers={"Idempotency-Key": "bad-branch"},
+                json={**checkpoint, "cursor": 0},
+            ).status_code
+            == 422
+        )
+        assert (
+            api.post(
+                f"/sessions/{sid}/runs",
+                headers={"Idempotency-Key": "bad-run"},
+                json={
+                    "prompt": "test",
+                    "workspace": False,
+                    "required_checks": [{"argv": ["python"], "expected_stdout": "ok"}],
+                },
+            ).status_code
+            == 422
+        )
+        assert store.reap_guest(Lost())
+        state = store.get_run(owner, run)
+        assert not state["guest_allocated"] and state["status"] == "cancelled"
+        forked = branch()
+        assert forked.status_code == 201 and forked.json()["checkpoint"] == checkpoint
+        admitted = enqueue()
+        assert admitted.status_code == 202 and admitted.json()["id"]
 
 
 def test_claim_rechecks_guest_after_lock_with_a_fresh_snapshot(db, monkeypatch):
