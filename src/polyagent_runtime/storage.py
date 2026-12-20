@@ -2057,6 +2057,110 @@ class Store:
         changes = ws.compare(before.pop("files"), after.pop("files"))
         return {"base": before, "target": after, "changes": changes}
 
+    def session_runs(
+        self,
+        owner: Owner,
+        session_id: str,
+        *,
+        active_only: bool = False,
+        before: int | None = None,
+        limit: int = 20,
+    ) -> dict:
+        """List runs in one session from newest to oldest without exposing payloads."""
+        _require(type(active_only) is bool)
+        _require(before is None or type(before) is int and 0 < before < 2**63)
+        _require(type(limit) is int and 1 <= limit <= 100)
+        with self._transaction("api", owner, snapshot=True) as db:
+            _require(
+                db.execute("SELECT 1 FROM sessions WHERE id=%s", (session_id,)).fetchone(),
+                "not_found",
+            )
+            rows = db.execute(
+                """SELECT r.*, q.seq, q.data AS request,
+                          d.event_id AS receipt_event_id, d.received_at AS receipt_received_at
+                   FROM runs r
+                   JOIN events q ON q.run_id=r.id AND q.kind='run.queued'
+                   LEFT JOIN delivery_receipts d ON d.run_id=r.id
+                   WHERE r.session_id=%s
+                     AND (NOT %s OR r.status IN ('queued','running','awaiting_approval'))
+                     AND (%s::bigint IS NULL OR q.seq<%s)
+                   ORDER BY q.seq DESC LIMIT %s""",
+                (session_id, active_only, before, before, limit + 1),
+            ).fetchall()
+            items = []
+            for run in rows[:limit]:
+                status = run["status"]
+                if status in ("queued", "running", "awaiting_approval") and (
+                    pause := _pause(db, run)
+                ):
+                    status = "paused" if pause["confirmed_at"] else "pausing"
+                approval = _approval(db, run) if run["status"] == "awaiting_approval" else None
+                pending_approval = None
+                if approval:
+                    if run["mcp_poll_at"]:
+                        outstanding = _outstanding(db, run["id"])
+                        interaction = _interaction(db, run, outstanding)
+                        if status == "awaiting_approval":
+                            status = (
+                                "awaiting_mcp_release"
+                                if "sample" in interaction
+                                else "awaiting_mcp_review"
+                                if "answer" in interaction
+                                else "awaiting_mcp_input"
+                            )
+                    elif approval["effect"] == "input":
+                        if status == "awaiting_approval":
+                            status = "awaiting_input"
+                    else:
+                        pending_approval = {
+                            "id": approval["id"],
+                            "digest": approval["digest"],
+                            "step": approval["step"],
+                            "tool": approval["call"]["name"],
+                            "version": approval["call"].get("version"),
+                            "expires_at": approval["expires_at"],
+                            **({"origin": approval["origin"]} if "origin" in approval else {}),
+                        }
+                recipient = run["request"].get("recipient")
+                receipt = (
+                    {
+                        "event_id": run["receipt_event_id"],
+                        "received_at": run["receipt_received_at"].isoformat(),
+                    }
+                    if run["receipt_event_id"] is not None
+                    else None
+                )
+                items.append(
+                    {
+                        "id": run["id"],
+                        "session_id": run["session_id"],
+                        "seq": run["seq"],
+                        "status": status,
+                        "mode": run["mode"],
+                        "created_at": run["created_at"].isoformat(),
+                        "workspace_revision": run["request"].get("input_revision"),
+                        "delivery": {"recipient": recipient, "receipt": receipt}
+                        if recipient
+                        else None,
+                        "pending_approval": pending_approval,
+                    }
+                )
+            workspace_snap = _snapshot(db, session_id, body=True) if self.workspace_image else None
+            has_workspace = bool(workspace_snap and workspace_snap["version"])
+            _require(
+                access.permitted(
+                    db,
+                    sessions=[session_id],
+                    content=[items, workspace_snap if has_workspace else None],
+                    workspace=has_workspace,
+                ),
+                "policy_access",
+            )
+            return {
+                "items": items,
+                "next": items[-1]["seq"] if len(rows) > limit else None,
+            }
+
     def put_workspace(self, owner, session_id, tree, version, source: GitSource | None = None):
         _require(self.workspace_image, "workspace_disabled")
         _require(type(version) is int and 0 <= version < 2**63 - 1)
@@ -2066,17 +2170,31 @@ class Store:
                 "SELECT id FROM sessions WHERE id=%s FOR UPDATE", (session_id,)
             ).fetchone()
             _require(row, "not_found")
-            _check_session(db, session_id)
-            _require(_snapshot(db, session_id, body=False)["version"] == version, "conflict")
+            prior = _snapshot(db, session_id, body=True)
             _, rules = authorization.current(db)
             if rules:
                 labels, sources = authorization.provenance(db, rules, session_id)
                 if actor := access.active.get():
                     labels.add(rules.subject(actor.owner, actor.actor).initial)
+                proposed = {"files": tree, "version": version + 1, "digest": _digest(tree)}
+                if source is not None:
+                    proposed["git_source"] = source.model_dump()
+                extra = labels | {rules.workspace} | rules.classify([prior, proposed])
+                _require(
+                    access.permitted(
+                        db,
+                        extra=extra,
+                        workspace=True,
+                    ),
+                    "policy_access",
+                )
+            _check_session(db, session_id)
+            _require(prior["version"] == version, "conflict")
+            if rules:
                 authorization.remember(
                     db,
                     session_id,
-                    labels | {rules.workspace} | rules.classify(tree),
+                    extra,
                     sources | {"@workspace"},
                 )
             return _publish(db, owner, session_id, tree, version, source)
@@ -3259,9 +3377,9 @@ class Store:
                         "SELECT session_id FROM runs WHERE id=%s", (prior["run_id"],)
                     ).fetchone()
                     authorization.inherit(db, source["session_id"], session_id)
-                files = _snapshot(db, session_id)["files"] if workspace else {}
+                revision = _snapshot(db, session_id) if workspace else {}
                 subject, labels, origins, permissions = authorization.context(
-                    db, rules, run, recipient, [request, files]
+                    db, rules, run, recipient, [request, revision]
                 )
                 _require(permissions and authorization.matches(subject, request), "policy_access")
                 if mcp:

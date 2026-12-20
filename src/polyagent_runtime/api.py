@@ -597,6 +597,22 @@ def create_app(
             p.id for p in credentials.values() if p.owner == caller.owner and p.approve
         )
 
+    @app.get("/sessions/{session_id}/runs")
+    def list_session_runs(
+        session_id: UUID,
+        caller: Caller,
+        active_only: bool = False,
+        before: int | None = None,
+        limit: int = 20,
+    ):
+        return store.session_runs(
+            caller.owner,
+            str(session_id),
+            active_only=active_only,
+            before=before,
+            limit=limit,
+        )
+
     @app.post("/sessions/{session_id}/runs", status_code=202)
     def start(
         session_id: UUID,
