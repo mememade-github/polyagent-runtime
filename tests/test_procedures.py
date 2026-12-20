@@ -204,7 +204,11 @@ def test_withdrawn_evidence_after_grant(libraries, baseline):  # noqa: F811
         assert Worker(Store(db.dsn), worker.gateway, "agent").once()
         assert not any(e["kind"] == "tool.completed" for e in db.events(OWNER, run))
         assert db.get_run(OWNER, run)["error"] == "memory_changed" and len(fake.requests) == before
+        replay = start(c, key, "service", "question")
+        assert replay.status_code == 202 and replay.json()["id"] == run
+        assert start(c, key, "service", "different").status_code == 409
         assert start(c, key, "again", "question").status_code == 409
+        assert not worker.once() and len(fake.requests) == before
 
 
 def test_changed_order_cannot_qualify(libraries):  # noqa: F811

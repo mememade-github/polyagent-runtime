@@ -2912,6 +2912,10 @@ class Store:
                 replay()
                 return existing["id"]
             _require(not opening or created, "conflict")
+            if procedure is not None:
+                _procedure_sources(
+                    db, owner, procedure["outcomes"], request.get("required_reads", [])
+                )
             if mcp:
                 version, rules = authorization.current(db)
                 _require(rules and mcp in rules.mcp and rules.mcp[mcp].entries, "policy_tool")

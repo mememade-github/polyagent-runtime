@@ -289,7 +289,6 @@ def start(store, caller, key, spec, idempotency):
         outcomes = [source["outcome"]]
         if not spec.trial:
             outcomes.append(review["trial"]["evidence"]["outcome"])
-        _procedure_sources(db, caller.owner, outcomes, body["reads"])
         files = None
         if body["image"]:
             _require(store.workspace_image == body["image"], "conflict")
