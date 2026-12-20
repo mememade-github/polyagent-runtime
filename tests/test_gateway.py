@@ -1,3 +1,4 @@
+import hashlib
 import json
 import traceback
 
@@ -139,6 +140,7 @@ def test_requests_and_split_stream(caplog):
         7,
         "stop",
         gateway.TokenDetail(),
+        None,
     )
     assert paths == [
         ("GET", URL + "/models"),
@@ -244,6 +246,7 @@ def test_litellm_stripped_report_requires_one_matching_final_usage_chunk():
         37,
         "stop",
         gateway.TokenDetail(36, 1),
+        hashlib.sha256(b"chatcmpl-1").hexdigest(),
     )
     for stream in (
         text + stripped + stop + usage,
@@ -539,6 +542,7 @@ def test_tool_stream_variants():
         None,
         "tool_calls",
         gateway.TokenDetail(),
+        None,
     )
     assert complete(tool_call(ARGS, finish="stop"), **tools) == (
         "",
@@ -546,6 +550,7 @@ def test_tool_stream_variants():
         None,
         "stop",
         gateway.TokenDetail(),
+        None,
     )
     # Content next to a call may be null or empty. Text beside a call is returned, not replayed.
     for content in (None, ""):
@@ -628,7 +633,14 @@ def litellm_tool_stream(later):
 def test_litellm_repeats_the_call_type_on_every_chunk():
     tools = {"tools": [TOOL], "tool_choice": "auto"}
     stream = litellm_tool_stream({"type": "function"})
-    assert complete(stream, **tools) == ("", CALL, 35, "tool_calls", gateway.TokenDetail(30, 5))
+    assert complete(stream, **tools) == (
+        "",
+        CALL,
+        35,
+        "tool_calls",
+        gateway.TokenDetail(30, 5),
+        hashlib.sha256(b"chatcmpl-1").hexdigest(),
+    )
     # Only the same type may repeat. A changed type or a repeated id is not one call.
     for later in ({"type": "custom"}, {"type": "function", "id": "call-1"}):
         with pytest.raises(GatewayError, match="invalid_tool_call"):
@@ -1421,3 +1433,137 @@ def test_cli_cache_partition_rejects_unpaired_malformed_and_unsafe_config(monkey
         expected="invalid_api_key",
         forbidden=(str(valid_key), key_hex, "non-ascii"),
     )
+
+
+def test_chat_response_id_sha256_validation_truncation_and_nullability():
+    def with_id(rid, body):
+        frames = [json.loads(line[6:]) for line in body.split("\n\n") if line.startswith("data: {")]
+        return sse(*[{**f, "id": rid} for f in frames], done=body.endswith(DONE))
+
+    valid_id = "chatcmpl-node-28619"
+    expected_sha = hashlib.sha256(valid_id.encode("ascii")).hexdigest()
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    maxed = {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}
+
+    # Complete text and tool streams hash the stream response ID, never the tool call ID.
+    reply = complete(with_id(valid_id, TEXT + STOP + event(choices=[], usage=usage) + DONE))
+    assert reply.response_id_sha256 == expected_sha and reply.usage_total == 15
+    call_reply = complete(
+        with_id(valid_id, tool_call(ARGS, call_id="call-tool-99", usage=usage)),
+        tools=[TOOL],
+        tool_choice="auto",
+    )
+    assert call_reply.response_id_sha256 == expected_sha
+    assert call_reply.response_id_sha256 != hashlib.sha256(b"call-tool-99").hexdigest()
+
+    # Live partial streaming preserves the digest on complete and clean length-truncated streams.
+    dep = "a" * 64
+    route_headers = {
+        **HEADERS,
+        "x-litellm-model-id": dep,
+        "x-litellm-model-api-base": URL,
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-attempted-fallbacks": "0",
+    }
+    for stream, expect_error in [
+        (with_id(valid_id, TEXT + STOP + event(choices=[], usage=usage) + DONE), False),
+        (
+            with_id(
+                valid_id,
+                TEXT
+                + event(choices=[choice({}, "length")])
+                + event(choices=[], usage=usage)
+                + DONE,
+            ),
+            True,
+        ),
+        (with_id(valid_id, TEXT + STOP + event(choices=[], usage=maxed) + DONE), True),
+    ]:
+        endpoint = client(lambda r, s=stream: httpx.Response(200, headers=route_headers, content=s))
+        chunks_seen = []
+        if expect_error:
+            with pytest.raises(GatewayError, match="truncated") as caught:
+                endpoint.complete(
+                    MESSAGES, max_tokens=8, deployment=dep, upstream=URL, on_text=chunks_seen.append
+                )
+            assert caught.value.response_id_sha256 == expected_sha
+            assert caught.value.usage in (15, 18)
+        else:
+            done = endpoint.complete(
+                MESSAGES, max_tokens=8, deployment=dep, upstream=URL, on_text=chunks_seen.append
+            )
+            assert done.response_id_sha256 == expected_sha and chunks_seen == ["Hello"]
+
+    # Clean length truncation without on_text (finish_reason=length or completion_tokens>=max_tokens)
+    # preserves the digest, including when usage is absent; cut streams without [DONE] stay null.
+    for stream, expected_usage in [
+        (
+            with_id(
+                valid_id,
+                TEXT
+                + event(choices=[choice({}, "length")])
+                + event(choices=[], usage=usage)
+                + DONE,
+            ),
+            15,
+        ),
+        (with_id(valid_id, TEXT + event(choices=[choice({}, "length")]) + DONE), None),
+        (with_id(valid_id, TEXT + STOP + event(choices=[], usage=maxed) + DONE), 18),
+    ]:
+        with pytest.raises(GatewayError, match="truncated") as caught:
+            complete(stream)
+        assert caught.value.response_id_sha256 == expected_sha
+        assert caught.value.usage == expected_usage
+
+    for partial_stream in [
+        with_id(valid_id, TEXT + STOP + event(choices=[], usage=usage)),
+        with_id(
+            valid_id,
+            TEXT + event(choices=[choice({}, "length")]) + event(choices=[], usage=usage),
+        ),
+    ]:
+        with pytest.raises(GatewayError) as caught:
+            complete(partial_stream)
+        assert caught.value.usage == 15 and caught.value.response_id_sha256 is None
+
+    # Non-approved, secret-shaped, oversized, or whitespace IDs do not alter the user reply
+    # and yield a null digest.
+    for unusable in (
+        "",
+        "chatcmpl-",
+        "chatcmpl--1",
+        "call-1",
+        "msg_01",
+        "12345",
+        "arbitrary-raw-payload",
+        "chatcmpl-has space",
+        "chatcmpl-dot.value",
+        "chatcmpl-nonascii-\u00e9",
+        "chatcmpl-" + "a" * 120,
+        "chatcmpl-sk-" + "a" * 20,
+        "chatcmpl-ghp_" + "a" * 20,
+    ):
+        outcome = complete(with_id(unusable, TEXT + STOP + DONE))
+        assert outcome.text == "Hello" and outcome.response_id_sha256 is None
+
+    # Inconsistent chunk IDs (missing on one chunk, or changed across chunks) stay null.
+    missing_one = event(id=valid_id, choices=[choice({"content": "Hello"})]) + STOP + DONE
+    assert complete(missing_one).response_id_sha256 is None
+    changed = (
+        event(id=valid_id, choices=[choice({"content": "Hello"})])
+        + event(id="chatcmpl-node-28620", choices=[choice({}, "stop")])
+        + DONE
+    )
+    with pytest.raises(GatewayError, match="invalid_stream_id") as caught:
+        complete(changed)
+    assert caught.value.response_id_sha256 is None
+
+    # Deployment mismatch keeps usage metering while discarding attribution.
+    bad_headers = {**route_headers, "x-litellm-model-id": "b" * 64}
+    mismatch_stream = with_id(valid_id, TEXT + STOP + event(choices=[], usage=usage) + DONE)
+    mismatch_client = client(
+        lambda r: httpx.Response(200, headers=bad_headers, content=mismatch_stream)
+    )
+    with pytest.raises(GatewayError, match="deployment_mismatch") as caught:
+        mismatch_client.complete(MESSAGES, max_tokens=8, deployment=dep, upstream=URL)
+    assert caught.value.usage == 15 and caught.value.response_id_sha256 is None

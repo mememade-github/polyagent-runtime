@@ -1,11 +1,12 @@
 """Replay a synthetic billing month from worker, gateway and PostgreSQL records."""
 
+import hashlib
 import json
 from copy import deepcopy
 
 import psycopg
 import pytest
-from fake_inference import text, tool_call
+from fake_inference import chunk, sse, text, tool_call
 from test_authorization import (
     OWNER,
     instance,  # noqa: F401
@@ -222,3 +223,56 @@ def test_route_failure_with_usage(instance):  # noqa: F811
     broken = estimate(store, BASIS)
     assert "missing_ledger_rows" in broken["issues"] and broken["monthly_estimate"] is None
     assert [e["kind"] for e in broken["unmatched_events"]] == ["policy.model"]
+
+
+def test_operator_reconciliation_response_id_sha256_preserves_prices(instance):  # noqa: F811
+    store, fake, worker = instance
+    store.install_policy(rules(fake.url), 0)
+    raw_id = "chatcmpl-node-28619"
+    digest = hashlib.sha256(raw_id.encode("ascii")).hexdigest()
+    env = {"id": raw_id, "object": "chat.completion.chunk", "created": 1, "model": "p1"}
+
+    def attributed(content, *, finish="stop", done=True):
+        return sse(
+            {**env, **chunk({"role": "assistant", "content": content})},
+            {**env, **chunk(finish=finish)},
+            {**env, "choices": [], "usage": USAGE},
+            done=done,
+        )
+
+    # Reuse the same engine ID across two runs (restart reuse), include length truncation
+    # and a cut partial stream (null digest, usage still settled).
+    fake.replies[:] = [
+        attributed("first reply"),
+        attributed("reused after restart", finish="length"),
+        attributed("partial drop", finish="stop", done=False),
+    ]
+    r1, r2, r3 = [submit(store, "input", key=f"attr-{i}") for i in range(3)]
+    assert all(worker.once() for _ in range(3))
+    assert store.get_run(OWNER, r1)["status"] == "succeeded"
+    assert store.get_run(OWNER, r2)["error"] == "truncated"
+    assert store.get_run(OWNER, r3)["error"] == "incomplete_stream"
+    for rid in (r1, r2, r3):
+        view = store.get_run(OWNER, rid)
+        assert all("response_id_sha256" not in a for a in view["model_attempts"])
+        assert raw_id not in json.dumps(view, default=str)
+    with psycopg.connect(store.dsn) as db:
+        db.execute("SET LOCAL TIME ZONE 'UTC'")
+        db.execute(
+            """UPDATE polyagent.model_attempts SET started_at='2025-04-01 00:00:00+00',
+               dispatch_at=CASE run_id WHEN %s THEN timestamptz '2025-04-01 00:01:00+00'
+                   WHEN %s THEN timestamptz '2025-04-01 00:02:00+00'
+                   ELSE timestamptz '2025-04-01 00:03:00+00' END,
+               finished_at='2025-04-01 00:04:00+00'""",
+            (r1, r2),
+        )
+        db.execute("UPDATE polyagent.events SET created_at='2025-04-01 00:04:00+00'")
+    basis = deepcopy(BASIS)
+    basis["completed"] = [r1]
+    result = estimate(store, basis)
+    by_run = {a["run_id"]: a for a in result["attempts"]}
+    assert by_run[r1]["response_id_sha256"] == digest and by_run[r1]["deployment"] == DEPLOYMENT
+    assert by_run[r2]["response_id_sha256"] == digest and by_run[r2]["deployment"] == DEPLOYMENT
+    assert by_run[r3]["response_id_sha256"] is None and by_run[r3]["tokens"] == 130
+    assert raw_id not in json.dumps(result, default=str)
+    assert result["monthly_estimate"] == "7.00096" and result["issues"] == []

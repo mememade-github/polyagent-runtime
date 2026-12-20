@@ -7,6 +7,7 @@ import re
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from hashlib import sha256
 from ipaddress import ip_address
 from time import monotonic
 from typing import NamedTuple
@@ -45,10 +46,17 @@ def _detail(usage: dict) -> TokenDetail:
 class GatewayError(ValueError):
     """A stable failure code safe to record without the prompt or upstream error."""
 
-    def __init__(self, code: str, usage: int | None = None, detail: TokenDetail | None = None):
+    def __init__(
+        self,
+        code: str,
+        usage: int | None = None,
+        detail: TokenDetail | None = None,
+        response_id_sha256: str | None = None,
+    ):
         super().__init__(code)
         self.usage = usage
         self.detail = detail or TokenDetail()
+        self.response_id_sha256 = response_id_sha256
 
 
 class Overload(GatewayError):
@@ -61,6 +69,7 @@ class Completion(NamedTuple):
     usage_total: int | None
     finish_reason: str
     detail: TokenDetail = TokenDetail()
+    response_id_sha256: str | None = None
 
 
 _MAX_BYTES = 8 << 20
@@ -243,6 +252,7 @@ def _completion(body: str, *, tools: bool, max_tokens: int) -> Completion:
     except GatewayError as exc:
         exc.usage = seen.get("total")
         exc.detail = seen.get("detail", TokenDetail())
+        exc.response_id_sha256 = seen.get("response_id_sha256")
         raise
 
 
@@ -253,6 +263,7 @@ def _accumulate(
     stopped = reported = done = False
     usage = call = finish = rejected = None
     stream_id = None
+    missing_id = False
     events = _events(body) if isinstance(body, str) else body
     for payload in events:
         if done:
@@ -271,7 +282,9 @@ def _accumulate(
                 raise GatewayError("invalid_stream")
             chunk = _proxy_usage(chunk, events, stream_id)
             reported = True
-        if chunk.get("id") is not None:
+        if chunk.get("id") is None:
+            missing_id = True
+        else:
             if not isinstance(chunk["id"], str) or stream_id not in (None, chunk["id"]):
                 raise GatewayError("invalid_stream_id")
             stream_id = chunk["id"]
@@ -309,12 +322,16 @@ def _accumulate(
             seen["total"] = usage.get("total_tokens")
             seen["detail"] = _detail(usage)
 
+    response_id = None if missing_id else _response_id_sha256(stream_id)
     if rejected is not None:
+        if done and stopped and str(rejected) == "truncated":
+            seen["response_id_sha256"] = response_id
         raise rejected
     if not done or not stopped:
         raise GatewayError("incomplete_stream")
     # An engine can close a call cut at the token limit as a complete-looking object.
     if max_tokens is not None and usage and (usage.get("completion_tokens") or 0) >= max_tokens:
+        seen["response_id_sha256"] = response_id
         raise GatewayError("truncated")
     if call is not None:
         if call["id"] is None or call["name"] is None or call["type"] != "function":
@@ -325,7 +342,10 @@ def _accumulate(
     text = "".join(parts)
     if call is None and not text.strip():
         raise GatewayError("text_required")
-    return Completion(text, call, seen.get("total"), finish, seen.get("detail", TokenDetail()))
+    seen["response_id_sha256"] = response_id
+    return Completion(
+        text, call, seen.get("total"), finish, seen.get("detail", TokenDetail()), response_id
+    )
 
 
 def _live_events(blocks: Iterator[bytes], received: bytearray, parser=_events) -> Iterator:
@@ -458,10 +478,26 @@ def _message(message, tools: bool) -> bool:
 
 _CACHE_PARTITION_HEADER = "llm_provider-x-polyagent-cache-partition"
 _CACHE_PARTITION_APPLIED = "applied"
+_RESPONSE_ID = re.compile(r"chatcmpl-[A-Za-z0-9][A-Za-z0-9_-]{0,118}", re.ASCII)
+_SECRET_ID = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{20,}",
+    re.IGNORECASE,
+)
 
 
 def _hex64(value) -> bool:
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII) is not None
+
+
+def _response_id_sha256(value: str | None) -> str | None:
+    """Hash a bounded Chat Completions response identifier, or drop unusable values."""
+    if (
+        type(value) is not str
+        or _RESPONSE_ID.fullmatch(value) is None
+        or _SECRET_ID.search(value) is not None
+    ):
+        return None
+    return sha256(value.encode("ascii")).hexdigest()
 
 
 def _chat_upstream(value) -> str:
@@ -628,6 +664,7 @@ class Gateway:
             headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
         deadline = monotonic() + _DEADLINE_SECONDS
         result = bytearray()
+        seen = {}
         try:
             if body is None and self._transport is None:
                 return asyncio.run(self._metadata(path, headers))
@@ -683,7 +720,7 @@ class Gateway:
                             raise
                     if on_text and not mismatch:
                         return _accumulate(
-                            _live_events(blocks(), result), False, max_tokens, {}, on_text
+                            _live_events(blocks(), result), False, max_tokens, seen, on_text
                         )
                     for block in blocks():
                         result.extend(block)
@@ -701,9 +738,15 @@ class Gateway:
         except (httpx.HTTPError, httpx.InvalidURL, OSError, UnicodeError):
             code = "transport_error"
         if body is not None:
-            raise GatewayError(
-                code, *(native.received(result) if path == "messages" else _received_usage(result))
+            usage, detail = (
+                native.received(result) if path == "messages" else _received_usage(result)
             )
+            response_id = (
+                seen.get("response_id_sha256")
+                if path != "messages" and code == "truncated"
+                else None
+            )
+            raise GatewayError(code, usage, detail, response_id)
         raise GatewayError(code)
 
     def check(self, *, guard=nullcontext) -> dict | None:
@@ -931,5 +974,7 @@ class Gateway:
             or reply.call["name"] != required_name
             or not reply.call["id"].strip()
         ):
-            raise GatewayError("invalid_tool_call", reply.usage_total, reply.detail)
+            raise GatewayError(
+                "invalid_tool_call", reply.usage_total, reply.detail, reply.response_id_sha256
+            )
         return reply

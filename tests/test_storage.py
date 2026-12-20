@@ -1829,3 +1829,74 @@ def test_plan_pause_cannot_revive_replaced_inputs(store, owner):
     assert fixed.tasks(owner, plan)["inactive"] == "workspace_changed"
     with pytest.raises(StorageError, match="conflict"):
         fixed.control_plan(owner, plan, pause.model_copy(update={"action": "resume"}), "reviewer")
+
+
+def test_response_id_sha256_constraints_non_uniqueness_and_grants(store, owner):
+    digest = "a" * 64
+    sid = store.create_session(owner)
+    r1 = store.enqueue(owner, sid, "k1", "first", "local")
+    g1 = store.claim("w1", 60, "local")["generation"]
+    o1 = store.reserve(r1, g1)
+    store.dispatch(r1, g1, o1)
+    with pytest.raises(StorageError, match="invalid"):
+        store.settle(r1, g1, o1, 10, response_id_sha256="chatcmpl-raw-id")
+    with pytest.raises(StorageError, match="invalid"):
+        store.settle(r1, g1, o1, 10, response_id_sha256="A" * 64)
+    # PostgreSQL rejects unsettled or non-hex64 values even on direct worker SQL.
+    with (
+        store._transaction("worker", owner) as db,
+        pytest.raises(psycopg.errors.CheckViolation),
+    ):
+        db.execute(
+            "UPDATE model_attempts SET response_id_sha256=%s WHERE run_id=%s AND ordinal=%s",
+            (digest, r1, o1),
+        )
+    with (
+        store._transaction("worker", owner) as db,
+        pytest.raises(psycopg.errors.CheckViolation),
+    ):
+        db.execute(
+            """UPDATE model_attempts SET finished_at=clock_timestamp(), response_id_sha256=%s
+               WHERE run_id=%s AND ordinal=%s""",
+            ("chatcmpl-raw-id", r1, o1),
+        )
+    # Late settlement after cancellation preserves attribution; settle_once blocks a second update.
+    store.cancel(owner, r1)
+    store.settle(r1, g1, o1, 12, response_id_sha256=digest)
+    with pytest.raises(StorageError, match="conflict"):
+        store.settle(r1, g1, o1, 12, response_id_sha256="b" * 64)
+    with store._transaction("worker", owner) as db:
+        changed = db.execute(
+            "UPDATE model_attempts SET response_id_sha256=%s WHERE run_id=%s AND ordinal=%s",
+            ("b" * 64, r1, o1),
+        )
+        assert changed.rowcount == 0
+    # Engine restarts can reuse the same ID on another attempt (not unique).
+    r2 = store.enqueue(owner, sid, "k2", "second", "local")
+    g2 = store.claim("w2", 60, "local")["generation"]
+    o2 = store.reserve(r2, g2)
+    store.dispatch(r2, g2, o2)
+    store.settle(r2, g2, o2, 14, response_id_sha256=digest)
+    store.finish(r2, g2, "done", 14)
+    # Owner API view omits response_id_sha256; API and approver cannot write it.
+    for rid in (r1, r2):
+        assert all(
+            "response_id_sha256" not in a for a in store.get_run(owner, rid)["model_attempts"]
+        )
+    with (
+        store._transaction("api", owner) as db,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        db.execute("UPDATE model_attempts SET response_id_sha256=%s WHERE run_id=%s", (digest, r2))
+    with (
+        store._transaction("approver", owner) as db,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        db.execute("SELECT response_id_sha256 FROM model_attempts")
+    with psycopg.connect(store.dsn) as admin:
+        stored = admin.execute(
+            """SELECT run_id, response_id_sha256 FROM polyagent.model_attempts
+               WHERE run_id IN (%s,%s) ORDER BY started_at""",
+            (r1, r2),
+        ).fetchall()
+    assert stored == [(r1, digest), (r2, digest)]

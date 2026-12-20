@@ -237,7 +237,7 @@ def test_a_c_d_tool_request_and_rechunked_call(fake, litellm):
         {"id", "created", "model", "object", "choices"},
         {"id", "created", "model", "object", "choices", "usage"},
     ]
-    assert outcome == (
+    assert outcome[:5] == (
         "",
         {"id": "call-1", "name": "read_document", "arguments": ARGS},
         35,

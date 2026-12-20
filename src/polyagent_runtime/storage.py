@@ -37,7 +37,7 @@ from . import (
 )
 from . import workspace as ws
 from .executor import IMAGE, ExecutionError, Executor, payload
-from .gateway import GatewayError, TokenDetail, _endpoint, _internal
+from .gateway import GatewayError, TokenDetail, _endpoint, _hex64, _internal
 from .git_snapshot import GitSource, SnapshotError
 from .planning import OBSERVATIONS, Assignment, Draft, PlanControl, PlanRevision
 from .telemetry import tool_span
@@ -1927,7 +1927,7 @@ class Store:
                 if role != "approver":
                     db.execute("SELECT withdrawn FROM memory_decisions LIMIT 0")
                     db.execute(
-                        "SELECT history_ids,policy_seq,prompt_tokens,completion_tokens,cached_tokens,invalid_detail FROM model_attempts LIMIT 0"
+                        "SELECT history_ids,policy_seq,prompt_tokens,completion_tokens,cached_tokens,invalid_detail,response_id_sha256 FROM model_attempts LIMIT 0"
                     )
                 if role == "api":
                     db.execute("SELECT proposal FROM memory_changes LIMIT 0")
@@ -1966,6 +1966,7 @@ class Store:
                           AND to_regclass('polyagent.plan_members') IS NOT NULL
                           AND to_regclass('polyagent.submitted_request') IS NOT NULL
                           AND to_regclass('polyagent.assigned_label') IS NOT NULL
+                          AND to_regclass('polyagent.model_attempts_response_id') IS NOT NULL
                           AND (current_user<>'polyagent_api' OR
                             (has_table_privilege('procedures','INSERT') AND has_table_privilege('procedure_trials','INSERT')))
                           AND (current_user<>'polyagent_approver' OR has_table_privilege('procedure_reviews','INSERT'))
@@ -2029,6 +2030,7 @@ class Store:
                                   AND has_column_privilege('model_attempts','completion_tokens','UPDATE')
                                   AND has_column_privilege('model_attempts','cached_tokens','UPDATE')
                                   AND has_column_privilege('model_attempts','invalid_detail','UPDATE')
+                                  AND has_column_privilege('model_attempts','response_id_sha256','UPDATE')
                               ELSE true
                           END AS ready"""
                 ).fetchone()
@@ -5068,12 +5070,14 @@ class Store:
         *,
         policy_version=None,
         detail: TokenDetail | None = None,
+        response_id_sha256: str | None = None,
     ) -> None:
         """A delayed report may settle its own reservation, never advance the run."""
         _usage(tokens, False)
         detail = detail or TokenDetail()
         for count in (detail.prompt_tokens, detail.completion_tokens, detail.cached_tokens):
             _usage(count, False)
+        _require(response_id_sha256 is None or _hex64(response_id_sha256))
         with self._transaction("worker") as db:
             affected = []
             if tokens is not None and tokens > REQUEST_TOKENS:
@@ -5096,9 +5100,10 @@ class Store:
                 _run(db, run["plan_id"])
             changed = db.execute(
                 """UPDATE model_attempts SET tokens=%s, finished_at=clock_timestamp(),
-                      prompt_tokens=%s,completion_tokens=%s,cached_tokens=%s,invalid_detail=%s
+                      prompt_tokens=%s,completion_tokens=%s,cached_tokens=%s,invalid_detail=%s,
+                      response_id_sha256=%s
                    WHERE run_id=%s AND generation=%s AND ordinal=%s AND dispatch_at IS NOT NULL AND finished_at IS NULL""",
-                (tokens, *detail, run_id, generation, ordinal),
+                (tokens, *detail, response_id_sha256, run_id, generation, ordinal),
             )
             _require(changed.rowcount == 1, "conflict")
             # No new reservation can be made while awaiting approval. A late

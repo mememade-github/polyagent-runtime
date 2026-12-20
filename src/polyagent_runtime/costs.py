@@ -69,6 +69,7 @@ class Statement(Record):
 ATTEMPTS = """
 SELECT m.run_id, m.ordinal, m.reserved, m.started_at, m.dispatch_at, m.finished_at,
        m.tokens, m.prompt_tokens, m.completion_tokens, m.cached_tokens, m.invalid_detail,
+       m.response_id_sha256,
        p.data->>'deployment' AS deployment, coalesce(f.data->>'error'='deployment_mismatch',false) AS mismatch,
        r.status AS run_status
   FROM model_attempts m JOIN runs r ON r.id=m.run_id

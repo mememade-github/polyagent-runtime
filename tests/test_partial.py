@@ -1,9 +1,11 @@
 """Hold a real HTTP event stream open across partial delivery and replay."""
 
+import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import psycopg
 import pytest
 from fake_inference import chunk, sse
 from fastapi.testclient import TestClient
@@ -257,3 +259,61 @@ def test_alerts_require_a_governing_policy(instance):  # noqa: F811
         assert c.get("/inbox").json()["items"][0]["id"] == rid
         response = c.get("/inbox/overdue?seconds=0", headers=auth(reviewer))
         assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "case,finish,done,expect_hash",
+    [
+        ("cancel", "stop", True, True),
+        ("length", "length", True, True),
+        ("partial_length", "length", False, False),
+    ],
+)
+def test_partial_cancellation_and_truncation_response_attribution(
+    stream, case, finish, done, expect_hash
+):
+    store, fake, worker, app, _, _ = stream
+    rid_raw = "chatcmpl-node-9001"
+    expected_sha = hashlib.sha256(rid_raw.encode("ascii")).hexdigest()
+    env = {"id": rid_raw, "object": "chat.completion.chunk", "created": 1, "model": "p1"}
+    prefix = sse({**env, **chunk({"content": PREFIX})}, done=False)
+    tail = sse(
+        {**env, **chunk({"content": SUFFIX})},
+        {**env, **chunk({"content": "!"}, finish)},
+        {
+            **env,
+            "choices": [],
+            "usage": {
+                "total_tokens": 39,
+                "prompt_tokens": 32,
+                "completion_tokens": 7,
+                "prompt_tokens_details": {"cached_tokens": 24},
+            },
+        },
+        done=done,
+    )
+    fake.replies[:] = [prefix + tail]
+    fake.cut = len(prefix.encode())
+    fake.hold()
+    with app() as c, ThreadPoolExecutor(1) as pool:
+        rid = submit(c, key=case).raise_for_status().json()["id"]
+        url = "/runs/" + rid
+        try:
+            active = pool.submit(worker.once)
+            assert fake.held.wait(6)
+            partial(c, url)
+            if case == "cancel":
+                store.cancel(OWNER, rid)
+        finally:
+            fake.release.set()
+        assert active.result()
+        state = c.get(url).json()
+        assert state["model_usage"]["reported_tokens"] == 39
+        assert all("response_id_sha256" not in a for a in state["model_attempts"])
+        assert rid_raw not in c.get(url).text and rid_raw not in c.get(url + "/events").text
+    with psycopg.connect(store.dsn) as db:
+        stored = db.execute(
+            "SELECT response_id_sha256, tokens FROM polyagent.model_attempts WHERE run_id=%s",
+            (rid,),
+        ).fetchone()
+    assert stored == (expected_sha if expect_hash else None, 39)

@@ -214,19 +214,22 @@ class _RunGateway:
         with span("chat", **attributes) as current:
             tokens = None
             detail = TokenDetail()
+            response_id_sha256 = None
             try:
                 response = gateway.complete(*args, **kwargs)
                 tokens = response.usage_total
                 detail = response.detail
+                response_id_sha256 = response.response_id_sha256
                 if publication_error is not None:
                     raise publication_error
                 current.set_attribute("gen_ai.response.finish_reasons", [response.finish_reason])
                 if version and response.call and response.call["name"] not in names:
-                    raise GatewayError("policy_tool", tokens, detail)
+                    raise GatewayError("policy_tool", tokens, detail, response_id_sha256)
                 return response
             except GatewayError as exc:
                 tokens = exc.usage
                 detail = exc.detail
+                response_id_sha256 = exc.response_id_sha256
                 raise
             finally:
                 current.set_attribute("runtime.usage_partial", tokens is None)
@@ -251,10 +254,13 @@ class _RunGateway:
                         tokens,
                         detail=detail,
                         policy_version=version,
+                        response_id_sha256=response_id_sha256,
                     )
                 except StorageError as exc:
                     if str(exc) == "policy_changed":
-                        raise GatewayError("policy_changed", tokens) from None
+                        raise GatewayError(
+                            "policy_changed", tokens, detail, response_id_sha256
+                        ) from None
                     raise
 
 

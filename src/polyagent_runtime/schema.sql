@@ -547,7 +547,19 @@ ALTER TABLE model_attempts
     ADD COLUMN IF NOT EXISTS prompt_tokens numeric CHECK (prompt_tokens>=0 AND prompt_tokens=trunc(prompt_tokens)),
     ADD COLUMN IF NOT EXISTS completion_tokens numeric CHECK (completion_tokens>=0 AND completion_tokens=trunc(completion_tokens)),
     ADD COLUMN IF NOT EXISTS cached_tokens numeric CHECK (cached_tokens>=0 AND cached_tokens=trunc(cached_tokens)),
-    ADD COLUMN IF NOT EXISTS invalid_detail boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS invalid_detail boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS response_id_sha256 text
+        CHECK (
+            response_id_sha256 IS NULL
+            OR (
+                length(response_id_sha256)=64
+                AND response_id_sha256 ~ '^[0-9a-f]{64}$'
+                AND finished_at IS NOT NULL
+            )
+        );
+CREATE INDEX IF NOT EXISTS model_attempts_response_id
+    ON model_attempts (response_id_sha256, dispatch_at)
+    WHERE response_id_sha256 IS NOT NULL;
 
 -- Revisions and reviews are immutable. A retirement is another revision.
 ALTER TABLE memories ADD COLUMN IF NOT EXISTS retired boolean NOT NULL DEFAULT false;
@@ -950,7 +962,7 @@ GRANT UPDATE(status) ON runs TO polyagent_approver;
 GRANT UPDATE(background_approval) ON runs TO polyagent_approver, polyagent_worker;
 GRANT UPDATE(generation, approval_until, deadline, followup, mcp_poll_at, mcp_cancel) ON runs TO polyagent_worker;
 GRANT SELECT ON model_attempts TO polyagent_api, polyagent_worker;
-GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens, prompt_tokens, completion_tokens, cached_tokens, invalid_detail) ON model_attempts TO polyagent_worker;
+GRANT INSERT, UPDATE(dispatch_at, finished_at, tokens, prompt_tokens, completion_tokens, cached_tokens, invalid_detail, response_id_sha256) ON model_attempts TO polyagent_worker;
 GRANT INSERT ON approvals TO polyagent_worker, polyagent_approver;
 GRANT SELECT, INSERT, UPDATE(released_at,last_check,reading,terminal_until) ON guests TO polyagent_worker;
 GRANT SELECT(session_id,run_id,tenant_id,user_id,call_id,released_at,terminal_until) ON guests TO polyagent_api;
