@@ -1,6 +1,8 @@
 """One PostgreSQL transaction per operation. Recover effects from their approval-bound receipts."""
 
+import hmac
 import json
+import os
 import re
 import time
 from contextlib import contextmanager, nullcontext
@@ -43,6 +45,25 @@ from .voice import BLOCK
 
 Owner = tuple[str, str]
 DOCUMENT = re.compile(r"/memories/[a-zA-Z0-9_-]{1,64}\.txt")
+_CACHE_PARTITION_DOMAIN = "polyagent.cache-partition.v1"
+
+
+class ModelAdmission(tuple):
+    """4-tuple (ordinal, version, names, visual) carrying an optional opaque cache_partition."""
+
+    def __new__(cls, ordinal, version, names, visual, *, cache_partition=None):
+        self = super().__new__(cls, (ordinal, version, names, visual))
+        self._cache_partition = cache_partition
+        return self
+
+    @property
+    def cache_partition(self) -> str | None:
+        return self._cache_partition
+
+    def __repr__(self) -> str:
+        return f"ModelAdmission({self[0]!r}, {self[1]!r}, {self[2]!r}, <visual>)"
+
+
 MAX_TOOL_CALLS = 8
 REQUEST_TOKENS = 8192
 MAX_REQUESTS = 32
@@ -378,6 +399,20 @@ def _stale_history(db, session):
               AND q.data ? 'context_plan' AND (q.data->>'continuity_version')::bigint IS DISTINCT FROM %s
             LIMIT 1""",
         (session, session, list(unavailable), session, session, session, version),
+    ).fetchone()
+
+
+def _stale_policy_history(db, session):
+    """Any prior model decision in the active history window from another policy version."""
+    version, rules = authorization.current(db)
+    if not rules:
+        return False
+    return db.execute(
+        """SELECT 1 FROM sessions s JOIN events p ON p.session_id=s.id
+            WHERE s.id=%s AND p.seq>s.history_after AND p.kind='policy.model'
+              AND (p.data->>'version')::bigint IS DISTINCT FROM %s
+            LIMIT 1""",
+        (session, version),
     ).fetchone()
 
 
@@ -1740,6 +1775,7 @@ class Store:
         workspace_image: str | None = None,
         browser: bool = False,
         devices: tuple[desktop.Device, ...] = (),
+        cache_partition_key: bytes | None = None,
     ):
         _require(_text(policy))
         self.dsn = dsn
@@ -1755,6 +1791,14 @@ class Store:
             == len({d.instance for d in devices})
             == len({d.socket for d in devices})
             == len(devices)
+        )
+        if cache_partition_key is not None:
+            _require(
+                isinstance(cache_partition_key, bytes) and len(cache_partition_key) >= 32,
+                "invalid_cache_partition_key",
+            )
+        self._cache_partition_key = (
+            cache_partition_key if cache_partition_key is not None else os.urandom(32)
         )
 
     def install_policy(self, rules: authorization.Rules, expected: int) -> int:
@@ -3120,7 +3164,11 @@ class Store:
                 ).fetchone()
                 if summary_plan or row:
                     _memory_lock(db, owner)
-                    if _stale_history(db, session_id) or _changed_guidance(db, session_id, request):
+                    if (
+                        _stale_history(db, session_id)
+                        or _stale_policy_history(db, session_id)
+                        or _changed_guidance(db, session_id, request)
+                    ):
                         _require(not summary_plan, "context_changed")
                     elif row:
                         if summary_plan:
@@ -3278,7 +3326,9 @@ class Store:
                 _memory_lock(db, owner)
                 _check_summaries(db, request)
             if not opening and (
-                _stale_history(db, session_id) or _changed_guidance(db, session_id, request)
+                _stale_history(db, session_id)
+                or _stale_policy_history(db, session_id)
+                or _changed_guidance(db, session_id, request)
             ):
                 # The session lock and single active run place this boundary
                 # after all prior turns and before the newly queued one.
@@ -3664,7 +3714,7 @@ class Store:
                 "SELECT history_after FROM sessions WHERE id=%s", (session_id,)
             ).fetchone()
             _require(session, "not_found")
-            if _stale_history(db, session_id):
+            if _stale_history(db, session_id) or _stale_policy_history(db, session_id):
                 return []
             pairs = _history_pairs(db, session_id, mode, workspace_image, session["history_after"])
             messages = []
@@ -4278,7 +4328,9 @@ class Store:
         _require(changed.rowcount == 1, "conflict")
 
     @contextmanager
-    def model_probe(self, destination, *, role="worker", version=None, run_id=None):
+    def model_probe(
+        self, destination, *, role="worker", version=None, run_id=None, deployment=None
+    ):
         """Keep policy replacement behind this bounded metadata exchange."""
         with self._transaction(role) as db:
             if run_id is not None:
@@ -4301,9 +4353,27 @@ class Store:
                     )
             if version is not None and current != version:
                 raise GatewayError("policy_changed")
-            if rules and not any(t.proxy() == destination for t in rules.targets.values()):
+            if deployment is not None:
+                if not rules or not any(
+                    t.proxy() == destination and not t.wire and t.deployment == deployment
+                    for t in rules.targets.values()
+                ):
+                    raise GatewayError("policy_destination")
+            elif rules and not any(t.proxy() == destination for t in rules.targets.values()):
                 raise GatewayError("policy_destination")
             yield bool(rules)
+
+    def check_gateway(self, gateway, *, role="worker") -> None:
+        """Check gateway readiness and, when pinned for cache partitioning, exact policy binding."""
+        pinned = getattr(gateway, "cache_partition_deployment", None)
+        deployed = gateway.check(
+            guard=lambda: self.model_probe(gateway.destination, role=role, deployment=pinned)
+        )
+        if pinned is not None and deployed is not None:
+            with self._transaction(role) as db:
+                _, rules = authorization.current(db)
+                if not rules or not rules.resolve(deployed):
+                    raise GatewayError("policy_destination")
 
     @contextmanager
     def _mcp_connection(self, server, version, run_id=None):
@@ -4353,9 +4423,13 @@ class Store:
             queued = _event(db, run, "run.queued")
             route = rules.alternates.get(source)
             info = {"attempt": ordinal, "error": error, "version": current, "source": source}
-            if not route or any(
-                key in queued
-                for key in ("workstation", "arrival", "procedure", "mcp_sampling", "repair")
+            if (
+                not route
+                or first.get("cache_partition")
+                or any(
+                    key in queued
+                    for key in ("workstation", "arrival", "procedure", "mcp_sampling", "repair")
+                )
             ):
                 self._append(db, run, "model.overload", {**info, "decision": "no_alternate"})
                 return None
@@ -4407,6 +4481,93 @@ class Store:
                 "labels": first["labels"],
             }
 
+    def _cache_partition(
+        self,
+        db,
+        run,
+        request,
+        *,
+        version,
+        rules,
+        actor,
+        subject,
+        labels,
+        permissions,
+        target,
+        unavailable,
+        guide,
+        summary,
+        sampling,
+        mcp_binding,
+    ) -> str:
+        """Derive a server-private opaque 64-hex cache partition for one authorized boundary.
+
+        Uses only server-trusted policy, owner, actor, session, deployment and history cut state.
+        No client input enters the derivation and neither the key nor the derived value is logged.
+        """
+        after = db.execute(
+            "SELECT history_after FROM sessions WHERE id=%s", (run["session_id"],)
+        ).fetchone()["history_after"]
+        auth_tools = set(permissions[1]) if permissions else set()
+        if rules and subject:
+            if not rules.allows_patch(subject, labels):
+                auth_tools.discard("workspace_patch")
+            alias = request.get("mcp")
+            if mcp_calls.NAME in auth_tools and (
+                not alias or not rules.permits_mcp(subject, labels, alias)
+            ):
+                auth_tools.discard(mcp_calls.NAME)
+        subject_unavailable = (
+            sorted(
+                p
+                for p in unavailable
+                if rules.eligible(subject, {subject.initial} | rules.document_labels(p))
+            )
+            if (rules and subject and unavailable)
+            else []
+        )
+        isolated = bool(
+            sampling
+            or any(k in request for k in ("planning", "task", "desktop", "repair"))
+            or request.get("channel", {}).get("frame")
+            or request.get("channel", {}).get("speech")
+        )
+        boundary = {
+            "v": 1,
+            "tenant_id": run["tenant_id"],
+            "user_id": run["user_id"],
+            "subject": actor,
+            "purpose": subject.purpose if subject else None,
+            "channel": subject.channel.model_dump() if (subject and subject.channel) else None,
+            "session_id": run["session_id"],
+            "history_after": after,
+            "isolated_run_id": run["id"] if isolated else None,
+            "mode": run["mode"],
+            "workspace_image": run["workspace_image"],
+            "target": target,
+            "deployment": rules.targets[target].deployment if target else None,
+            "policy_version": version,
+            "policy_digest": _policy_digests(rules)[0] if rules else None,
+            "labels": sorted(labels),
+            "authorized_tools": sorted(auth_tools),
+            "subject_unavailable": subject_unavailable,
+            "workspace_guide_digest": _digest(guide) if guide else None,
+            "patch_hook_digest": _digest(request["patch_hook"])
+            if request.get("patch_hook")
+            else None,
+            "continuity_digest": _digest([request["context_plan"], summary["text"]])
+            if summary
+            else None,
+            "mcp_binding": mcp_binding,
+        }
+        payload = json.dumps(
+            [_CACHE_PARTITION_DOMAIN, boundary],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hmac.digest(self._cache_partition_key, payload, "sha256").hex()
+
     def begin_model(
         self,
         run_id,
@@ -4419,13 +4580,19 @@ class Store:
         sampling=None,
         replacement=None,
         temperature=None,
+        cache_partition: bool = False,
     ):
         """Take a single policy snapshot for admission, audit and cost reservation."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
             version, rules = authorization.current(db)
             if replacement:
                 _require(version == replacement["version"] and rules, "policy_changed")
+            _require(
+                not (cache_partition and (replacement or not rules)),
+                "cache_partition_unsupported",
+            )
             _memory_lock(db, (run["tenant_id"], run["user_id"]))
+            _require(not _stale_policy_history(db, run["session_id"]), "policy_changed")
             _require(not _stale_history(db, run["session_id"]), "memory_changed")
             # A replacement preserves an active run's original receipt. An
             # explicit retirement or withdrawal fences even a replay.
@@ -4449,6 +4616,7 @@ class Store:
             summary = None
             policy_seq = None
             visual = None
+            derived_partition = None
             request = _event(db, run, "run.queued")
             if "repair" in request:
                 _check_context_version(request, version)
@@ -4581,7 +4749,9 @@ class Store:
                 ):
                     reason = "policy_access"
                 elif (
-                    target not in permissions[0] or replacement and target != replacement["target"]
+                    target not in permissions[0]
+                    or (replacement and target != replacement["target"])
+                    or (cache_partition and rules.targets[target].wire)
                 ):
                     reason = "policy_destination"
                 elif replacement and (
@@ -4638,6 +4808,33 @@ class Store:
                             )
                 elif names and not permitted:
                     reason = "policy_tools"
+                mcp_binding = (
+                    {
+                        "alias": alias,
+                        "identity": rules.mcp[alias].identity(alias),
+                        "menu_sha256": _digest(menu),
+                    }
+                    if mcp_calls.NAME in permitted and not reason
+                    else None
+                )
+                if cache_partition and not reason:
+                    derived_partition = self._cache_partition(
+                        db,
+                        run,
+                        request,
+                        version=version,
+                        rules=rules,
+                        actor=actor,
+                        subject=subject,
+                        labels=labels,
+                        permissions=permissions,
+                        target=target,
+                        unavailable=unavailable,
+                        guide=guide,
+                        summary=summary,
+                        sampling=sampling,
+                        mcp_binding=mcp_binding,
+                    )
                 policy_seq = self._append(
                     db,
                     run,
@@ -4655,6 +4852,7 @@ class Store:
                             if temperature is not None and not reason and not replacement
                             else {}
                         ),
+                        **({"cache_partition": True} if derived_partition is not None else {}),
                         "tools": sorted(permitted) if not reason else [],
                         "decision": reason or "allowed",
                         **(
@@ -4702,7 +4900,9 @@ class Store:
                     history_ids = _sent_history(db, run, messages)
                 ordinal = self._reserve(db, run, history_ids, policy_seq)
                 self._dispatch(db, run, ordinal)
-                return ordinal, version, names, visual
+                return ModelAdmission(
+                    ordinal, version, names, visual, cache_partition=derived_partition
+                )
         raise StorageError(reason)
 
     def partial_text(self, run_id, generation, ordinal, version, offset, text):

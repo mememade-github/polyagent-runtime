@@ -1,9 +1,12 @@
 """Start the API or a worker, bootstrap a database or process a single claim."""
 
 import argparse
+import hmac
 import json
 import os
+import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -24,7 +27,7 @@ from .desktop import Device
 from .evaluation import evaluate
 from .executor import Executor
 from .forge import Gitea
-from .gateway import Gateway, GatewayError
+from .gateway import Gateway, GatewayError, _read_key
 from .git_snapshot import SnapshotError, prepare
 from .grading import grade
 from .handoff import handoff, resolve
@@ -41,6 +44,11 @@ from .telemetry import configure_tracing
 from .workspace import Control, WorkspaceError
 from .workstation import Folder, operate
 
+_CACHE_PARTITION_ENV = (
+    "RUNTIME_CACHE_PARTITION_DEPLOYMENT",
+    "RUNTIME_CACHE_PARTITION_KEY_FILE",
+)
+
 
 def required(name: str) -> str:
     value = os.getenv(name)
@@ -49,12 +57,90 @@ def required(name: str) -> str:
     return value
 
 
-def route() -> tuple[str, Gateway | None]:
-    mode = required("RUNTIME_MODE")
-    if mode == "demo":
-        return mode, None
+def _read_cache_partition_key(path: str) -> tuple[bytes, os.stat_result]:
+    """Read a persistent 32-byte lowercase hex private key from a protected regular file."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise SystemExit("Invalid RUNTIME_CACHE_PARTITION_KEY_FILE")
+    try:
+        with open(
+            path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)
+        ) as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+            ):
+                raise ValueError
+            raw = stream.read(66)
+            if len(raw) > 65:
+                raise ValueError
+            text = raw.decode("ascii").removesuffix("\n")
+            if not re.fullmatch(r"[0-9a-f]{64}", text, re.ASCII):
+                raise ValueError
+            return bytes.fromhex(text), info
+    except (OSError, ValueError):
+        raise SystemExit("Invalid RUNTIME_CACHE_PARTITION_KEY_FILE") from None
+
+
+def _same_file(first: str, first_info: os.stat_result, second: str) -> bool:
+    if os.path.abspath(first) == os.path.abspath(second):
+        return True
+    try:
+        second_info = os.lstat(second)
+    except (OSError, ValueError):
+        return False
+    return (first_info.st_dev, first_info.st_ino) == (second_info.st_dev, second_info.st_ino)
+
+
+def _same_secret(key: bytes, key_hex: bytes, secret: str) -> bool:
+    encoded = secret.encode("utf-8")
+    return hmac.compare_digest(key_hex, encoded.lower()) or hmac.compare_digest(key, encoded)
+
+
+def _cache_partition_config(mode: str, wire: str) -> tuple[str | None, bytes | None]:
+    deployment = os.getenv("RUNTIME_CACHE_PARTITION_DEPLOYMENT")
+    key_file = os.getenv("RUNTIME_CACHE_PARTITION_KEY_FILE")
+    if deployment is None and key_file is None:
+        return None, None
     if mode not in ("local", "agent"):
+        raise SystemExit("Cache partition settings require local or agent mode")
+    if deployment is None or key_file is None:
+        raise SystemExit(
+            "Set both RUNTIME_CACHE_PARTITION_DEPLOYMENT and RUNTIME_CACHE_PARTITION_KEY_FILE"
+        )
+    if wire not in ("chat", "messages"):
+        raise GatewayError("invalid_gateway_wire")
+    if wire != "chat" or not re.fullmatch(r"[0-9a-f]{64}", deployment, re.ASCII):
+        raise GatewayError("invalid_deployment")
+    key, info = _read_cache_partition_key(key_file)
+    key_hex = key.hex().encode("ascii")
+    gateway_key = os.getenv("RUNTIME_GATEWAY_KEY")
+    alternate_key = os.getenv("RUNTIME_ALTERNATE_KEY")
+    gateway_key_file = os.getenv("RUNTIME_GATEWAY_KEY_FILE")
+    if hmac.compare_digest(key_hex, deployment.encode("ascii")) or any(
+        secret is not None and _same_secret(key, key_hex, secret)
+        for secret in (gateway_key, alternate_key)
+    ):
+        raise SystemExit("Invalid RUNTIME_CACHE_PARTITION_KEY_FILE")
+    if gateway_key_file is not None:
+        if gateway_key is not None or not os.path.isabs(gateway_key_file):
+            raise GatewayError("invalid_api_key")
+        if _same_file(key_file, info, gateway_key_file) or _same_secret(
+            key, key_hex, _read_key(gateway_key_file)
+        ):
+            raise SystemExit("Invalid RUNTIME_CACHE_PARTITION_KEY_FILE")
+    return deployment, key
+
+
+def _route() -> tuple[str, Gateway | None, bytes | None]:
+    mode = required("RUNTIME_MODE")
+    if mode not in ("demo", "local", "agent"):
         raise SystemExit("RUNTIME_MODE must be demo, local or agent")
+    wire = os.getenv("RUNTIME_WIRE", "chat")
+    cache_partition_deployment, cache_partition_key = _cache_partition_config(mode, wire)
+    if mode == "demo":
+        return mode, None, None
     # Only a keyed model gateway. The readiness check refuses an unauthenticated endpoint.
     alternate = None
     if any(
@@ -74,9 +160,15 @@ def route() -> tuple[str, Gateway | None]:
         required("RUNTIME_GATEWAY_KEY") if key_file is None else os.getenv("RUNTIME_GATEWAY_KEY"),
         key_file=key_file,
         alternate=alternate,
-        wire=os.getenv("RUNTIME_WIRE", "chat"),
+        wire=wire,
         auto_zero_deployment=os.getenv("RUNTIME_AUTO_ZERO_DEPLOYMENT") if mode == "agent" else None,
+        cache_partition_deployment=cache_partition_deployment,
     )
+    return mode, gateway, cache_partition_key
+
+
+def route() -> tuple[str, Gateway | None]:
+    mode, gateway, _ = _route()
     return mode, gateway
 
 
@@ -313,6 +405,10 @@ def main():
         and args.host != "127.0.0.1"
     ):
         raise SystemExit("Admission monitoring requires IPv4 loopback")
+    if (args.action == "supervise" or (args.action == "serve" and args.external_worker)) and any(
+        k in os.environ for k in _CACHE_PARTITION_ENV
+    ):
+        raise SystemExit("Cache partition settings apply only to model workers")
     if args.action.startswith("station-"):
         try:
             if args.action in ("station-transfer", "station-reconcile"):
@@ -600,8 +696,8 @@ def main():
             _, gateway = route()
             if not gateway:
                 raise SystemExit("Select a model route")
-            gateway.check()
-            print(json.dumps(gateway.deployment()))
+            deployed = gateway.check() or gateway.deployment()
+            print(json.dumps(deployed))
             return
         image = os.getenv("RUNTIME_KVM_IMAGE")
         browser = os.getenv("RUNTIME_KVM_BROWSER", "0")
@@ -610,30 +706,35 @@ def main():
         devices = TypeAdapter(list[Device]).validate_python(
             json.loads(os.getenv("RUNTIME_DESKTOPS", "[]"), object_pairs_hook=unique_fields)
         )
-        store = Store(
-            required("DATABASE_URL"), workspace_image=image, browser=browser == "1", devices=devices
-        )
-        if args.action == "migrate":
-            store.migrate()
-            return
-        if args.action == "tick":
-            if required("RUNTIME_MODE") != "agent":
-                raise SystemExit("Schedules require agent mode")
-            report = channels.tick(store)
-            print(json.dumps(report))
-            if report["errors"]:
-                raise SystemExit(1)
-            return
-        if args.action == "inspect-mcp":
-            print(
-                json.dumps(
-                    store.inspect_mcp(
-                        args.alias, identity_only=args.identity_only, candidates=args.candidates
+        if args.action in ("migrate", "tick", "inspect-mcp", "install-policy"):
+            store = Store(
+                required("DATABASE_URL"),
+                workspace_image=image,
+                browser=browser == "1",
+                devices=devices,
+            )
+            if args.action == "migrate":
+                store.migrate()
+                return
+            if args.action == "tick":
+                if required("RUNTIME_MODE") != "agent":
+                    raise SystemExit("Schedules require agent mode")
+                report = channels.tick(store)
+                print(json.dumps(report))
+                if report["errors"]:
+                    raise SystemExit(1)
+                return
+            if args.action == "inspect-mcp":
+                print(
+                    json.dumps(
+                        store.inspect_mcp(
+                            args.alias,
+                            identity_only=args.identity_only,
+                            candidates=args.candidates,
+                        )
                     )
                 )
-            )
-            return
-        if args.action == "install-policy":
+                return
             try:
                 rules = Rules.model_validate(
                     json.loads(
@@ -645,7 +746,14 @@ def main():
             print(store.install_policy(rules, args.if_version))
             return
         background = args.action == "supervise"
-        mode, gateway = ("agent", None) if background else route()
+        mode, gateway, cache_partition_key = ("agent", None, None) if background else _route()
+        store = Store(
+            required("DATABASE_URL"),
+            workspace_image=image,
+            browser=browser == "1",
+            devices=devices,
+            cache_partition_key=cache_partition_key,
+        )
         executor = None
         if background and not image:
             raise SystemExit("Set RUNTIME_KVM_IMAGE")
@@ -658,7 +766,7 @@ def main():
             )
         if gateway and (args.action in ("once", "work") or embedded):
             try:
-                gateway.check(guard=lambda: store.model_probe(gateway.destination))
+                store.check_gateway(gateway)
             except GatewayError as exc:
                 raise SystemExit(f"Model gateway check failed ({exc})") from None
         if os.getenv("RUNTIME_TRACE", "off") not in {"off", "loopback", "otlp"}:

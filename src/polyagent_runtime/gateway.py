@@ -456,6 +456,26 @@ def _message(message, tools: bool) -> bool:
     )
 
 
+_CACHE_PARTITION_HEADER = "llm_provider-x-polyagent-cache-partition"
+_CACHE_PARTITION_APPLIED = "applied"
+
+
+def _hex64(value) -> bool:
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII) is not None
+
+
+def _chat_upstream(value) -> str:
+    if type(value) is not str:
+        raise GatewayError("invalid_deployment")
+    try:
+        normalized = str(_endpoint(value))
+    except GatewayError:
+        raise GatewayError("invalid_deployment") from None
+    if normalized != value:
+        raise GatewayError("invalid_deployment")
+    return value
+
+
 def _messages_origin(value):
     url = _service_url(value)
     if not url or str(url) != value or url.path != "/" or value.endswith("/"):
@@ -500,6 +520,7 @@ class Gateway:
         wire: str = "chat",
         alternate: "Gateway | None" = None,
         auto_zero_deployment: str | None = None,
+        cache_partition_deployment: str | None = None,
     ):
         if wire not in ("chat", "messages"):
             raise GatewayError("invalid_gateway_wire")
@@ -510,6 +531,11 @@ class Gateway:
         ):
             raise GatewayError("invalid_deployment")
         self._auto_zero_deployment = auto_zero_deployment
+        if cache_partition_deployment is not None and (
+            wire != "chat" or not _hex64(cache_partition_deployment)
+        ):
+            raise GatewayError("invalid_deployment")
+        self._cache_partition_deployment = cache_partition_deployment
         self.alternate = alternate
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
@@ -529,6 +555,11 @@ class Gateway:
             "model": self.model,
             **({"wire": "messages"} if self.wire == "messages" else {}),
         }
+
+    @property
+    def cache_partition_deployment(self) -> str | None:
+        """Pinned chat deployment ID when dedicated cache partitioning is configured."""
+        return self._cache_partition_deployment
 
     def sampling_temperature(
         self,
@@ -580,6 +611,7 @@ class Gateway:
         *,
         auth: bool = True,
         expected: dict | None = None,
+        success_expected: dict | None = None,
         on_text: Callable[[str], None] | None = None,
         max_tokens: int | None = None,
         can_call: bool = False,
@@ -627,8 +659,11 @@ class Gateway:
                                 raise GatewayError("response_too_large")
                             yield block
 
-                    mismatch = expected and any(
-                        response.headers.get_list(key) != [value] for key, value in expected.items()
+                    checked = (
+                        {**(expected or {}), **success_expected} if success_expected else expected
+                    )
+                    mismatch = checked and any(
+                        response.headers.get_list(key) != [value] for key, value in checked.items()
                     )
                     if path == "messages" and not mismatch:
                         stream = blocks()
@@ -671,10 +706,11 @@ class Gateway:
             )
         raise GatewayError(code)
 
-    def check(self, *, guard=nullcontext) -> None:
+    def check(self, *, guard=nullcontext) -> dict | None:
         """Verify the alias is listed and that the endpoint refuses a request without the key.
 
         An inference server has no authentication, so a direct address fails here.
+        When pinned to a cache-partition deployment, also verify the single static deployment ID.
         This does not probe the engine.
         """
         try:
@@ -693,6 +729,10 @@ class Gateway:
             raise GatewayError("invalid_models")
         if not any(m.get("id") == self.model for m in models):
             raise GatewayError("model_unavailable")
+        if self._cache_partition_deployment is not None:
+            with guard():
+                return self.deployment()
+        return None
 
     def deployment(self):
         """Read the single static LiteLLM deployment, without forwarding input."""
@@ -717,6 +757,11 @@ class Gateway:
             or not isinstance(params.get("api_base"), str)
         ):
             raise GatewayError("invalid_deployment")
+        if (
+            self._cache_partition_deployment is not None
+            and info["id"] != self._cache_partition_deployment
+        ):
+            raise GatewayError("deployment_mismatch")
         return {
             **self.destination,
             "deployment": info["id"],
@@ -738,6 +783,7 @@ class Gateway:
         frame: tuple[dict, bytes] | None = None,
         on_text: Callable[[str], None] | None = None,
         alternate: bool = False,
+        cache_partition: str | None = None,
     ) -> Completion:
         """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -811,6 +857,23 @@ class Gateway:
                 request["temperature"] = temperature
         elif tool_choice is not None:
             raise GatewayError("invalid_tool_choice")
+        require_partition = False
+        if self._cache_partition_deployment is not None:
+            if alternate:
+                raise GatewayError("cache_partition_unsupported")
+            if not _hex64(deployment):
+                raise GatewayError("invalid_deployment")
+            if deployment != self._cache_partition_deployment:
+                raise GatewayError("deployment_mismatch")
+            _chat_upstream(upstream)
+            if cache_partition is None:
+                raise GatewayError("cache_partition_required")
+            if not _hex64(cache_partition):
+                raise GatewayError("invalid_cache_partition")
+            request["polyagent"] = {"cache_partition": cache_partition}
+            require_partition = True
+        elif cache_partition is not None:
+            raise GatewayError("cache_partition_unsupported")
         if self.wire == "messages":
             from .messages import encode
 
@@ -831,6 +894,9 @@ class Gateway:
                 "x-litellm-attempted-retries": "0",
                 "x-litellm-attempted-fallbacks": "0",
             }
+        success_expected = (
+            {_CACHE_PARTITION_HEADER: _CACHE_PARTITION_APPLIED} if require_partition else None
+        )
         if on_text is not None and (
             not expected or frame is not None or (tools is not None and tool_choice != "none")
         ):
@@ -846,9 +912,19 @@ class Gateway:
             )
         if on_text is not None:
             return self._request(
-                "chat/completions", body, expected=expected, on_text=on_text, max_tokens=max_tokens
+                "chat/completions",
+                body,
+                expected=expected,
+                success_expected=success_expected,
+                on_text=on_text,
+                max_tokens=max_tokens,
             )
-        stream = self._request("chat/completions", body, expected=expected)
+        stream = self._request(
+            "chat/completions",
+            body,
+            expected=expected,
+            success_expected=success_expected,
+        )
         reply = _completion(stream, tools=tools is not None, max_tokens=max_tokens)
         if required_name is not None and (
             reply.call is None

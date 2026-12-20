@@ -50,13 +50,16 @@ class _RunGateway:
 
     def complete(self, *args, sampling=None, **kwargs):
         definitions = kwargs.get("tools") or []
+        pinned = getattr(self.gateway, "cache_partition_deployment", None)
         destination = None
         try:
-            with self.store.model_probe(self.gateway.destination, run_id=self.run) as governed:
+            with self.store.model_probe(
+                self.gateway.destination, run_id=self.run, deployment=pinned
+            ) as governed:
                 if governed:
                     destination = self.gateway.deployment()
         except GatewayError:
-            # A missing deployment still produces a denial under installed policy.
+            # A missing or unpinned deployment still produces a denial under installed policy.
             destination = None
         menu = None
         if any(d["function"]["name"] == mcp_calls.NAME for d in definitions):
@@ -75,6 +78,12 @@ class _RunGateway:
             ]
 
         def admit(gateway, target, replacement=None):
+            route_pin = getattr(gateway, "cache_partition_deployment", None)
+            if route_pin is not None:
+                if replacement:
+                    raise GatewayError("cache_partition_unsupported")
+                if target is not None and target.get("deployment") != route_pin:
+                    target = None
             temperature = (
                 gateway.sampling_temperature(
                     tools=definitions or None,
@@ -85,6 +94,7 @@ class _RunGateway:
                 if target
                 else None
             )
+            need_partition = not replacement and route_pin is not None
             return self.store.begin_model(
                 self.run,
                 self.generation,
@@ -95,6 +105,7 @@ class _RunGateway:
                 sampling=sampling,
                 replacement=replacement,
                 temperature=temperature,
+                cache_partition=need_partition,
             )
 
         admitted = admit(self.gateway, destination)
@@ -121,7 +132,7 @@ class _RunGateway:
                 kwargs.get("tool_choice"),
                 kwargs["max_tokens"],
             )
-            if permit is None:
+            if permit is None or pinned is not None:
                 raise
 
         def guard():
@@ -144,9 +155,12 @@ class _RunGateway:
         self, gateway, destination, admitted, definitions, args, kwargs, *, alternate=False
     ):
         ordinal, version, names, frame = admitted
+        cache_partition = getattr(admitted, "cache_partition", None)
         if version:
             kwargs["deployment"] = destination["deployment"]
             kwargs["upstream"] = destination["upstream"]
+        if cache_partition is not None:
+            kwargs["cache_partition"] = cache_partition
         if frame:
             kwargs["frame"] = frame
         publication_error = None

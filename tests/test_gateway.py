@@ -915,3 +915,509 @@ def test_cli_route_scopes_auto_zero_deployment_and_surfaces_invalid_value(monkey
             with pytest.raises(SystemExit) as caught:
                 cli.main()
             assert "invalid_deployment" in str(caught.value)
+
+
+def test_cli_cache_partition_strict_pin_and_default_contracts(monkeypatch, tmp_path):
+    from polyagent_runtime import cli
+
+    selected = "a" * 64
+    other = "b" * 64
+    key_hex = "1" * 64
+    partition = "2" * 64
+    key_path = tmp_path / "cache-partition.key"
+    key_path.write_text(key_hex + "\n", encoding="ascii")
+    key_path.chmod(0o400)
+    gw_key_path = tmp_path / "gateway.key"
+    gw_key_path.write_text(KEY, encoding="ascii")
+    gw_key_path.chmod(0o600)
+
+    def clear_runtime(env):
+        for k in list(cli.os.environ):
+            if k.startswith("RUNTIME_"):
+                env.delenv(k)
+
+    base = {
+        "RUNTIME_BASE_URL": URL,
+        "RUNTIME_MODEL": MODEL,
+        "RUNTIME_GATEWAY_KEY_FILE": str(gw_key_path),
+        "RUNTIME_ALTERNATE_URL": "https://alternate.invalid/v1",
+        "RUNTIME_ALTERNATE_KEY": "alt-key",
+    }
+
+    def make_responder(seen, info_calls, live_deployment, extra_headers, route_override):
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("/models"):
+                if "authorization" not in request.headers:
+                    return httpx.Response(401)
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            if request.method == "GET" and request.url.path.endswith("/model/info"):
+                info_calls.append(request.headers.get("authorization"))
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "model_name": MODEL,
+                                "model_info": {"id": live_deployment["id"], "db_model": False},
+                                "litellm_params": {
+                                    "api_base": URL,
+                                    "model": "p1",
+                                    "num_retries": 0,
+                                    "custom_llm_provider": "openai",
+                                },
+                            }
+                        ]
+                    },
+                )
+            data = json.loads(request.content)
+            seen.append(data)
+            headers = [
+                ("content-type", "text/event-stream; charset=utf-8"),
+                ("x-litellm-model-id", route_override.get("id", data["model"])),
+                ("x-litellm-model-api-base", route_override.get("base", URL)),
+                ("x-litellm-attempted-retries", route_override.get("retries", "0")),
+                ("x-litellm-attempted-fallbacks", route_override.get("fallbacks", "0")),
+                *extra_headers["list"],
+            ]
+            return httpx.Response(200, headers=headers, content=TEXT + STOP + USAGE + DONE)
+
+        return respond
+
+    # Unpinned default preserves existing contracts: no key, no /model/info check, no partition.
+    seen, info_calls = [], []
+    live_deployment = {"id": other}
+    extra_headers = {"list": []}
+    route_override = {}
+    transport = httpx.MockTransport(
+        make_responder(seen, info_calls, live_deployment, extra_headers, route_override)
+    )
+    with monkeypatch.context() as env:
+        clear_runtime(env)
+        for k, v in {**base, "RUNTIME_MODE": "agent"}.items():
+            env.setenv(k, v)
+        mode, routed, loaded_key = cli._route()
+        assert mode == "agent" and loaded_key is None
+        assert routed.cache_partition_deployment is None
+        assert routed.alternate.cache_partition_deployment is None
+        routed._transport = transport
+        routed.alternate._transport = transport
+        assert routed.check() is None and info_calls == []
+        assert routed.deployment()["deployment"] == other and len(info_calls) == 1
+        routed.complete(MESSAGES, max_tokens=8)
+        routed.complete(MESSAGES, max_tokens=8, deployment=other, upstream=URL)
+        routed.alternate.complete(
+            MESSAGES, max_tokens=8, deployment=selected, upstream=URL, alternate=True
+        )
+        assert len(seen) == 3 and all("polyagent" not in body for body in seen)
+        with pytest.raises(GatewayError, match="cache_partition_unsupported"):
+            routed.complete(
+                MESSAGES, max_tokens=8, deployment=other, upstream=URL, cache_partition=partition
+            )
+        assert len(seen) == 3
+
+    # Pinned local and agent modes strictly enforce the selected primary chat deployment.
+    keys_seen = []
+    for mode_name, file_mode, content in (
+        ("local", 0o600, key_hex),
+        ("agent", 0o400, key_hex + "\n"),
+    ):
+        key_path.chmod(0o600)
+        key_path.write_text(content, encoding="ascii")
+        key_path.chmod(file_mode)
+        seen, info_calls = [], []
+        live_deployment = {"id": other}
+        extra_headers = {"list": [("llm_provider-x-polyagent-cache-partition", "applied")]}
+        route_override = {}
+        transport = httpx.MockTransport(
+            make_responder(seen, info_calls, live_deployment, extra_headers, route_override)
+        )
+
+        with monkeypatch.context() as env:
+            clear_runtime(env)
+            for k, v in {
+                **base,
+                "RUNTIME_MODE": mode_name,
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(key_path),
+            }.items():
+                env.setenv(k, v)
+            mode, routed, loaded_key = cli._route()
+            assert mode == mode_name and loaded_key == bytes.fromhex(key_hex)
+            keys_seen.append(loaded_key)
+            assert routed.cache_partition_deployment == selected
+            assert routed.alternate.cache_partition_deployment is None
+
+            routed._transport = transport
+            routed.alternate._transport = transport
+
+            # Drifted live deployment fails deployment() and check(); matching pin succeeds.
+            with pytest.raises(GatewayError, match="deployment_mismatch"):
+                routed.deployment()
+            with pytest.raises(GatewayError, match="deployment_mismatch"):
+                routed.check()
+            live_deployment["id"] = selected
+            checked = routed.check()
+            assert checked is not None and checked["deployment"] == selected
+
+            # Wrong, missing, invalid, or alternate requests are refused BEFORE any HTTP POST.
+            pre_dispatch_rejections = [
+                ({}, "invalid_deployment"),
+                (
+                    {"deployment": "alias", "upstream": URL, "cache_partition": partition},
+                    "invalid_deployment",
+                ),
+                (
+                    {"deployment": "A" * 64, "upstream": URL, "cache_partition": partition},
+                    "invalid_deployment",
+                ),
+                ({"deployment": other, "upstream": URL}, "deployment_mismatch"),
+                (
+                    {"deployment": other, "upstream": URL, "cache_partition": partition},
+                    "deployment_mismatch",
+                ),
+                (
+                    {"deployment": selected, "upstream": URL, "alternate": True},
+                    "cache_partition_unsupported",
+                ),
+                (
+                    {
+                        "deployment": selected,
+                        "upstream": URL,
+                        "cache_partition": partition,
+                        "alternate": True,
+                    },
+                    "cache_partition_unsupported",
+                ),
+                (
+                    {"deployment": selected, "upstream": None, "cache_partition": partition},
+                    "invalid_deployment",
+                ),
+                (
+                    {
+                        "deployment": selected,
+                        "upstream": "http://example.com/v1",
+                        "cache_partition": partition,
+                    },
+                    "invalid_deployment",
+                ),
+                ({"deployment": selected, "upstream": URL}, "cache_partition_required"),
+                (
+                    {"deployment": selected, "upstream": URL, "cache_partition": "bad"},
+                    "invalid_cache_partition",
+                ),
+            ]
+            for kwargs, expected_code in pre_dispatch_rejections:
+                with pytest.raises(GatewayError, match=expected_code):
+                    routed.complete(MESSAGES, max_tokens=8, **kwargs)
+            assert seen == []
+
+            # Matching pinned call sends polyagent.cache_partition and requires applied proof.
+            reply = routed.complete(
+                MESSAGES,
+                max_tokens=8,
+                deployment=selected,
+                upstream=URL,
+                cache_partition=partition,
+            )
+            assert reply.text == "Hello" and reply.usage_total == 7
+            assert len(seen) == 1
+            assert seen[0]["model"] == selected
+            assert seen[0]["polyagent"] == {"cache_partition": partition}
+
+            # Missing, invalid, or duplicated applied proof or conflicting route headers fail
+            # closed with no streaming and no automatic retry.
+            proof_failures = [
+                ([], {}),
+                ([("llm_provider-x-polyagent-cache-partition", "skipped")], {}),
+                ([("llm_provider-x-polyagent-cache-partition", "Applied")], {}),
+                ([("llm_provider-x-polyagent-cache-partition", "applied, applied")], {}),
+                (
+                    [
+                        ("llm_provider-x-polyagent-cache-partition", "applied"),
+                        ("llm_provider-x-polyagent-cache-partition", "applied"),
+                    ],
+                    {},
+                ),
+                ([("llm_provider-x-polyagent-cache-partition", "applied")], {"retries": "1"}),
+                ([("llm_provider-x-polyagent-cache-partition", "applied")], {"fallbacks": "1"}),
+                ([("llm_provider-x-polyagent-cache-partition", "applied")], {"id": other}),
+            ]
+            for headers_case, override in proof_failures:
+                before = len(seen)
+                extra_headers["list"] = headers_case
+                route_override.clear()
+                route_override.update(override)
+                emitted = []
+                with pytest.raises(GatewayError, match="deployment_mismatch") as caught:
+                    routed.complete(
+                        MESSAGES,
+                        max_tokens=8,
+                        deployment=selected,
+                        upstream=URL,
+                        cache_partition=partition,
+                        on_text=emitted.append,
+                    )
+                assert caught.value.usage == 7
+                assert emitted == []
+                assert len(seen) == before + 1
+
+            # Separate unpinned alternate gateway object preserves its unpartitioned contract.
+            extra_headers["list"] = []
+            route_override.clear()
+            routed.alternate.complete(
+                MESSAGES, max_tokens=8, deployment=selected, upstream=URL, alternate=True
+            )
+            assert "polyagent" not in seen[-1]
+    assert keys_seen[0] == keys_seen[1] == bytes.fromhex(key_hex)
+
+
+def test_cli_cache_partition_rejects_unpaired_malformed_and_unsafe_config(monkeypatch, tmp_path):
+    import os
+    import sys
+
+    from polyagent_runtime import cli
+
+    selected = "a" * 64
+    key_hex = "3a" * 32
+    valid_key = tmp_path / "valid.key"
+    valid_key.write_text(key_hex + "\n", encoding="ascii")
+    valid_key.chmod(0o600)
+
+    def clear_runtime(env):
+        for k in list(cli.os.environ):
+            if k.startswith("RUNTIME_"):
+                env.delenv(k)
+
+    base = {
+        "RUNTIME_MODE": "agent",
+        "RUNTIME_BASE_URL": URL,
+        "RUNTIME_MODEL": MODEL,
+        "RUNTIME_GATEWAY_KEY": KEY,
+        "DATABASE_URL": "host=/nonexistent dbname=unused",
+    }
+
+    def run_cli(argv, extra, *, expected, forbidden=()):
+        with monkeypatch.context() as env:
+            clear_runtime(env)
+            for k, v in {**base, **extra}.items():
+                env.setenv(k, v)
+            env.setattr(sys, "argv", ["polyagent-runtime", *argv])
+            with pytest.raises(SystemExit) as caught:
+                cli.main()
+        message = str(caught.value)
+        assert expected in message
+        for secret in forbidden:
+            assert secret not in message
+
+    # Unpaired settings, wrong mode, wrong wire, invalid deployment, and non-worker commands.
+    run_cli(
+        ["once"],
+        {"RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected},
+        expected="Set both RUNTIME_CACHE_PARTITION_DEPLOYMENT and RUNTIME_CACHE_PARTITION_KEY_FILE",
+    )
+    run_cli(
+        ["once"],
+        {"RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key)},
+        expected="Set both RUNTIME_CACHE_PARTITION_DEPLOYMENT and RUNTIME_CACHE_PARTITION_KEY_FILE",
+        forbidden=(str(valid_key), key_hex),
+    )
+    run_cli(
+        ["once"],
+        {
+            "RUNTIME_MODE": "demo",
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+        },
+        expected="Cache partition settings require local or agent mode",
+        forbidden=(str(valid_key), key_hex),
+    )
+    for bad_dep in ("", "alias", "A" * 64, "a" * 63):
+        run_cli(
+            ["inspect-deployment"],
+            {
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": bad_dep,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+            },
+            expected="invalid_deployment",
+            forbidden=(str(valid_key), key_hex),
+        )
+    run_cli(
+        ["inspect-deployment"],
+        {
+            "RUNTIME_WIRE": "messages",
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+        },
+        expected="invalid_deployment",
+        forbidden=(str(valid_key), key_hex),
+    )
+    run_cli(
+        ["inspect-deployment"],
+        {
+            "RUNTIME_WIRE": "bogus",
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+        },
+        expected="invalid_gateway_wire",
+        forbidden=(str(valid_key), key_hex),
+    )
+    for argv in (["serve", "--external-worker"], ["supervise"]):
+        for extra in (
+            {"RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected},
+            {"RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key)},
+            {
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+            },
+        ):
+            run_cli(
+                argv,
+                extra,
+                expected="Cache partition settings apply only to model workers",
+                forbidden=(str(valid_key), key_hex),
+            )
+
+    # Unsafe paths, permissions, ownership, formats, and key reuse fail without disclosure.
+    symlink = tmp_path / "link.key"
+    symlink.symlink_to(valid_key)
+    directory = tmp_path / "dir.key"
+    directory.mkdir(mode=0o600)
+    fifo = tmp_path / "fifo.key"
+    os.mkfifo(fifo, 0o600)
+    hardlink = tmp_path / "gw-link.key"
+    os.link(valid_key, hardlink)
+
+    for bad_path in (
+        "",
+        "relative.key",
+        str(tmp_path / "missing.key"),
+        str(symlink),
+        str(directory),
+        str(fifo),
+    ):
+        run_cli(
+            ["once"],
+            {
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": bad_path,
+            },
+            expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+            forbidden=tuple(x for x in (bad_path, key_hex) if x),
+        )
+
+    perm_key = tmp_path / "perm.key"
+    perm_key.write_text(key_hex, encoding="ascii")
+    for mode in (0o640, 0o644, 0o444, 0o700, 0o500):
+        perm_key.chmod(mode)
+        run_cli(
+            ["once"],
+            {
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(perm_key),
+            },
+            expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+            forbidden=(str(perm_key), key_hex),
+        )
+
+    other_uid = os.geteuid() + 1
+    with monkeypatch.context() as env:
+        env.setattr(cli.os, "geteuid", lambda: other_uid)
+        run_cli(
+            ["once"],
+            {
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+            },
+            expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+            forbidden=(str(valid_key), key_hex),
+        )
+
+    content_key = tmp_path / "content.key"
+    for bad_bytes in (
+        b"",
+        b"3" * 62,
+        b"3" * 66,
+        b"A" * 64,
+        key_hex.encode("ascii") + b"\r\n",
+        key_hex.encode("ascii") + b"\n\n",
+        key_hex.encode("ascii") + b" ",
+        b" " + key_hex.encode("ascii"),
+        b"g" * 64,
+        b"\xff" * 32,
+        b"3" * 200,
+    ):
+        content_key.write_bytes(bad_bytes)
+        content_key.chmod(0o600)
+        run_cli(
+            ["once"],
+            {
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(content_key),
+            },
+            expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+            forbidden=(str(content_key), key_hex),
+        )
+
+    # Key reuse against deployment ID, gateway keys, or gateway key file is rejected.
+    same_as_dep = tmp_path / "dep.key"
+    same_as_dep.write_text(selected, encoding="ascii")
+    same_as_dep.chmod(0o600)
+    run_cli(
+        ["once"],
+        {
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(same_as_dep),
+        },
+        expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+        forbidden=(str(same_as_dep), selected),
+    )
+    run_cli(
+        ["once"],
+        {
+            "RUNTIME_GATEWAY_KEY": key_hex,
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+        },
+        expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+        forbidden=(str(valid_key), key_hex),
+    )
+    run_cli(
+        ["once"],
+        {
+            "RUNTIME_ALTERNATE_URL": "https://alternate.invalid/v1",
+            "RUNTIME_ALTERNATE_KEY": key_hex,
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+        },
+        expected="Invalid RUNTIME_CACHE_PARTITION_KEY_FILE",
+        forbidden=(str(valid_key), key_hex),
+    )
+    copied = tmp_path / "copied.key"
+    copied.write_text(key_hex + "\n", encoding="ascii")
+    copied.chmod(0o600)
+    for reused in (hardlink, copied):
+        with monkeypatch.context() as env:
+            clear_runtime(env)
+            for k, v in {
+                "RUNTIME_MODE": "agent",
+                "RUNTIME_BASE_URL": URL,
+                "RUNTIME_MODEL": MODEL,
+                "RUNTIME_GATEWAY_KEY_FILE": str(reused),
+                "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+                "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+            }.items():
+                env.setenv(k, v)
+            with pytest.raises(SystemExit) as caught:
+                cli.route()
+            assert str(caught.value) == "Invalid RUNTIME_CACHE_PARTITION_KEY_FILE"
+            assert str(valid_key) not in str(caught.value) and key_hex not in str(caught.value)
+    run_cli(
+        ["inspect-deployment"],
+        {
+            "RUNTIME_GATEWAY_KEY": "non-ascii-\u00e9",
+            "RUNTIME_CACHE_PARTITION_DEPLOYMENT": selected,
+            "RUNTIME_CACHE_PARTITION_KEY_FILE": str(valid_key),
+        },
+        expected="invalid_api_key",
+        forbidden=(str(valid_key), key_hex, "non-ascii"),
+    )
