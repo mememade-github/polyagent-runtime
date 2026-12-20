@@ -5335,15 +5335,18 @@ class Store:
                     or (approve and approval["call"]["name"] in ("run_command", "open_terminal"))
                 )
             )
+            # Lock the session event cursor before checking deadlines so a wait
+            # on sessions cannot commit a decision past expiry or time limit.
+            _require(
+                db.execute(
+                    "SELECT id FROM sessions WHERE id=%s FOR NO KEY UPDATE",
+                    (run["session_id"],),
+                ).fetchone(),
+                "conflict",
+            )
             expired = _expired(db, approval)
             timed_out = not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]
-            if timed_out:
-                self._append(db, run, "limit.exceeded", {"error": "time_limit"})
-                self._append(db, run, "run.failed", {"error": "time_limit", "usage": None})
-                decision = None
-            elif expired:
-                decision = "approval.expired"
-            elif approve:
+            if not timed_out and not expired and approve:
                 call = approval["call"]
                 _tool_authority(db, run, call, prior=approval, reviewer=by)
                 if call["name"] == mcp_calls.NAME:
@@ -5384,17 +5387,33 @@ class Store:
                         and snapshot["version"] == call["version"],
                         "conflict",
                     )
+                expired = _expired(db, approval)
+                timed_out = (
+                    not _time_remaining(db, run) and run["deadline"] <= run["approval_until"]
+                )
+            if timed_out:
+                self._append(db, run, "limit.exceeded", {"error": "time_limit"})
+                self._append(db, run, "run.failed", {"error": "time_limit", "usage": None})
+                decision = None
+            elif expired:
+                decision = "approval.expired"
+            elif approve:
                 decision = "approval.granted"
             else:
                 decision = "approval.rejected"
-            data = {"id": approval_id, "digest": digest, "by": by, "basis": "approve_flag"}
+            data = {
+                "id": approval_id,
+                "digest": digest,
+                "by": by,
+                "basis": "deadline" if decision == "approval.expired" else "approve_flag",
+            }
             route = None
             if decision == "approval.granted" and background:
                 data["background"] = True
                 route = approval_id
             status = "failed"
             if decision:
-                self._append(db, run, decision, data)
+                self._append(db, {**run, "worker": by}, decision, data)
                 status = "queued" if decision == "approval.granted" else "cancelled"
             db.execute(
                 "UPDATE runs SET status=%s, background_approval=%s WHERE id=%s",

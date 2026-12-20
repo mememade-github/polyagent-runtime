@@ -402,7 +402,7 @@ def test_agent_approval_records_usage_outside_the_digest_and_who_decided(store, 
     assert requested["digest"] == _binding(row, CALL)
     store.decide(owner, requested["id"], requested["digest"], True, by="reader-laptop")
     granted = store.events(owner, run)[-1]
-    assert granted["kind"] == "approval.granted"
+    assert granted["kind"] == "approval.granted" and granted["actor"] == "reader-laptop"
     assert granted["data"] == {
         "id": requested["id"],
         "digest": requested["digest"],
@@ -479,6 +479,10 @@ def test_second_step_keeps_the_first_receipt(store, owner, decision):
         assert events[-1]["kind"] == (
             "approval.expired" if decision == "expire" else "approval.rejected"
         )
+        assert events[-1]["actor"] == "reader"
+        assert events[-1]["data"]["basis"] == (
+            "deadline" if decision == "expire" else "approve_flag"
+        )
 
 
 def test_required_read_cannot_use_an_older_receipt_or_a_different_version(store, owner):
@@ -529,6 +533,141 @@ def test_expiry_races_decision_and_two_workers(store, owner):
     assert chain[-1]["data"]["id"] == approval["id"]
     assert chain[-1]["data"]["digest"] == approval["digest"]
     assert store.enqueue(owner, chain[0]["session_id"], "next", "hello", "demo")
+
+
+def _wait_run_locked(dsn, owner, run_id, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    with psycopg.connect(dsn) as probe:
+        while time.monotonic() < deadline:
+            try:
+                probe.execute("SET LOCAL ROLE polyagent_api")
+                probe.execute("SET LOCAL search_path TO pg_catalog, polyagent, pg_temp")
+                probe.execute(
+                    "SELECT set_config('app.tenant_id', %s, true), "
+                    "set_config('app.user_id', %s, true)",
+                    owner,
+                )
+                probe.execute("SELECT id FROM runs WHERE id=%s FOR UPDATE NOWAIT", (run_id,))
+            except psycopg.errors.LockNotAvailable:
+                probe.rollback()
+                return
+            probe.rollback()
+            time.sleep(0.01)
+    raise AssertionError("decision did not acquire the run lock before timeout")
+
+
+@pytest.mark.parametrize("case", ["approve", "reject", "background"])
+def test_decision_blocked_on_session_lock_past_expiry_cannot_commit(store, owner, case):
+    if case == "background":
+        target = Store(store.dsn, workspace_image="sha256:" + "b" * 64)
+        session = target.create_session(owner)
+        target.put_workspace(owner, session, {"test.py": "print(1)"}, 0)
+        run = target.enqueue(owner, session, "key", "run", "agent", workspace=True)
+        gen = target.claim("first", 60, "agent")["generation"]
+        call = {
+            "id": "call",
+            "policy": "offline-kvm-v1",
+            "name": "run_command",
+            "args": {"argv": ["python", "test.py"]},
+        }
+        target.request_approval(run, gen, call, 2)
+        approval = target.get_run(owner, run)["approval"]
+        mode, approve, background = "agent", True, True
+    else:
+        target = store
+        run, approval = pending_read(store, owner, ttl=2)
+        session = store.events(owner, run)[0]["session_id"]
+        mode, approve, background = "demo", case == "approve", False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with target._transaction("api", owner) as blocker:
+            blocker.execute("SELECT id FROM sessions WHERE id=%s FOR SHARE", (session,))
+            first = pool.submit(
+                target.decide,
+                owner,
+                approval["id"],
+                approval["digest"],
+                approve,
+                by="reviewer-a",
+                background=background,
+            )
+            _wait_run_locked(target.dsn, owner, run)
+            remaining = blocker.execute(
+                "SELECT extract(epoch FROM expires_at - clock_timestamp()) AS s "
+                "FROM approvals WHERE id=%s",
+                (approval["id"],),
+            ).fetchone()["s"]
+            assert remaining > 0
+            second = pool.submit(
+                target.decide,
+                owner,
+                approval["id"],
+                approval["digest"],
+                not approve,
+                by="reviewer-b",
+            )
+            time.sleep(float(remaining) + 0.15)
+            assert blocker.execute(
+                "SELECT clock_timestamp() >= expires_at AS done FROM approvals WHERE id=%s",
+                (approval["id"],),
+            ).fetchone()["done"]
+        with pytest.raises(StorageError, match="expired"):
+            first.result(timeout=10)
+        with pytest.raises(StorageError, match="conflict"):
+            second.result(timeout=10)
+
+    state = target.get_run(owner, run)
+    assert state["status"] == "cancelled" and state["background_approval"] is None
+    chain = target.events(owner, run)
+    assert [e["kind"] for e in chain[2:]] == ["approval.requested", "approval.expired"]
+    assert chain[-1]["actor"] == "reviewer-a"
+    assert chain[-1]["data"] == {
+        "id": approval["id"],
+        "digest": approval["digest"],
+        "by": "reviewer-a",
+        "basis": "deadline",
+    }
+    assert not target.claim("late", 60, mode)
+    if background:
+        assert not target.claim("late-bg", 60, mode, background=True)
+    assert target.enqueue(owner, session, "next", "hello", mode)
+
+
+def test_decision_blocked_on_session_lock_past_time_limit_fails_run(store, owner):
+    store.put_memory(owner, PATH, "private", 0)
+    session = store.create_session(owner)
+    run = store.enqueue(owner, session, "key", "read", "demo", limits=Limits(seconds=2))
+    job = store.claim("first", 60, "demo")
+    store.request_approval(run, job["generation"], CALL, 60)
+    approval = store.get_run(owner, run)["approval"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store._transaction("api", owner) as blocker:
+            blocker.execute("SELECT id FROM sessions WHERE id=%s FOR SHARE", (session,))
+            first = pool.submit(
+                store.decide, owner, approval["id"], approval["digest"], True, by="reviewer-a"
+            )
+            _wait_run_locked(store.dsn, owner, run)
+            remaining = blocker.execute(
+                "SELECT extract(epoch FROM deadline - clock_timestamp()) AS s FROM runs WHERE id=%s",
+                (run,),
+            ).fetchone()["s"]
+            assert remaining > 0
+            time.sleep(float(remaining) + 0.15)
+            assert blocker.execute(
+                "SELECT clock_timestamp() >= deadline AS done FROM runs WHERE id=%s",
+                (run,),
+            ).fetchone()["done"]
+        with pytest.raises(StorageError, match="time_limit"):
+            first.result(timeout=10)
+
+    state = store.get_run(owner, run)
+    assert state["status"] == "failed" and state["error"] == "time_limit"
+    chain = store.events(owner, run)
+    assert [e["kind"] for e in chain[-2:]] == ["limit.exceeded", "run.failed"]
+    assert [e["actor"] for e in chain[-2:]] == [owner[1], owner[1]]
+    assert "approval.granted" not in [e["kind"] for e in chain]
+    assert not store.claim("late", 60, "demo")
 
 
 def test_timer_never_revokes_an_accepted_grant(store, owner):
