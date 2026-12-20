@@ -12,7 +12,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
-from test_authorization import ANSWER, DOC, NOTE, OWNER, decide, instance, rules, submit  # noqa: F401
+from test_alternate import overloaded, pair  # noqa: F401
+from test_authorization import ANSWER, DOC, NOTE, OWNER, decide, decisions, instance, rules, submit  # noqa: F401
 from test_mcp import completed, connected, due, peer, queue_task  # noqa: F401
 from test_storage import Assignment, _draft
 from test_workspace import KEY, db, proposal, setup_run  # noqa: F401
@@ -434,3 +435,171 @@ def test_plan_reference_across_approval(instance, collector):  # noqa: F811
             assert tags["gen_ai.provider.name"].string_value == "openai_compatible"
             assert "gen_ai.request.model" not in tags
     print("task across approval and two claims", claims, len(saved), "spans match the plan and run")
+
+
+def test_auto_zero_temperature_reconciles_wire_policy_and_trace(instance, collector):  # noqa: F811
+    store, fake, worker = instance
+    policy = rules(fake.url)
+    policy.collector = collector.endpoint
+    policy.classes["internal"].targets = ["local"]
+    for cls in policy.classes.values():
+        cls.delivery = ["trace"]
+    store.install_policy(policy, 0)
+    worker.gateway = Gateway(fake.url, fake.model, "key", auto_zero_deployment="e" * 64)
+    fake.replies = [
+        tool_call(f'{{"path":"{DOC}","version":1}}', usage={"total_tokens": 17}),
+        ANSWER,
+        ANSWER,
+    ]
+
+    def chat_by_attempt(run_id):
+        found = {}
+        for s in spans(collector):
+            if s.name != "chat":
+                continue
+            attrs = {a.key: a.value for a in s.attributes}
+            if attrs["runtime.run_id"].string_value == run_id:
+                attempt = attrs["runtime.attempts"].int_value
+                assert attempt not in found
+                found[attempt] = attrs
+        return found
+
+    with sending(store) as provider:
+        matched = submit(store, "read note", key="matched")
+        assert worker.once()
+        decide(store, matched)
+        assert worker.once()
+        assert provider.force_flush()
+        # Flush before policy rotation so matched's spans are delivered under policy v1.
+        flushed = chat_by_attempt(matched)
+        assert set(flushed) == {1, 2}
+        assert flushed[1]["runtime.generation"].int_value == 1
+        assert flushed[1]["runtime.policy_version"].int_value == 1
+        assert flushed[1]["gen_ai.request.model"].string_value == "e" * 64
+        flushed_temp = flushed[1]["gen_ai.request.temperature"]
+        assert flushed_temp.WhichOneof("value") == "double_value"
+        assert flushed_temp.double_value == 0.0
+        assert flushed[2]["runtime.generation"].int_value == 2
+        assert flushed[2]["runtime.policy_version"].int_value == 1
+        assert flushed[2]["gen_ai.request.model"].string_value == "e" * 64
+        assert "gen_ai.request.temperature" not in flushed[2]
+
+        denied = submit(store, "SENSITIVE", key="denied-auto")
+        # Remove internal target so SENSITIVE is denied before sending.
+        policy.classes["internal"].targets = []
+        store.install_policy(policy, 1)
+        assert worker.once()
+        assert len(fake.requests) == 2
+        worker.gateway = Gateway(fake.url, fake.model, "key", auto_zero_deployment="9" * 64)
+        stale = submit(store, "plain", key="stale")
+        assert worker.once()
+
+    assert store.get_run(OWNER, matched)["status"] == "succeeded"
+    assert store.get_run(OWNER, denied)["error"] == "policy_destination"
+    assert store.get_run(OWNER, stale)["status"] == "succeeded"
+
+    # Wire payloads: proposal (auto, matched) has 0.0; follow-up (none) and stale omit it.
+    assert len(fake.requests) == 3
+    assert fake.requests[0]["temperature"] == 0.0
+    assert "temperature" not in fake.requests[1]
+    assert "temperature" not in fake.requests[2]
+
+    # Ledger policy.model events match wire payloads exactly.
+    matched_decisions = [
+        e["data"] for e in store.events(OWNER, matched) if e["kind"] == "policy.model"
+    ]
+    assert matched_decisions[0]["temperature"] == 0.0
+    assert "temperature" not in matched_decisions[1]
+    denied_decisions = [
+        e["data"] for e in store.events(OWNER, denied) if e["kind"] == "policy.model"
+    ]
+    assert denied_decisions[0]["decision"] == "policy_destination"
+    assert "temperature" not in denied_decisions[0]
+    stale_decisions = [e["data"] for e in store.events(OWNER, stale) if e["kind"] == "policy.model"]
+    assert "temperature" not in stale_decisions[0]
+
+    # OTLP chat spans reconcile with policy.model and wire payloads by run and attempt sequence.
+    chats = [s for s in spans(collector) if s.name == "chat"]
+    assert len(chats) == 3
+    matched_spans = chat_by_attempt(matched)
+    stale_spans = chat_by_attempt(stale)
+    assert set(matched_spans) == {1, 2}
+    assert set(stale_spans) == {1}
+    assert not chat_by_attempt(denied)
+    assert matched_spans[1]["runtime.generation"].int_value == 1
+    assert matched_spans[1]["runtime.policy_version"].int_value == 1
+    assert matched_spans[1]["gen_ai.request.model"].string_value == "e" * 64
+    matched_temp = matched_spans[1]["gen_ai.request.temperature"]
+    assert matched_temp.WhichOneof("value") == "double_value"
+    assert matched_temp.double_value == 0.0
+    assert matched_spans[2]["runtime.generation"].int_value == 2
+    assert matched_spans[2]["runtime.policy_version"].int_value == 1
+    assert matched_spans[2]["gen_ai.request.model"].string_value == "e" * 64
+    assert "gen_ai.request.temperature" not in matched_spans[2]
+    assert stale_spans[1]["runtime.generation"].int_value == 1
+    assert stale_spans[1]["runtime.policy_version"].int_value == 2
+    assert stale_spans[1]["gen_ai.request.model"].string_value == "e" * 64
+    assert "gen_ai.request.temperature" not in stale_spans[1]
+
+
+def test_alternate_overload_omits_temperature_across_wire_ledger_and_trace(
+    pair,  # noqa: F811
+    collector,
+):
+    from polyagent_runtime.storage import Limits
+
+    store, a, b, worker, policy = pair
+    policy.collector = collector.endpoint
+    for cls in policy.classes.values():
+        cls.delivery = ["trace"]
+    store.install_policy(policy, 0)
+    opted_in_alternate = Gateway(b.url, a.model, "other", auto_zero_deployment="f" * 64)
+    worker.gateway = Gateway(
+        a.url,
+        a.model,
+        "key",
+        alternate=opted_in_alternate,
+        auto_zero_deployment="e" * 64,
+    )
+    a.replies[:] = [overloaded(429)]
+    b.replies[:] = [text("ALT-OK")]
+
+    with sending(store) as provider:
+        rid = store.enqueue(
+            OWNER,
+            None,
+            "alt-temp",
+            "hello",
+            "agent",
+            recipient="sender",
+            allow_questions=True,
+            limits=Limits(requests=4),
+        )
+        assert worker.once()
+        assert provider.force_flush()
+
+    assert store.get_run(OWNER, rid)["status"] == "succeeded"
+    assert len(a.requests) == 1 and len(b.requests) == 1
+    assert a.requests[0]["temperature"] == 0.0
+    assert "temperature" not in b.requests[0]
+
+    primary_decision, alt_decision = decisions(store, rid)
+    assert primary_decision["temperature"] == 0.0 and "alternate_for" not in primary_decision
+    assert "temperature" not in alt_decision and alt_decision["alternate_for"] == 1
+
+    chats = {}
+    for s in spans(collector):
+        if s.name != "chat":
+            continue
+        attrs = {a.key: a.value for a in s.attributes}
+        assert attrs["runtime.run_id"].string_value == rid
+        attempt = attrs["runtime.attempts"].int_value
+        assert attempt not in chats
+        chats[attempt] = attrs
+    assert set(chats) == {1, 2}
+    assert chats[1]["gen_ai.request.model"].string_value == "e" * 64
+    primary_temp = chats[1]["gen_ai.request.temperature"]
+    assert primary_temp.WhichOneof("value") == "double_value"
+    assert primary_temp.double_value == 0.0
+    assert chats[2]["gen_ai.request.model"].string_value == "f" * 64
+    assert "gen_ai.request.temperature" not in chats[2]

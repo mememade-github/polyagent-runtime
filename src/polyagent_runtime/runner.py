@@ -74,7 +74,17 @@ class _RunGateway:
                 for d in definitions
             ]
 
-        def admit(target, replacement=None):
+        def admit(gateway, target, replacement=None):
+            temperature = (
+                gateway.sampling_temperature(
+                    tools=definitions or None,
+                    tool_choice=kwargs.get("tool_choice"),
+                    deployment=target["deployment"],
+                    alternate=bool(replacement),
+                )
+                if target
+                else None
+            )
             return self.store.begin_model(
                 self.run,
                 self.generation,
@@ -84,9 +94,10 @@ class _RunGateway:
                 menu=menu,
                 sampling=sampling,
                 replacement=replacement,
+                temperature=temperature,
             )
 
-        admitted = admit(destination)
+        admitted = admit(self.gateway, destination)
         try:
             return self._attempt(
                 self.gateway, destination, admitted, definitions, args, kwargs.copy()
@@ -119,9 +130,19 @@ class _RunGateway:
         alternate.check(guard=guard)
         with guard():
             target = alternate.deployment()
-        return self._attempt(alternate, target, admit(target, permit), definitions, args, kwargs)
+        return self._attempt(
+            alternate,
+            target,
+            admit(alternate, target, permit),
+            definitions,
+            args,
+            kwargs.copy(),
+            alternate=True,
+        )
 
-    def _attempt(self, gateway, destination, admitted, definitions, args, kwargs):
+    def _attempt(
+        self, gateway, destination, admitted, definitions, args, kwargs, *, alternate=False
+    ):
         ordinal, version, names, frame = admitted
         if version:
             kwargs["deployment"] = destination["deployment"]
@@ -159,6 +180,14 @@ class _RunGateway:
             kwargs["on_text"] = emit
         if version and definitions:
             kwargs["tools"] = [d for d in definitions if d["function"]["name"] in names]
+        if alternate:
+            kwargs["alternate"] = True
+        temperature = gateway.sampling_temperature(
+            tools=kwargs.get("tools"),
+            tool_choice=kwargs.get("tool_choice"),
+            deployment=kwargs.get("deployment"),
+            alternate=alternate,
+        )
         attributes = {
             "runtime.attempts": ordinal,
             "gen_ai.provider.name": "litellm" if version else "openai_compatible",
@@ -166,6 +195,8 @@ class _RunGateway:
         if version:
             # The exact request model on a governed route is the deployment ID.
             attributes["gen_ai.request.model"] = destination["deployment"]
+        if temperature is not None:
+            attributes["gen_ai.request.temperature"] = temperature
         with span("chat", **attributes) as current:
             tokens = None
             detail = TokenDetail()

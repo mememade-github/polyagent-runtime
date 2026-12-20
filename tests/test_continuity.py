@@ -271,3 +271,45 @@ def test_obsolete_document_in_answer_to_failed_turn(instance, when):  # noqa: F8
         )
 
         assert r.status_code == 409
+
+
+def test_summary_preserves_approved_read_document_definition_and_retry(instance):  # noqa: F811
+    from polyagent_runtime.gateway import Gateway, GatewayError
+    from polyagent_runtime.harness import TOOL, invoke
+
+    store, fake, client, work, _ = configure(instance)
+    fake.replies[:] = [text(LONG), text("recalled")]
+    with client() as c:
+        first = start(c).raise_for_status().json()
+        assert work()
+        spec = checkpoint(store, first)
+        second = next_turn(c, first, prompt="recall", continuity=spec).raise_for_status().json()
+        assert work() and store.get_run(OWNER, second["id"])["status"] == "succeeded"
+    sent = fake.requests[-1]
+    assert [t for t in sent["tools"] if t["function"]["name"] == "read_document"] == [TOOL]
+    system = sent["messages"][0]["content"]
+    assert "A document is not a user turn." in system
+    assert "use its inline text directly without a document read." in system
+    assert 'An "open" item is not a "correction".' in system
+
+    summary_job = {
+        "mode": "agent",
+        "prompt": "Read a doc",
+        "approved": None,
+        "previous": [],
+        "max_tool_calls": 1,
+        "context_chars": 16384,
+        "context_summary": {"text": sent["messages"][3]["content"], "recent": []},
+    }
+    bad = tool_call('{"path": "/etc/passwd", "version": 1}')
+    fake.replies[:] = [bad, bad, bad]
+    seen_before = len(fake.requests)
+    with pytest.raises(GatewayError, match="invalid_arguments"):
+        invoke(summary_job, [], Gateway(fake.url, fake.model, "key"), lambda _: None)
+    retry_requests = fake.requests[seen_before:]
+    assert len(retry_requests) == 3
+    assert retry_requests[0]["tools"] == [TOOL]
+    assert (
+        "corrected read_document call with only path and version."
+        in (retry_requests[1]["messages"][-1]["content"])
+    )

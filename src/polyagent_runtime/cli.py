@@ -75,6 +75,7 @@ def route() -> tuple[str, Gateway | None]:
         key_file=key_file,
         alternate=alternate,
         wire=os.getenv("RUNTIME_WIRE", "chat"),
+        auto_zero_deployment=os.getenv("RUNTIME_AUTO_ZERO_DEPLOYMENT") if mode == "agent" else None,
     )
     return mode, gateway
 
@@ -707,6 +708,8 @@ def main():
             tracing.shutdown()
     except mcp_client.Unavailable as exc:
         raise SystemExit(str(exc)) from None
+    except GatewayError as exc:
+        raise SystemExit(f"Runtime setup or command failed ({exc})") from None
     except (ValueError, StorageError, psycopg.Error) as exc:
         # Pydantic and database exception text can contain credentials.
         raise SystemExit(f"Runtime setup or command failed ({type(exc).__name__})") from None

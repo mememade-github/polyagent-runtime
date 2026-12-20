@@ -79,6 +79,9 @@ def _safe(span):
         elif name == "gen_ai.request.model":
             if span.name != "chat" or not re.fullmatch(r"[0-9a-f]{64}", value):
                 return False
+        elif name == "gen_ai.request.temperature":
+            if span.name != "chat" or type(value) is not float or value != 0.0:
+                return False
         elif name in (
             "runtime.claim_seq",
             "gen_ai.usage.input_tokens",

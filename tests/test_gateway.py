@@ -747,3 +747,171 @@ def test_refused_tool_fields_are_named_without_the_body(error, code, caplog):
         client(lambda r: httpx.Response(400, json=padded)).complete(
             MESSAGES, max_tokens=8, tools=[TOOL]
         )
+
+
+def test_auto_zero_temperature_follows_the_selected_chat_deployment():
+    selected = "a" * 64
+    sent = []
+
+    def respond(request):
+        data = json.loads(request.content)
+        sent.append(data)
+        headers = {
+            **HEADERS,
+            "x-litellm-model-id": data["model"],
+            "x-litellm-model-api-base": URL,
+            "x-litellm-attempted-retries": "0",
+            "x-litellm-attempted-fallbacks": "0",
+        }
+        body = tool_call(ARGS) if data.get("tool_choice") == "required" else TEXT + STOP + DONE
+        return httpx.Response(200, headers=headers, content=body)
+
+    opted_in_alternate = Gateway(
+        URL,
+        MODEL,
+        KEY,
+        transport=httpx.MockTransport(respond),
+        auto_zero_deployment=selected,
+    )
+    alternate = client(respond)
+    primary = Gateway(
+        URL,
+        MODEL,
+        KEY,
+        transport=httpx.MockTransport(respond),
+        alternate=alternate,
+        auto_zero_deployment=selected,
+    )
+    assert (
+        opted_in_alternate.sampling_temperature(
+            tools=[TOOL], tool_choice="auto", deployment=selected
+        )
+        == 0.0
+    )
+    assert (
+        opted_in_alternate.sampling_temperature(
+            tools=[TOOL], tool_choice="auto", deployment=selected, alternate=True
+        )
+        is None
+    )
+    for service, deployment, tools, choice, is_alternate in [
+        (primary, selected, [TOOL], "auto", False),
+        (primary, "b" * 64, [TOOL], "auto", False),
+        (primary, None, [TOOL], "auto", False),
+        (primary, selected, [TOOL], "none", False),
+        (primary, selected, [TOOL], "required", False),
+        (primary, selected, [TOOL], None, False),
+        (primary, selected, None, None, False),
+        (alternate, selected, [TOOL], "auto", False),
+        (opted_in_alternate, selected, [TOOL], "auto", True),
+    ]:
+        service.complete(
+            MESSAGES,
+            max_tokens=8,
+            deployment=deployment,
+            upstream=URL if deployment else None,
+            tools=tools,
+            tool_choice=choice,
+            alternate=is_alternate,
+        )
+    assert sent[0]["temperature"] == 0.0 and sent[0]["tools"] == [TOOL]
+    assert all("temperature" not in message for message in sent[1:])
+    assert sent[5]["tools"] == [TOOL] and "tool_choice" not in sent[5]
+    assert sent[8]["tools"] == [TOOL] and sent[8]["tool_choice"] == "auto"
+    for invalid in ("alias", "", "A" * 64, 123):
+        with pytest.raises(GatewayError, match="invalid_deployment"):
+            Gateway(URL, MODEL, KEY, auto_zero_deployment=invalid)
+
+
+def test_cli_route_scopes_auto_zero_deployment_and_surfaces_invalid_value(monkeypatch):
+    import sys
+
+    from polyagent_runtime import cli
+
+    selected = "a" * 64
+    msg_stream = (
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message",'
+        f'"role":"assistant","content":[],"model":"{selected}","stop_reason":null,'
+        '"usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+        '"content_block":{"type":"text","text":""}}\n\n'
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+        '"delta":{"type":"text_delta","text":"ok"}}\n\n'
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        '"usage":{"output_tokens":2}}\n\n'
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    )
+    base = {
+        "RUNTIME_BASE_URL": URL,
+        "RUNTIME_MODEL": MODEL,
+        "RUNTIME_GATEWAY_KEY": KEY,
+        "RUNTIME_AUTO_ZERO_DEPLOYMENT": selected,
+        "RUNTIME_ALTERNATE_URL": "https://alternate.invalid/v1",
+        "RUNTIME_ALTERNATE_KEY": "alt-key",
+    }
+    cases = [
+        ("agent", "messages", "auto", False, False),
+        ("local", "chat", "auto", False, False),
+        ("agent", "chat", None, False, False),
+        ("agent", "chat", "auto", True, False),
+        ("agent", "chat", "auto", False, True),
+    ]
+    for mode, wire, choice, use_alt, expect_temp in cases:
+        seen = []
+
+        def respond(request, wire=wire, seen=seen):
+            data = json.loads(request.content)
+            seen.append(data)
+            upstream = "https://gateway.invalid" if wire == "messages" else URL
+            headers = {
+                **HEADERS,
+                "x-litellm-model-id": selected,
+                "x-litellm-model-api-base": upstream,
+                "x-litellm-attempted-retries": "0",
+                "x-litellm-attempted-fallbacks": "0",
+            }
+            return httpx.Response(
+                200,
+                headers=headers,
+                content=msg_stream if wire == "messages" else TEXT + STOP + DONE,
+            )
+
+        with monkeypatch.context() as env:
+            for k in list(cli.os.environ):
+                if k.startswith("RUNTIME_"):
+                    env.delenv(k)
+            for k, v in {**base, "RUNTIME_MODE": mode, "RUNTIME_WIRE": wire}.items():
+                env.setenv(k, v)
+            _, routed = cli.route()
+            target = routed.alternate if use_alt else routed
+            target._transport = httpx.MockTransport(respond)
+            upstream = "https://gateway.invalid" if wire == "messages" else URL
+            target.complete(
+                MESSAGES,
+                max_tokens=8,
+                tools=[TOOL],
+                tool_choice=choice,
+                deployment=selected,
+                upstream=upstream,
+            )
+            assert len(seen) == 1
+            assert ("temperature" in seen[0]) is expect_temp
+            if expect_temp:
+                assert seen[0]["temperature"] == 0.0
+
+    for bad in ("", "alias"):
+        with monkeypatch.context() as env:
+            for k in list(cli.os.environ):
+                if k.startswith("RUNTIME_"):
+                    env.delenv(k)
+            for k, v in {
+                **base,
+                "RUNTIME_MODE": "agent",
+                "RUNTIME_AUTO_ZERO_DEPLOYMENT": bad,
+            }.items():
+                env.setenv(k, v)
+            env.setattr(sys, "argv", ["polyagent-runtime", "inspect-deployment"])
+            with pytest.raises(SystemExit) as caught:
+                cli.main()
+            assert "invalid_deployment" in str(caught.value)

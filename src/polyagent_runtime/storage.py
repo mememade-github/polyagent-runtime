@@ -4414,6 +4414,7 @@ class Store:
         menu=None,
         sampling=None,
         replacement=None,
+        temperature=None,
     ):
         """Take a single policy snapshot for admission, audit and cost reservation."""
         with self._leased(run_id, generation, boundary=True) as (db, run):
@@ -4645,6 +4646,11 @@ class Store:
                         "target": target,
                         "deployment": rules.targets[target].deployment if target else None,
                         **({"alternate_for": replacement["attempt"]} if replacement else {}),
+                        **(
+                            {"temperature": temperature}
+                            if temperature is not None and not reason and not replacement
+                            else {}
+                        ),
                         "tools": sorted(permitted) if not reason else [],
                         "decision": reason or "allowed",
                         **(

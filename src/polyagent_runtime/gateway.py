@@ -499,10 +499,17 @@ class Gateway:
         transport: httpx.BaseTransport | None = None,
         wire: str = "chat",
         alternate: "Gateway | None" = None,
+        auto_zero_deployment: str | None = None,
     ):
         if wire not in ("chat", "messages"):
             raise GatewayError("invalid_gateway_wire")
         self.wire = wire
+        if auto_zero_deployment is not None and (
+            not isinstance(auto_zero_deployment, str)
+            or not re.fullmatch("[0-9a-f]{64}", auto_zero_deployment)
+        ):
+            raise GatewayError("invalid_deployment")
+        self._auto_zero_deployment = auto_zero_deployment
         self.alternate = alternate
         self._url = _endpoint(base_url)
         if not isinstance(model, str) or not model.strip():
@@ -522,6 +529,26 @@ class Gateway:
             "model": self.model,
             **({"wire": "messages"} if self.wire == "messages" else {}),
         }
+
+    def sampling_temperature(
+        self,
+        *,
+        tools: list[dict] | None = None,
+        tool_choice: str | None = None,
+        deployment: str | None = None,
+        alternate: bool = False,
+    ) -> float | None:
+        """Single source for applying temperature=0.0 on the selected chat deployment."""
+        if (
+            not alternate
+            and self.wire == "chat"
+            and tools
+            and tool_choice == "auto"
+            and deployment is not None
+            and deployment == self._auto_zero_deployment
+        ):
+            return 0.0
+        return None
 
     async def _metadata(self, path, headers):
         # An inactivity timeout alone permits a peer to drip headers forever
@@ -710,6 +737,7 @@ class Gateway:
         upstream: str | None = None,
         frame: tuple[dict, bytes] | None = None,
         on_text: Callable[[str], None] | None = None,
+        alternate: bool = False,
     ) -> Completion:
         """Return completed text, at most one tool call and the reported total, if supplied."""
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -776,6 +804,11 @@ class Gateway:
             request.update(tools=tools, parallel_tool_calls=False)
             if tool_choice is not None:
                 request["tool_choice"] = tool_choice
+            temperature = self.sampling_temperature(
+                tools=tools, tool_choice=tool_choice, deployment=deployment, alternate=alternate
+            )
+            if temperature is not None:
+                request["temperature"] = temperature
         elif tool_choice is not None:
             raise GatewayError("invalid_tool_choice")
         if self.wire == "messages":

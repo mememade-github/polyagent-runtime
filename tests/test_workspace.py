@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -450,6 +451,243 @@ def test_final_signal_diagnosis_preserves_the_observation(status, code, tool):
         assert (advice["role"] == "user" and "who sent it" in advice["content"]) == (
             status == "signalled"
         )
+
+
+@pytest.mark.parametrize(
+    "case,visible,argv,expected,forbidden",
+    [
+        (
+            "truncated_exited",
+            {"status": "exited", "code": 0, "stdout_truncated": True},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is true: the terminal capture exceeded its limit"
+                " and was truncated (independent of command.status and command.code)."
+            ),
+            "stayed within its limit",
+        ),
+        (
+            "truncated_signalled",
+            {"status": "signalled", "code": -15, "stdout_truncated": True},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is true: the terminal capture exceeded its limit"
+                " and was truncated (independent of command.status and command.code)."
+            ),
+            "stayed within its limit",
+        ),
+        (
+            "timeout_truncated",
+            {"status": "timeout", "code": -9, "stdout_truncated": True},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is true: the terminal capture exceeded its limit"
+                " and was truncated (independent of command.status and command.code)."
+            ),
+            "stayed within its limit",
+        ),
+        (
+            "withheld_truncated",
+            {"status": "exited", "code": 0, "output_withheld": True, "stdout_truncated": True},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is true: the terminal capture exceeded its limit"
+                " and was truncated (independent of command.status and command.code)."
+            ),
+            "stayed within its limit",
+        ),
+        (
+            "untruncated_exited",
+            {"status": "exited", "code": 0},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is omitted because the terminal capture stayed"
+                " within its limit (not truncated); omitting the transcript is visibility"
+                " redaction, not truncation, and does not show whether the program printed text."
+            ),
+            "command.stdout_truncated is true",
+        ),
+        (
+            "untruncated_signalled",
+            {"status": "signalled", "code": -15},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is omitted because the terminal capture stayed"
+                " within its limit (not truncated); omitting the transcript is visibility"
+                " redaction, not truncation, and does not show whether the program printed text."
+            ),
+            "command.stdout_truncated is true",
+        ),
+        (
+            "timeout_untruncated",
+            {"status": "timeout", "code": -9},
+            COMMAND["argv"],
+            (
+                "command.stdout_truncated is omitted because the terminal capture stayed"
+                " within its limit (not truncated); omitting the transcript is visibility"
+                " redaction, not truncation, and does not show whether the program printed text."
+            ),
+            "command.stdout_truncated is true",
+        ),
+        (
+            "withheld",
+            {"status": "exited", "code": 0, "output_withheld": True},
+            COMMAND["argv"],
+            None,
+            "stayed within its limit",
+        ),
+        (
+            "launch_error",
+            {"status": "launch_error", "errno": 2},
+            COMMAND["argv"],
+            None,
+            "stayed within its limit",
+        ),
+        (
+            "cells",
+            {"status": "exited", "code": 0, "cells": True},
+            ["python-cells"],
+            None,
+            "stayed within its limit",
+        ),
+    ],
+)
+def test_terminal_truncation_reminder_distinguishes_observed_states(
+    case, visible, argv, expected, forbidden
+):
+    from polyagent_runtime import harness
+
+    approved = {
+        **proposal("open_terminal", {"argv": argv, "rows": 24, "columns": 80}),
+        "image": IMAGE,
+    }
+    job = {
+        "approved": approved,
+        "mode": "agent",
+        "prompt": "Was the terminal output truncated? Answer only Yes or No.",
+        "workspace_image": IMAGE,
+        "step": 1,
+        "max_tool_calls": 1,
+    }
+    content = json.dumps({"version": 1, "command": visible})
+    with FakeInference(KEY, replies=[text("No")]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        assert (
+            harness.invoke(job, [], gw, lambda _: {"command": visible, "content": content})[0]
+            == "No"
+        )
+    advice = fake.requests[0]["messages"][-1]
+    assert advice["role"] == "user"
+    assert forbidden not in advice["content"], case
+    assert not re.search(r"\b(?:yes|no)\b", advice["content"], re.IGNORECASE), case
+    if expected is not None:
+        assert advice["content"].startswith(expected), case
+    else:
+        assert "command.stdout_truncated is true" not in advice["content"], case
+        assert "command.stdout_truncated is omitted" not in advice["content"], case
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_terminal_withheld_output_preserves_privacy_and_truncation_warning(db, truncated):
+    store, owner, _ = db
+    run, generation = setup_run(db)
+    operation = proposal("open_terminal", {**COMMAND, "rows": 24, "columns": 80})
+    store.request_approval(run, generation, operation, 60)
+    approval = store.get_run(owner, run)["approval"]
+    store.decide(owner, approval["id"], approval["digest"], True, "reviewer")
+    secret = "password=test-marker"
+    stdout = secret + ("x" * (8192 - len(secret)) if truncated else "")
+
+    class Output:
+        image = store.workspace_image
+
+        def run(self, tree, argv, *, before_start, check, screen, handle, control_guard):
+            release = before_start("f" * 64, "daemon")
+            handle({"pid": 42, "stdout": stdout, "stdout_truncated": truncated, "ack": None})
+            release()
+            return {
+                "pid": 42,
+                "status": "exited",
+                "code": 0,
+                "stdout": stdout,
+                "stdout_truncated": truncated,
+                "ack": None,
+                "image": self.image,
+                "input_sha256": approval["call"]["input_sha256"],
+            }
+
+    with FakeInference(KEY, replies=[text("observed")]) as fake:
+        worker = Worker(store, Gateway(fake.url, "local-agent", KEY), "agent", executor=Output())
+        assert worker.once()
+    events = store.events(owner, run)
+    assert "test-marker" not in json.dumps(events)
+    output_events = [e["data"] for e in events if e["kind"] == "terminal.output"]
+    assert output_events == [
+        {"call_id": operation["id"], "offset": 0, "text": "", "withheld": True}
+    ]
+    (receipt,) = [e["data"]["result"] for e in events if e["kind"] == "tool.completed"]
+    assert receipt["command"]["output_withheld"] is True
+    assert receipt["command"]["stdout_truncated"] is truncated
+    assert "stdout" not in receipt["command"]
+    shown = json.loads(receipt["content"])["command"]
+    assert shown["output_withheld"] is True
+    assert shown["transcript_visibility"] == "owner_only"
+    assert "stdout" not in shown
+    if truncated:
+        assert shown["stdout_truncated"] is True
+    else:
+        assert "stdout_truncated" not in shown
+    (request,) = fake.requests
+    assert "test-marker" not in json.dumps(request)
+    advice = request["messages"][-1]
+    assert advice["role"] == "user"
+    assert "command.stdout_truncated is omitted" not in advice["content"]
+    if truncated:
+        assert "command.stdout_truncated is true" in advice["content"]
+    else:
+        assert "command.stdout_truncated is true" not in advice["content"]
+
+
+@pytest.mark.parametrize(
+    "extra,reply,expected",
+    [
+        ({}, "READY", True),
+        ({"policy_tools": []}, "READY", True),
+        ({"check_commands": [COMMAND["argv"]]}, "READY", False),
+        (
+            {"planning": True},
+            '{"tasks":[{"id":"a","goal":"g","success":"s","after":[]}]}',
+            False,
+        ),
+        ({"task": {"criterion": "check"}, "check_commands": [COMMAND["argv"]]}, "READY", False),
+        ({"procedure": {"policy": 1}, "check_commands": [COMMAND["argv"]]}, "READY", False),
+        ({"workspace_image": None}, "READY", False),
+    ],
+)
+def test_ordinary_workspace_prompt_balances_direct_answers_and_proposals(extra, reply, expected):
+    from polyagent_runtime import harness
+
+    job = {
+        "approved": None,
+        "mode": "agent",
+        "prompt": "Do not open a terminal or use tools. Return only READY.",
+        "workspace_image": IMAGE,
+        "max_tool_calls": 1,
+        **extra,
+    }
+    with FakeInference(KEY, replies=[text(reply)]) as fake:
+        gw = Gateway(fake.url, "local-agent", KEY)
+        got, _, attempts = harness.invoke(job, [], gw, lambda _: {})
+    assert got == reply and attempts == 1
+    (request,) = fake.requests
+    assert request["tool_choice"] == "auto"
+    system = request["messages"][0]["content"]
+    phrase = (
+        "Answer plain questions and requests that forbid tools directly."
+        " When the user asks for a workspace, command or terminal operation, propose the tool call"
+        " instead of answering without a receipt."
+    )
+    assert (phrase in system) is expected
 
 
 @pytest.mark.parametrize("case", ["direct", "reconsider", "stop"])

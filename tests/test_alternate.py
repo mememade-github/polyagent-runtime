@@ -279,3 +279,98 @@ def test_pinned_request_excludes_alternate(pair):
         ]
         == "no_alternate"
     )
+
+
+def test_summary_overload_keeps_approved_tool_contract_and_distinguishes_sampling(pair):
+    from polyagent_runtime import continuity
+
+    store, a, b, worker, policy = pair
+    store.install_policy(policy, 0)
+    # Even an alternate Gateway independently opted in for the alternate deployment must
+    # omit temperature on the actual alternate route.
+    opted_in_alternate = Gateway(b.url, a.model, "other", auto_zero_deployment="f" * 64)
+    assert (
+        opted_in_alternate.sampling_temperature(
+            tools=[TOOL], tool_choice="auto", deployment="f" * 64
+        )
+        == 0.0
+    )
+    assert (
+        opted_in_alternate.sampling_temperature(
+            tools=[TOOL], tool_choice="auto", deployment="f" * 64, alternate=True
+        )
+        is None
+    )
+    worker.gateway = Gateway(
+        a.url,
+        a.model,
+        "key",
+        auto_zero_deployment="e" * 64,
+    )
+    worker.gateway.alternate = opted_in_alternate
+    long_answer = "Keep label VIOLET-49" + " discard-padding" * 120
+    a.replies[:] = [text(long_answer), overloaded(429), text("stale-ok")]
+    b.replies[:] = [text("VIOLET-49")]
+
+    first = store.enqueue(
+        OWNER,
+        None,
+        "seed",
+        "create handoff",
+        "agent",
+        recipient="sender",
+        allow_questions=True,
+        limits=Limits(requests=4),
+    )
+    assert worker.once()
+    seed_events = store.events(OWNER, first)
+    assert seed_events[-1]["kind"] == "run.succeeded"
+    assert a.requests[0]["temperature"] == 0.0
+    assert decisions(store, first)[0]["temperature"] == 0.0
+
+    spec = continuity.Continuity(
+        through=seed_events[-1]["id"],
+        retain=[
+            continuity.Span(event=seed_events[-1]["id"], purpose="correction", start=0, end=20)
+        ],
+    )
+    recall = store.enqueue(
+        OWNER,
+        seed_events[-1]["session_id"],
+        "recall",
+        "return the correction",
+        "agent",
+        recipient="sender",
+        allow_questions=True,
+        checkpoint=spec,
+        limits=Limits(requests=4),
+    )
+    assert worker.once()
+    view = store.get_run(OWNER, recall)
+    assert view["status"] == "succeeded" and view["result"] == "VIOLET-49"
+    assert len(a.requests) == 2 and len(b.requests) == 1
+    assert a.requests[1]["tools"] == [TOOL, ASK] == b.requests[0]["tools"]
+    assert a.requests[1]["temperature"] == 0.0 and "temperature" not in b.requests[0]
+    recall_events = store.events(OWNER, recall)
+    overload = [e["data"] for e in recall_events if e["kind"] == "model.overload"]
+    assert [o["decision"] for o in overload] == ["allowed"]
+    primary_decision, alt_decision = decisions(store, recall)
+    assert primary_decision["temperature"] == 0.0 and "alternate_for" not in primary_decision
+    assert "temperature" not in alt_decision and alt_decision["alternate_for"] == 1
+
+    # A stale or rotated deployment ID retains default sampling and omits temperature in policy.model.
+    worker.gateway = Gateway(a.url, a.model, "key", auto_zero_deployment="9" * 64)
+    stale = store.enqueue(
+        OWNER,
+        None,
+        "stale",
+        "hello",
+        "agent",
+        recipient="sender",
+        allow_questions=True,
+        limits=Limits(requests=4),
+    )
+    assert worker.once()
+    assert store.get_run(OWNER, stale)["status"] == "succeeded"
+    assert "temperature" not in a.requests[2]
+    assert "temperature" not in decisions(store, stale)[0]
