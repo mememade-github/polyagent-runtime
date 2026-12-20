@@ -553,6 +553,8 @@ def test_approved_edit_test_repair_and_retest(db, case):
     if case != "direct":
         review = fake.requests[6]
         assert review["tool_choice"] == "auto"
+        assert len(fake.requests[5]["tools"]) > 1
+        assert [t["function"]["name"] for t in review["tools"]] == ["run_command"]
         assert review["messages"][:-1] == fake.requests[5]["messages"]
         assert "First text answer" not in str(review["messages"])
     assert fake.requests[-1]["tool_choice"] == ("auto" if case == "stop" else "none")

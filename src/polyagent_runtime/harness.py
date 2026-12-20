@@ -358,13 +358,16 @@ class SessionModel(BaseChatModel):
                 " Do not change anything without a request.",
             )
         elif self._patched_after_failure:
-            return self._remind(
+            commands = [t for t in self._definitions if t["function"]["name"] == "run_command"]
+            if commands and self._remind(
                 wire,
-                "No command has run on the edited revision. There is no pending approval."
-                " If asked to stop at the edit, report only the change. Omit unverified line numbers."
-                " If asked to rerun the test, use run_command now with the same argv."
-                " Do not describe a future call or claim an unobserved result.",
-            )
+                "The edit is complete. The earlier test only covers the old revision."
+                " If the user requested a retest now, respond with a run_command tool call"
+                " using the original argv. Otherwise return the requested report."
+                " Text cannot trigger approval or execute a command.",
+            ):
+                self._definitions = commands
+                return True
         return False
 
     def _propose(self, wire) -> AIMessage:
