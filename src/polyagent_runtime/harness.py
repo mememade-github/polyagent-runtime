@@ -578,12 +578,15 @@ class SessionModel(BaseChatModel):
                 " Otherwise follow the requested answer format exactly.",
             )
         if call["name"] == "open_terminal":
+            truncated = json.loads(result.content).get("command", {}).get("stdout_truncated")
+            warning = " The terminal output was truncated." if truncated is True else ""
             self._remind(
                 wire,
-                "This terminal receipt omits the transcript. Do not infer silence or who sent"
-                " a signal. The program can signal itself. When asked for only the final status,"
-                " return command.status alone without quotes, explanation or Markdown."
-                " Otherwise follow the requested format.",
+                "This terminal receipt omits the transcript even if the program printed text."
+                " Do not infer silence, missing capture or who sent a signal. A program can"
+                " signal itself. When asked for only the final status, return command.status"
+                " alone without quotes, explanation or Markdown. Otherwise follow the"
+                " requested format. An exit code is command.code, not the status." + warning,
             )
         elif call["name"] in desktop.TOOLS:
             self._desktop_guidance(wire)

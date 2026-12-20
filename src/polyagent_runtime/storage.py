@@ -7111,6 +7111,9 @@ class Store:
                         and not (k == "stdout_truncated" and v is False)
                     },
                 }
+                visible["command"]["transcript_visibility"] = "owner_only"
+                if command.get("status") == "signalled":
+                    visible["command"]["signal_origin"] = "unknown_self_or_external"
                 if command.get("cells"):
                     visible["command"]["cell_unconfirmed"] = bool(command["unconfirmed_cell"])
             result["content"] = ws.content(visible)

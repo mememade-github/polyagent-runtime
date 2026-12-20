@@ -2094,10 +2094,40 @@ def test_terminal_keeps_the_capture_private_and_warns_only_on_truncation(db, len
     assert result["command"]["stdout_truncated"] is (length > 8192)
     shown = json.loads(result["content"])["command"]
     assert "stdout" not in shown and shown["status"] == "exited" and shown["code"] == 0
+    assert shown["transcript_visibility"] == "owner_only"
+    assert "signal_origin" not in shown
+    assert "transcript_visibility" not in result["command"]
     if length > 8192:
         assert shown["stdout_truncated"] is True
     else:
         assert "stdout_truncated" not in shown
+
+
+@pytest.mark.parametrize("output", ["", "visible to owner"])
+def test_signal_origin_is_unknown_to_terminal_model(db, output):
+    if not os.getenv("RUNTIME_TEST_KVM_IMAGE"):
+        pytest.skip("Requires KVM")
+    store, owner, _ = db
+    run, generation = setup_run(db)
+    source = (
+        f"import os, signal; os.write(1, {output.encode()!r}); os.kill(os.getpid(), signal.SIGTERM)"
+    )
+    op = proposal("open_terminal", {"argv": ["python", "-c", source], "rows": 24, "columns": 80})
+    job = grant(db, run, generation, op)
+    executor = Executor(store.workspace_image, int(os.environ["RUNTIME_TEST_KVM_GID"]))
+    result = store.execute_workspace(run, job["generation"], job["approved"], executor)
+    (receipt,) = [
+        e["data"]["result"] for e in store.events(owner, run) if e["kind"] == "tool.completed"
+    ]
+    assert receipt == result
+    assert result["command"]["stdout"] == output
+    assert "signal_origin" not in result["command"]
+    shown = json.loads(result["content"])["command"]
+    assert shown["status"] == "signalled" and shown["code"] == -15
+    assert shown["signal_origin"] == "unknown_self_or_external"
+    assert shown["transcript_visibility"] == "owner_only"
+    assert "stdout" not in shown and "stderr" not in shown
+    assert "visible to owner" not in result["content"]
 
 
 def test_live_cpu_quota_on_same_terminal(db):
