@@ -125,7 +125,7 @@ runtime_request "$base/runs/$rid/events"
 | `GET /health/live`, `GET /health/ready` | Public process status and a check of database permissions, the embedded worker thread if present and the [model gateway](#model-gateway). Readiness does not send a prompt or probe external workers. |
 | `POST /runs` | [Open a session with its first run](#submit-once-from-the-cli-or-api). Returns the run and session IDs with 202. |
 | `POST /sessions` | Returns an owner-scoped ID with 201. |
-| `GET /sessions/{id}/artifacts` | List [file versions](#selected-build-outputs) and their originating events. Requires an owner credential. |
+| `GET /sessions/{id}/runs` | [Recover session work](#session-workspaces) with run IDs, pending approval and receipt metadata. |
 | `PUT /memories/{filename}`, `GET /memories/{filename}` | File names have a 1–64 character stem of ASCII letters, digits, underscores or hyphens followed by `.txt`. Write 1–8,192 characters with the expected version. Use 0 for creation. |
 | `POST /sessions/{id}/runs` | Submit a JSON `prompt` with one `Idempotency-Key` header. In agent mode optionally select [planning](#request-a-read-only-plan) or add `max_tool_calls` (integer 1–8, default 1). Returns 202 and an ID. |
 | `GET /runs/{id}` | Returns status, delivery metadata and an approval, result or error code when available. Read [result origin and observations](#result-origin-and-observations) before relying on a completed answer. |
@@ -139,7 +139,7 @@ runtime_request "$base/runs/$rid/events"
 | `GET /runs/{id}/workspace` | Exports the owner’s terminal revision, run status, image and usage for [independent checks](#independent-workspace-checks). Active runs return 409. An earlier run without a starting revision or a non-workspace run returns 404 when workspaces are enabled. |
 | `GET /runs/{id}/events` | Finite SSE replay. Reconnect with `Last-Event-ID` or `?after=` and the last sequence number. The header takes precedence. Events contain private data. |
 | `GET` or `POST /runs/{id}/submissions` | Inspect or propose [delivery of a prepared form](#deliver-a-prepared-form) or [file](#prepare-and-deliver-one-file). Decisions, reconciliation and compensation use the operation ID. |
-| `GET /artifacts` or `GET /sessions/{id}/artifacts` | Page through [output versions](#selected-build-outputs) for the owner or one session. |
+| `GET /artifacts` or `GET /sessions/{id}/artifacts` | Use an owner credential to page through [output versions](#selected-build-outputs) and their originating events for the owner or one session. |
 | `POST /artifacts/retire` | Retire the exact reviewed set of bodies for one name within a session or across the owner’s sessions. |
 | `POST /artifacts/{id}/grants` | Approves one [selected build output](#selected-build-outputs) for the specified viewer. |
 | `GET /artifacts/{id}/grants/{grant}` | Retrieves the approved attachment. |
