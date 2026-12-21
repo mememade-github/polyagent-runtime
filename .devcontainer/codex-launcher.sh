@@ -34,24 +34,38 @@ codex_healthy() {
 codex_clean_install() {
     pkg="$CODEX_NPM_PREFIX/lib/node_modules/@openai/codex"
     bak="$CODEX_NPM_PREFIX/.codex-pkg-bak"
+    had_pkg=0
     rm -rf "$bak" "$CODEX_NPM_PREFIX"/lib/node_modules/@openai/.codex-* 2>/dev/null || true
-    [ -e "$pkg" ] && mv "$pkg" "$bak"
+    if [ -e "$pkg" ] || [ -L "$pkg" ]; then
+        had_pkg=1
+        if ! mv "$pkg" "$bak"; then
+            echo "codex launcher: could not back up existing install; aborting reinstall" >&2
+            return 1
+        fi
+    fi
     if npm install -g --prefix "$CODEX_NPM_PREFIX" @openai/codex@latest && codex_healthy; then
         rm -rf "$bak" 2>/dev/null || true
         return 0
     fi
-    [ -e "$bak" ] && echo "codex launcher: reinstall failed; keeping previous install" >&2 ||
+    if [ -e "$bak" ] || [ -L "$bak" ]; then
+        echo "codex launcher: reinstall failed; keeping previous install" >&2
+        if ! ( rm -rf "$pkg" && mkdir -p "$(dirname "$pkg")" && mv "$bak" "$pkg" ); then
+            echo "codex launcher: failed to restore previous install from $bak" >&2
+        fi
+    elif [ "$had_pkg" -eq 1 ]; then
+        echo "codex launcher: reinstall failed; backup $bak missing, leaving $pkg untouched" >&2
+    else
         echo "codex launcher: reinstall failed; no previous install to keep" >&2
-    rm -rf "$pkg" 2>/dev/null || true
-    mkdir -p "$(dirname "$pkg")"
-    [ -e "$bak" ] && mv "$bak" "$pkg"
+        rm -rf "$pkg" 2>/dev/null || true
+    fi
     return 1
 }
 
 # Status codes (exit status of --update-only, read by setup-env.sh step 4):
 #   0  reinstalled to the latest version, or already at it; or
-#      SKIP_CODEX_UPDATE=1, in which case the install was neither checked
-#      nor changed
+#      SKIP_CODEX_UPDATE=1 (skips update checks; codex_recover_backup still
+#      runs first, under flock when available, on any launcher invocation to
+#      recover/clean a leftover .codex-pkg-bak)
 #   3  latest version not checked (npm missing, or registry unreachable while
 #      the real binary is executable); the current install is left as it is.
 #      Registry unreachable with no executable binary: a reinstall is tried.
@@ -86,11 +100,22 @@ codex_update_if_needed() {
     codex_healthy
 }
 
+codex_recover_backup() {
+    pkg="$CODEX_NPM_PREFIX/lib/node_modules/@openai/codex"
+    bak="$CODEX_NPM_PREFIX/.codex-pkg-bak"
+    [ -e "$bak" ] || return 0
+    if ! codex_healthy; then
+        rm -rf "$pkg" && mkdir -p "$(dirname "$pkg")" && mv "$bak" "$pkg"
+    else
+        rm -rf "$bak"
+    fi
+}
+
 codex_update_locked() {
     if command -v flock >/dev/null 2>&1; then
-        ( flock 9; codex_update_if_needed ) 9>"$CODEX_LOCK"
+        ( flock 9 || exit 1; codex_recover_backup && codex_update_if_needed ) 9>"$CODEX_LOCK"
     else
-        codex_update_if_needed
+        codex_recover_backup && codex_update_if_needed
     fi
 }
 

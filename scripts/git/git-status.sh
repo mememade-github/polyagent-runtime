@@ -40,10 +40,14 @@ get_repo_status() {
 
     local branch
     branch=$(git -C "$repo_path" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch="HEAD"
-    local remote=$(git -C "$repo_path" remote get-url origin 2>/dev/null | sed 's/.*@//' | sed 's/github_pat_[^@]*@//' || echo "N/A")
+    local remote
+    remote=$(git -C "$repo_path" remote get-url origin 2>/dev/null) && remote=${remote##*@} || remote="N/A"
+    [ -n "$remote" ] || remote="N/A"
     local last_commit_hash=$(git -C "$repo_path" rev-parse --short HEAD 2>/dev/null || echo "N/A")
     local last_commit_msg=$(git -C "$repo_path" log -1 --format='%s' 2>/dev/null || echo "N/A")
-    local last_commit_date=$(git -C "$repo_path" log -1 --format='%ci' 2>/dev/null | cut -d' ' -f1 || echo "N/A")
+    local last_commit_date
+    last_commit_date=$(git -C "$repo_path" log -1 --format='%cs' 2>/dev/null) || last_commit_date="N/A"
+    [ -n "$last_commit_date" ] || last_commit_date="N/A"
 
     # Change counts
     local staged=$(git -C "$repo_path" diff --cached --numstat 2>/dev/null | wc -l)

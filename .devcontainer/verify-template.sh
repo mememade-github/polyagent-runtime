@@ -143,10 +143,10 @@ else
     agy_try() {   # agy_try <want> <label> <PreToolUse|SessionStart> [command]
         if [ "$3" = PreToolUse ]; then
             IN=$(ptu "$4") || { fail "$2 (could not build input)"; return; }
-            HC=$(jq -r '[.[] | (.PreToolUse? // [])[] | select(.matcher == "run_command") | .hooks[].command] | first // empty' "$AH" 2>/dev/null)
+            HC=$(jq -r '[(.["claude-hooks"].PreToolUse? // [])[] | select(.matcher == "run_command") | .hooks[].command] | first // empty' "$AH" 2>/dev/null)
         else
             IN='{}'
-            HC=$(jq -r --arg e "$3" '[.[] | (.[$e]? // [])[] | .command] | first // empty' "$AH" 2>/dev/null)
+            HC=$(jq -r --arg e "$3" '[(.["claude-hooks"][$e]? // [])[] | .command] | first // empty' "$AH" 2>/dev/null)
         fi
         hrc=$?
         if [ "$hrc" -ne 0 ]; then fail "$2 (could not read .agents/hooks.json, jq=$hrc)"; return; fi

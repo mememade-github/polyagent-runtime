@@ -38,7 +38,7 @@ else
 fi
 end "JSON parse"
 
-# tomllib is in Python 3.11 and later; exit 3 marks only its absence.
+# tomllib is in Python 3.11+; fall back to tomli, and exit 3 only when neither is available.
 if ! command -v python3 >/dev/null 2>&1; then
   SKIPPED="$SKIPPED, TOML parse (no python3)"
 else
@@ -47,12 +47,15 @@ else
 try:
     import tomllib
 except ModuleNotFoundError:
-    sys.exit(3)
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        sys.exit(3)
 with open(sys.argv[1], "rb") as f:
     tomllib.load(f)' .codex/config.toml 2>/dev/null || TOML_RC=$?
   case "$TOML_RC" in
     0) PASSED="$PASSED, TOML parse" ;;
-    3) SKIPPED="$SKIPPED, TOML parse (python3 has no tomllib)" ;;
+    3) SKIPPED="$SKIPPED, TOML parse (python3 has no tomllib or tomli)" ;;
     *) begin; fail "TOML parse: .codex/config.toml (exit $TOML_RC)"; end "TOML parse" ;;
   esac
 fi
