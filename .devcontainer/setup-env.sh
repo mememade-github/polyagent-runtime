@@ -36,7 +36,7 @@ DOCKER_SOURCE_SOCKET=/var/run/docker-host.sock
 DOCKER_SOCKET=/var/run/docker.sock
 DOCKER_PROXY_LOG=/tmp/polyagent-docker-proxy.log
 DOCKER_SOCKET_LOCK=/tmp/polyagent-docker-socket.lock
-DOCKER_PROXY_CMD="socat UNIX-LISTEN:${DOCKER_SOCKET},fork,mode=660,user=$(id -un),backlog=128 UNIX-CONNECT:${DOCKER_SOURCE_SOCKET}"
+DOCKER_PROXY_CMD="socat -t 86400 UNIX-LISTEN:${DOCKER_SOCKET},fork,mode=660,user=$(id -un),backlog=128 UNIX-CONNECT:${DOCKER_SOURCE_SOCKET}"
 
 docker_proxy_running() {
     [ -S "$DOCKER_SOCKET" ] && [ ! -L "$DOCKER_SOCKET" ] &&
@@ -74,9 +74,12 @@ docker_socket_setup() {
     # feature: the socket's group is 0 or a number another group in this
     # container holds, so the user cannot be given that group without
     # changing the shared socket or joining an unrelated group. A socat proxy
-    # owned by the user (mode 660) forwards to the mounted socket. Limits: if
-    # socat exits later, Docker access is lost until the next container start,
-    # and nothing warns then; the proxy log is $DOCKER_PROXY_LOG.
+    # owned by the user (mode 660) forwards to the mounted socket with -t 86400
+    # so half-closed streams (e.g. non-interactive `docker exec`) are not cut
+    # off at socat's 0.5 s default. Limits: a half-closed stream with no output
+    # from the daemon for 24 h (timer resets on output) still closes; if socat
+    # exits later, Docker access is lost until the next container start, and
+    # nothing warns then; the proxy log is $DOCKER_PROXY_LOG.
     if ! docker_proxy_running; then
         if ! sudo rm -f "$DOCKER_SOCKET" 2>/dev/null; then
             echo "      WARN: could not replace $DOCKER_SOCKET with the proxy; docker access via the socket may be unavailable" >&2

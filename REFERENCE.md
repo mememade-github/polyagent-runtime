@@ -2293,9 +2293,13 @@ never changes the mounted socket, which every container on the daemon shares:
   step, so open a new terminal; a terminal of a VS Code server that was already
   running may need a window reload.
 - Otherwise (group 0, as Docker Desktop hands it over, or a number another group
-  in the container holds), the step starts a `socat` proxy at
+  in the container holds), the step starts a `socat` proxy (`-t 86400`) at
   `/var/run/docker.sock`, owned by the container user with mode 660, and checks
-  that the daemon answers through it. The proxy log is
+  that the daemon answers through it. `-t 86400` prevents half-closed Docker
+  API streams whose client has closed its input (such as non-interactive
+  `docker exec`) from being cut off silently at `socat`'s 0.5 s default; the
+  timer resets on daemon output, so such a stream closes only after 24 hours
+  with no output from the daemon. The proxy log is
   `/tmp/polyagent-docker-proxy.log`. If the proxy exits later, Docker access is
   lost without a warning until the container restarts; restarting the container
   starts it again.
