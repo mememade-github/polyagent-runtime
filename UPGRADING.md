@@ -68,6 +68,9 @@ socket mount + `socat` + `setup-env.sh`).
    [Registering deeper rule folders](REFERENCE.md#registering-deeper-rule-folders),
    [Governance roles](REFERENCE.md#governance-roles), [Verification](REFERENCE.md#verification),
    and [Shared status and verification](REFERENCE.md#shared-status-and-verification).
+   Identify conflicts between custom project rules and behavioral rules 1–5 in
+   `AGENTS.md`; resolve those you are authorized to change, and report each
+   conflict that needs the project owner's decision.
 6. Stage removals and updated/mirrored paths explicitly (`git rm` and explicit
    `git add <paths>`; if `.gitattributes` changed, run
    `git add --renormalize -- <affected-paths>` for affected tracked files),

@@ -2261,11 +2261,11 @@ except `TYPESAFE_API_KEY`, a variable of the same name in the shell that runs
 
 The second column is the value in effect with an unedited copy of
 `.env.example`; where that file leaves a variable empty, the fallback in
-`docker-compose.yml` applies (`DNS_PRIMARY`).
+`docker-compose.yml` applies (`DNS_PRIMARY`, `HOST_WORKSPACE_PATH`).
 
 | Variable | With `.env.example` | Used by | Purpose |
 |----------|---------|---------|---------|
-| `COMPOSE_PROJECT_NAME` | `polyagent-runtime-dev` | docker-compose.yml | Docker namespace |
+| `COMPOSE_PROJECT_NAME` | `polyagent-runtime-dev` | Docker Compose | Docker namespace |
 | `CONTAINER_NAME` | `polyagent-runtime-dev` | docker-compose.yml | Container name |
 | `IMAGE_NAME` | `polyagent-runtime-dev` | docker-compose.yml | Image name |
 | `IMAGE_TAG` | `latest` | docker-compose.yml | Image tag |
@@ -2273,7 +2273,7 @@ The second column is the value in effect with an unedited copy of
 | `TYPESAFE_API_KEY` | *(empty)* | `.devcontainer/.env` | Optional TypeSafe key; store only in `.devcontainer/.env`; load it in the command before a request |
 | `DNS_PRIMARY` | `8.8.8.8` | docker-compose.yml dns | First DNS resolver; set to your network's DNS server if internal hostnames must resolve |
 | `PROJECT_NODE_VERSION` | *(empty)* | Dockerfile ARG | Project Node.js version (empty = not installed) |
-| `HOST_WORKSPACE_PATH` | *(empty)* | docker-compose.yml volumes | Empty binds the parent of `.devcontainer` to `/workspaces`. If that path does not identify the same project for the Docker daemon, set a project path accessible to the daemon. This can occur inside another container, with a remote daemon, or on a host that needs path translation (see [Docker from inside the container](#docker-from-inside-the-container)). On Windows, if the daemon expects `/c/...` paths, `C:\Users\you\my-project` becomes `/c/Users/you/my-project`. |
+| `HOST_WORKSPACE_PATH` | `..` | docker-compose.yml volumes | Empty binds the parent of `.devcontainer` to `/workspaces`. If that path does not identify the same project for the Docker daemon, set a project path accessible to the daemon. This can occur inside another container, with a remote daemon, or on a host that needs path translation (see [Docker from inside the container](#docker-from-inside-the-container)). On Windows, if the daemon expects `/c/...` paths, `C:\Users\you\my-project` becomes `/c/Users/you/my-project`. |
 
 ## Docker from inside the container
 
@@ -2369,7 +2369,7 @@ Project code (when PROJECT_NODE_VERSION is set):
 
 Aliases:
   project-node → Node ${PROJECT_NODE_VERSION}
-  default      → project-node
+  default      → Node ${PROJECT_NODE_VERSION}
 ```
 
 With `PROJECT_NODE_VERSION` set, interactive bash (`vscode`'s shell and the
@@ -2605,15 +2605,14 @@ To skip startup refresh, pass `SKIP_CLAUDE_UPDATE=1`, `SKIP_CODEX_UPDATE=1`, or
 | Agent | Purpose | Invocation |
 |-------|---------|------------|
 | evaluator | Context-isolated evaluation against authorized requirements using observed evidence | For meaningful changes |
-| wip-manager | Multi-session task tracker | When task spans sessions |
+| wip-manager | Multi-session task tracker | For work likely to span sessions, or an explicit planning request |
 
 Current Codex supports in-process subagents and project
 `.codex/agents/*.toml`. The template mirrors these Claude role bodies as Codex
 skills for portable discovery. Independent evaluation uses
 `scripts/meta/run-isolated-role.sh evaluate` in a fresh `codex exec --ephemeral`
-process supplied with the evaluator role body, authorized request, acceptance
-conditions, actual diff, relevant repository facts, execution evidence, and
-repository location in the prompt file, without the modifier's reasoning; the
+process supplied, in the prompt file, with the evaluator role body and the
+inputs that role names, without the modifier's reasoning; the
 helper appends the report destination (its `<output-file>` argument) to the prompt.
 The report destination must be outside the repository or gitignored. The helper
 clears any previous report before execution and fails on process failure or a
@@ -2641,8 +2640,10 @@ the project path was in `trustedWorkspaces`, with or without
 `--dangerously-skip-permissions`. `.agents/hooks.json` registers
 SessionStart and PreToolUse (`run_command`), calling
 `.agents/hooks/claude-hooks-adapter.sh` from `.agents/`. The unmodified Claude
-hooks receive `CLAUDE_PROJECT_DIR` set to the git root of the command's `Cwd`,
-or to `Cwd` itself when it is not inside a repository. When `Cwd` is given but
+hooks receive `CLAUDE_PROJECT_DIR`: `session-start.sh` gets the repository
+root, and so does the gate when the call gives no `Cwd`; otherwise the gate
+gets the git root of the command's `Cwd`, or `Cwd` itself when it is not a
+directory or is not inside a repository. When `Cwd` is given but
 is not a directory, the gate runs from `/` so a push without `-C` (or with
 `git -C .` or `git -C $PWD`) finds no repository and is reported as not
 checked, while an absolute `git -C <path>` still checks that target repository
@@ -2673,17 +2674,25 @@ config visible from the target repository. A push or credential hidden in a
 variable, `eval`, an alias, or a script file is not seen. Each push, the text
 between `;`, `|`, `&`, `(`, `)` and newlines that contains `git … push`, is
 checked against a repository the gate infers from the text: that push's
-`git -C <path>` (a path without spaces, quotes removed; expands `$PWD`,
-`${PWD}`, `$(pwd)`, and `$CLAUDE_PROJECT_DIR` / `${CLAUDE_PROJECT_DIR}`, or
+`git -C <path>` (read up to the first whitespace, so a path that contains a
+space is cut there and the gate resolves the cut path instead; quotes removed;
+expands `$PWD`,
+`${PWD}`, and `$CLAUDE_PROJECT_DIR` / `${CLAUDE_PROJECT_DIR}`, or
 Codex `$CODEX_PROJECT_DIR` / `${CODEX_PROJECT_DIR}`), else
 `CLAUDE_PROJECT_DIR` (Codex: `CODEX_PROJECT_DIR`), else the current directory;
-a preceding `cd` or other variables are not followed. When no repository is found
+a preceding `cd` or other variables are not followed. When the text contains
+`git … push` but no part between those separators does, as with
+`git -C $(pwd) push`, which `(` and `)` split, the whole text is checked as
+one push, with a `git -C <path>` taken from anywhere in it, even from another
+git command; `$(pwd)` is expanded only in that case. The gate therefore does
+not guarantee that each push in a command is checked against its own
+repository or reported as not checked, and exit 0 is not evidence that every
+target was checked. When no repository is found
 for a push, the gate reports `no git repository found at <path>` as not
 checked. The gate does not block force pushes; approval for them is
 the agent's duty in `AGENTS.md` and each vendor's permission settings.
 
-Exit 0 means the gate did not block: it checked and found no match, or the
-command has no `git … push` text. It is not an approval and not evidence that
+Exit 0 means the gate did not block. It is not an approval and not evidence that
 the command is safe. When a step the result depends on fails (unreadable or
 non-JSON input, no command in it, `jq` or `git` missing, a `sed`, `grep`, or
 `git config` error, or no repository found for a push-shaped command), the gate
@@ -2695,9 +2704,11 @@ checked one. In the sessions observed (Claude Code 2.1.332, codex-cli 0.172.0,
 agy 1.5.18) the line never reached the agent: Claude Code recorded it as a hook
 error in its debug log and `stream-json` hook events, `codex exec` showed it
 nowhere in its output, and Antigravity wrote it only to its own log file
-(`--log-file`). To learn whether the gate checked a command, read the Claude Code or
+(`--log-file`). To learn whether the gate reported a command as not checked, read the Claude Code or
 Antigravity record; the observed `codex exec` output does not tell an
-unchecked command from a checked one. No hook requires a verification step before a commit, and none
+unchecked command from a checked one. Because a push target can go unchecked
+without a report (above), the absence of the line from those records does not
+show that every target was checked. No hook requires a verification step before a commit, and none
 scans file contents.
 
 Codex project trust and hook review are covered in
@@ -2709,7 +2720,7 @@ Codex project trust and hook review are covered in
 |-------|-------------|
 | /status | Workspace status |
 | /verify | Run the checks relevant to a change and report what ran, failed, or was skipped |
-| typesafe-ai | TypeSafe workflow skill from [typesafe-ai/skills](https://github.com/typesafe-ai/skills), commit `65a39f393687675ce170e6094757de20370365b9`; MIT; vendored with one local delta: an offline snapshot of the HTTP API reference at `reference/api.md` and the SKILL.md sentence that names it; generated mirror for Codex |
+| typesafe-ai | TypeSafe workflow skill from [typesafe-ai/skills](https://github.com/typesafe-ai/skills), commit `65a39f393687675ce170e6094757de20370365b9`; MIT; vendored with one local delta: an offline snapshot of the HTTP API reference at `reference/api.md` and the SKILL.md sentences that name it and limit it, with local docs and SDK types, to reading and design under behavioral rule 1; generated mirror for Codex |
 
 ### TypeSafe (optional)
 
@@ -2828,10 +2839,10 @@ To run a selected case, set `PYTEST_ADDOPTS='-rs tests/test_workspace.py -k fina
 
 Two tiers, split by cost:
 
-| Tier | Command | When |
-|------|---------|------|
-| Fast checks | `bash scripts/meta/completion-checker.sh` | For a change that touches what it checks; report which checks ran, failed, or were skipped |
-| Template checks | `bash .devcontainer/verify-template.sh` | On demand, not per commit: tools present on the runner, the fast checks once, hook scripts and the Antigravity adapter on synthetic input |
+| Tier | Command | Covers | When |
+|------|---------|--------|------|
+| Fast checks | `bash scripts/meta/completion-checker.sh` | Shell syntax of the tracked `*.sh` files; JSON of `.claude/settings.json`, `.codex/hooks.json`, `.agents/rules.json`, and `.agents/hooks.json`; TOML of `.codex/config.toml`; the tracked-content leak scan; mirror drift; env-sync where [Shared status and verification](#shared-status-and-verification) applies it | For a change that touches what it covers; report which checks ran, failed, or were skipped |
+| Template checks | `bash .devcontainer/verify-template.sh` | Tools present on the runner, the fast checks once, hook scripts and the Antigravity adapter on synthetic input | After a change to the hooks, the adapter, or the fast checker, and in the initialization and upgrade procedures; otherwise on request, not per commit |
 
 `completion-checker.sh` needs no Docker, network, or canonical checkout path,
 and it checks the checkout that contains the script (a worktree's copy checks
@@ -2849,8 +2860,7 @@ run without them. Its hook cases show only the hook scripts' and the
 adapter's output for synthetic input, not a real agent session's rule
 loading, hook invocation, or blocking. It starts no container and creates no
 Docker objects, so observe a normal container start and the healthcheck by
-starting the container as README describes. Run it after changes to the
-hooks, the adapter, or the fast checker.
+starting the container as README describes.
 
 ## Polyagent parity
 
@@ -2866,7 +2876,8 @@ metadata and deletions, not just additions. Other `.agents/` entries
 (`hooks.json`, `hooks/`, `rules.json`) are Antigravity's hand-maintained native
 files; the sync neither compares, checks for symlinks, nor removes them.
 Symlinks are rejected only in the two generated trees and their `.claude/`
-sources. `--dry` exits 0 and prints the number of differences; a failed
+sources, and when `.agents` itself is a symlink. `--dry` exits 0 and prints
+the number of differences; a failed
 `find`, `diff` or `stat` exits 1 before any result is printed or any file is
 changed. The sync copies file content verbatim and does not judge what it
 says; text that only one vendor can use must be made vendor-neutral in the
@@ -2975,7 +2986,8 @@ own changes; upgrade steps are in [UPGRADING.md](UPGRADING.md). Status finds
 nested Git repositories and worktrees, excluding `node_modules` and `.venv`.
 Full and brief output show each repository’s branch, changes and upstream state.
 
-The default tracked-content policy checks public-template identifiers. A private
+The default tracked-content policy checks for the internal identifiers built
+into `scripts/meta/completion-checker.sh`. A private
 project can replace it with its own extended regexes in
 `scripts/meta/leak-patterns.txt`; optional untracked identifiers come from
 `.env/leak-patterns`. Matches report filenames without copying secret values.
@@ -2985,5 +2997,5 @@ scan fails. A `git grep` error, such as a pattern it rejects or a tracked file
 it cannot read, also fails the scan; its messages are not printed because they
 can quote the patterns. In the checker's `Leak patterns:` line, a local file it
 cannot see is reported as `none`. Repositories that already own
-`scripts/meta/verify-env-sync.sh` run it when their `.env` exists. Others have no
+`scripts/meta/verify-env-sync.sh` run it when their `.env` directory exists. Others have no
 additional synchronization check.

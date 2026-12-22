@@ -43,7 +43,11 @@ API contracts, SDK usage, models, limits, and worked examples.
   use available local docs or installed SDK types, state that limitation, and avoid
   inventing version-dependent details.
   This skill keeps a snapshot of the HTTP API reference at `reference/api.md`
-  (docs.typesafe.ai/api.md, fetched 2026-09-19) for that case.
+  (docs.typesafe.ai/api.md, fetched 2026-09-19) for that case. Local docs, SDK
+  types, and the snapshot serve reading and design only: behavioral rule 1 of
+  this repository's `AGENTS.md` requires inspecting the live interface before
+  integrating, so when it cannot be reached, do not integrate from them and
+  report that the live interface could not be inspected.
 
 | Task | Start here; follow the relevant details |
 | --- | --- |

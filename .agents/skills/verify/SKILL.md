@@ -14,7 +14,7 @@ For `all`, run the fast checker:
 bash "${CLAUDE_PROJECT_DIR:-${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}}/scripts/meta/completion-checker.sh"
 ```
 
-It checks shell syntax, the hook and rule JSON files, the Codex TOML, the tracked-content leak scan, and mirror drift, and names the checks that passed, failed, or were not checked. The TOML parse uses `tomllib` (Python 3.11+) or `tomli` when installed, and is reported as `NOT CHECKED` when neither is available; a pass establishes only the checks it names. Run the on-demand template checks, not per commit; they list the tools on the runner, run the fast checker once, and feed synthetic input to the hook scripts, and they start no container:
+It names the checks that passed, failed, or were not checked; a pass establishes only the checks it names. Run the template checks when REFERENCE.md §Verification calls for them, not per commit; that section states what each tier covers, and the template checks start no container:
 
 ```bash
 bash "${CLAUDE_PROJECT_DIR:-${CODEX_PROJECT_DIR:-$(git rev-parse --show-toplevel)}}/.devcontainer/verify-template.sh"
