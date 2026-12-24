@@ -2517,7 +2517,7 @@ the failure.
 
 | Category | Tools |
 |----------|-------|
-| Shell | tmux, zsh, fzf, jq, tree, htop |
+| Shell | tmux, zsh, fzf, jq, shfmt (the pre-push gate needs jq and shfmt), tree, htop |
 | Search | ripgrep (rg), fd-find (fd) |
 | Git | git, git-lfs, gh |
 | Container | docker CLI, docker compose v2, devcontainer CLI |
@@ -2571,7 +2571,7 @@ The template intentionally pulls latest releases at build/run time:
   |----------------------|---------|---------------------------------|-------------------------------|
   | `0` | Reinstalled, already latest, or direct `--update-only` with `SKIP_CODEX_UPDATE=1` | Prints `already latest` when unchanged, or `<before> → <after>` when changed | Silent |
   | `3` | Latest version unchecked (`npm` missing, or registry unreachable with executable binary) | Prints `WARN` | Silent |
-  | `4` | Reinstall failed; working previous install restored | Prints `WARN` + npm output tail | One line on stderr |
+  | `4` | Reinstall failed, or was aborted before npm ran; an installed codex (normally the previous one) still runs | Prints `WARN` + npm output tail | One line on stderr |
   | `5` / other | Reinstall failed with no working binary, or unexpected error (e.g., backup recovery I/O failure) | Prints `WARN` + npm output tail | One line on stderr |
 
   Startup continues in every case. Interactive preflight never writes to
@@ -2639,16 +2639,13 @@ In `agy -p` sessions (agy 1.5.18) Antigravity ran the adapter whether or not
 the project path was in `trustedWorkspaces`, with or without
 `--dangerously-skip-permissions`. `.agents/hooks.json` registers
 SessionStart and PreToolUse (`run_command`), calling
-`.agents/hooks/claude-hooks-adapter.sh` from `.agents/`. The unmodified Claude
-hooks receive `CLAUDE_PROJECT_DIR`: `session-start.sh` gets the repository
-root, and so does the gate when the call gives no `Cwd`; otherwise the gate
-gets the git root of the command's `Cwd`, or `Cwd` itself when it is not a
-directory or is not inside a repository. When `Cwd` is given but
-is not a directory, the gate runs from `/` so a push without `-C` (or with
-`git -C .` or `git -C $PWD`) finds no repository and is reported as not
-checked, while an absolute `git -C <path>` still checks that target repository
-(a relative `-C` resolves from `/`, and the credential check on the command
-text still runs):
+`.agents/hooks/claude-hooks-adapter.sh` from `.agents/`. The adapter runs the
+unmodified Claude hooks: `session-start.sh` with the repository root as
+`CLAUDE_PROJECT_DIR`, and the gate with the call's `Cwd` as the `.cwd` of its
+input, or the repository root when the call gives no `Cwd`. A `Cwd` that is
+not a directory is passed on as it is, so a push that depends on it is
+reported as not checked, while a push to an absolute path and the credential
+check on the command text still work:
 
 | agy event | Claude hook | agy answer |
 |-----------|-------------|------------|
@@ -2665,38 +2662,116 @@ The adapter intercepts `run_command`, not file-editing tools. A hook `deny`
 still blocks under `--dangerously-skip-permissions`.
 
 The pre-push gate is an advisory policy tripwire (see §Privilege boundary),
-not a security sandbox. It reads the command text and does not work out what
-the shell will run. It blocks (exit 2) only on a match: a credential pattern
-in the raw text of any command (including `git commit`, and a command that
-only prints the text), or, when the text contains `git … push` outside quoted
-spans, a literal credential in the `remote.*`, `url.*`, or `credential.*` git
-config visible from the target repository. A push or credential hidden in a
-variable, `eval`, an alias, or a script file is not seen. Each push, the text
-between `;`, `|`, `&`, `(`, `)` and newlines that contains `git … push`, is
-checked against a repository the gate infers from the text: that push's
-`git -C <path>` (read up to the first whitespace, so a path that contains a
-space is cut there and the gate resolves the cut path instead; quotes removed;
-expands `$PWD`,
-`${PWD}`, and `$CLAUDE_PROJECT_DIR` / `${CLAUDE_PROJECT_DIR}`, or
-Codex `$CODEX_PROJECT_DIR` / `${CODEX_PROJECT_DIR}`), else
-`CLAUDE_PROJECT_DIR` (Codex: `CODEX_PROJECT_DIR`), else the current directory;
-a preceding `cd` or other variables are not followed. When the text contains
-`git … push` but no part between those separators does, as with
-`git -C $(pwd) push`, which `(` and `)` split, the whole text is checked as
-one push, with a `git -C <path>` taken from anywhere in it, even from another
-git command; `$(pwd)` is expanded only in that case. The gate therefore does
-not guarantee that each push in a command is checked against its own
-repository or reported as not checked, and exit 0 is not evidence that every
-target was checked. When no repository is found
-for a push, the gate reports `no git repository found at <path>` as not
-checked. The gate does not block force pushes; approval for them is
-the agent's duty in `AGENTS.md` and each vendor's permission settings.
+not a security sandbox. It reads the command text and blocks (exit 2) only on
+a match: a credential pattern in the raw text of any command (including
+`git commit`, and a command that only prints the text), or a push in the text
+(defined below) when the git config the gate resolves for it stores a literal
+credential under `remote.*`, `url.*`, or `credential.*`. That config is not
+always the one the push uses, as the doubts below show. The gate does not block
+force pushes; approval for them is the agent's duty in `AGENTS.md` and each
+vendor's permission settings.
+
+The Claude and Codex entries share `.claude/hooks/pre-push-gate-core.sh` and
+`.claude/hooks/pre-push-gate.jq` and differ only in the exit code for "not
+checked". For a command that contains `git` and `push` once quotes, backslashes,
+`$`, and newlines are deleted, the core parses the text with `shfmt` and walks
+the syntax tree in the order of the text:
+
+- **Push**: a word `git`, or a path ending in `/git`, whose subcommand, or any
+  later word of the same simple command, is the word `push`. This covers
+  `git lfs push` and `git subtree push`; it also means that `git stash push`,
+  `git log --grep push`, and `git commit -m push` are checked like pushes, so
+  they are blocked in a repository that stores a credential. Pushes are found
+  wherever a command can stand, including substitutions and here-documents that
+  expand them. Text inside a longer quoted word, comments, and the literal text
+  of here-documents is data. Words count when they are static, that is, made
+  only of unquoted text without glob, brace, or tilde syntax, `\x` (read as
+  `x`), `'…'`, `"…"` without an expansion, and `$'…'` without a backslash.
+  `$'…'` with a backslash, `$"…"`, and expansions are not static, except the
+  spellings of the directory named next.
+- **Directory**: it starts at the `.cwd` of the hook input and moves with each
+  `cd <static path>` or `cd -- <static path>`. A `cd` inside a subshell, a
+  substitution, a coprocess, or a function body counts only inside it. Each
+  branch of an `if` or `case` starts where the condition or the tested word
+  leaves the directory; after the clause, and after a loop, every directory that
+  a branch or up to two passes of the loop can leave is possible, and so is the
+  one where the branches or the loop began. A push is checked in each possible
+  directory. `$PWD`, `${PWD}`, `$(pwd)`, and `` `pwd` `` stand for the
+  directory followed.
+- **Repository**: the gate runs `cd` along the followed path and asks git
+  itself, with the push's own `-C`, `--git-dir`, `--work-tree`, `--bare`, and
+  leading `GIT_DIR=`. It runs no other part of the command.
+
+A stored credential found for any push blocks, even when the gate has a doubt
+about that push or could not check another one.
+
+Some doubts do not stop the check: the push is still checked in the directory
+where the shell was last known to be, a stored credential there blocks, and
+only a clean result is reported as not checked. The doubts are:
+
+- an earlier `cd` in any other form (a variable, an option, `cd -`, `cd` alone),
+  until a `cd` to an absolute static path;
+- another `GIT_*` variable, `HOME`, or `XDG_CONFIG_HOME` is set in front of the
+  push, or `GIT_DIR` is set there to a value that is not static;
+- the push runs under another command, as in `timeout 60 git push`; even
+  `echo git push` counts, because the gate does not know what the command does
+  with its arguments;
+- `-c`, `--config-env`, `--namespace`, or `--attr-source` before the subcommand
+  has a separate value that is not static, or `-c` or `--config-env` sets a key
+  under `remote.*`, `url.*`, `credential.*`, `include.*`, or `includeIf.*`: the
+  gate does not pass these options to git.
+
+In these cases a push is not checked at all, and the gate reports that unless
+another push blocks:
+
+- the hook input has no command or is not JSON, `jq`, `shfmt`, or `git` is
+  missing, a file of the gate is missing, a step fails, or the text does not
+  parse;
+- the check needs more than 4 seconds; the vendors stop the hook after 5. Each
+  external program the core starts is killed at that deadline, and later pushes
+  are not checked, but the shell's own work between those programs is not timed.
+  A stored credential found before the deadline still blocks;
+- there is no absolute `.cwd` and no `cd` to an absolute path before the push,
+  or a followed directory does not exist. A push whose first repository option
+  is an absolute path does not depend on either and is still checked;
+- git cannot use a repository or read its config for the push; the cause gives
+  the first line of git's own message with credential patterns masked, or says
+  `diagnostic masked/unavailable`;
+- the subcommand, an option before it, or the value of a repository option is
+  not static, or git's option is not one the gate knows.
+
+A kind of command that the gate does not know in the syntax tree is reported as
+not checked too, and the pushes inside it are still checked.
+
+The gate does not simulate execution. It takes every static `cd` outside the
+bodies named above to run and succeed, in the order of the text, whatever
+`exit`, `break`, `continue`, a failure before `&&` or `||`, `!`, a redirection, a
+pipe, `&`, or `;&` in a `case` would change, and it also checks a push that the
+shell would never reach. It does not follow functions, aliases, `source`, `eval`,
+scripts, variables set or exported by an earlier statement, dynamic paths, or
+any other way to change the directory (`pushd`, `command cd`, `CDPATH`). So a
+push can be checked in another directory or repository than the one it uses, and
+the gate does not report that.
+
+The gate also does not see, and does not report, a push that the text does not
+show as one: in a script file, behind a shell or git alias, in a string given to
+`eval` or `bash -c`, or in the literal body of a here-document, which is not read
+as commands even when a shell is its reader (`bash <<EOF`). A `git` word that is
+not static (`$GIT push`, `$'\147it' push`, `$"git" push`) is not recognized
+either, nor is a `push` that is not static after a static subcommand
+(`git lfs $X`, `git lfs $"push"`). A subcommand that is not static (`git $X`) is
+reported as not checked when the text passes the `git` and `push` test above,
+and otherwise not seen. The text is read as shfmt 3.4.3 parses it, as bash
+(`coproc git push | cat`, for example, is parsed as a coprocess named `git`, and
+what `&&`, `||`, or `|` joins to a function definition as part of its body); a
+session shell that is not bash (Claude Code's was zsh where this was observed)
+can run the same text differently. So exit 0 is not evidence that every target
+was checked.
 
 Exit 0 means the gate did not block. It is not an approval and not evidence that
-the command is safe. When a step the result depends on fails (unreadable or
-non-JSON input, no command in it, `jq` or `git` missing, a `sed`, `grep`, or
-`git config` error, or no repository found for a push-shaped command), the gate
-writes `pre-push gate: not checked: <cause>` to stderr and does not block. The Claude gate then exits 1, which Claude Code's hooks documentation
+the command is safe. A command that was not checked gets one line on stderr,
+`pre-push gate: not checked: <causes>`, with all causes joined by `; `, and is
+not blocked. The Claude gate then exits 1, which Claude Code's hooks documentation
 defines as a non-blocking error for PreToolUse. The Codex gate exits 0,
 because the Codex hooks documentation defines only exit 0 and exit 2 for
 PreToolUse, so on Codex an unchecked command has the same exit code as a
@@ -2855,8 +2930,8 @@ The Codex TOML parse uses python3's `tomllib` (Python 3.11 or later) or
 a check failed, and 2 when nothing failed but a required check (the fast
 checks or the hook cases) could not run. An optional tool missing from the
 runner (Docker, the agent CLIs, node, python3, uv) does not change the exit
-code; the fast checks and the hook cases need git and jq and fail or do not
-run without them. Its hook cases show only the hook scripts' and the
+code. The fast checks need git and jq, and the hook cases need git, jq, and
+shfmt; without them they fail or do not run. Its hook cases show only the hook scripts' and the
 adapter's output for synthetic input, not a real agent session's rule
 loading, hook invocation, or blocking. It starts no container and creates no
 Docker objects, so observe a normal container start and the healthcheck by

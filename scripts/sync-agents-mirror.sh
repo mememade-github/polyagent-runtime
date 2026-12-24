@@ -22,10 +22,12 @@
 #   .claude/agents/<X>.md → .agents/skills/<X>/SKILL.md  (file → skill directory)
 #
 # Excluded: .claude/hooks/ (Codex uses .codex/hooks/), .claude/settings.json.
-# Symlink rejection and comparison cover only the generated trees and their
-# .claude/ sources. A failed find, diff, or stat stops the script before
-# it reports a result or changes anything.
-# Vendor losses: frontmatter tools/model/color — Codex ignores; body preserved.
+# Symlinks are rejected in the generated trees, in their .claude/ sources, and
+# as .agents itself. Comparison covers the content and file modes of the
+# generated trees. A failed find, diff, or stat stops the script before it
+# reports a result or changes anything.
+# Vendor losses: Claude-specific frontmatter (such as tools, model, maxTurns,
+# color) is copied but does not configure the Codex role.
 # =============================================================================
 set -e
 

@@ -47,6 +47,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     docker.io \
     # socat — Docker socket proxy (setup-env.sh step 1)
     socat \
+    # shfmt — command parser of the pre-push gate (.claude/hooks/pre-push-gate-core.sh)
+    shfmt \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     # Node.js LTS — Codex CLI infrastructure
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
@@ -76,7 +78,8 @@ RUN mkdir -p /commandhistory /workspaces \
 
 USER ${USERNAME}
 
-# PATH: include static paths so Claude Code + uv always resolve
+# PATH: ~/.local/bin holds claude, agy, uv and the codex launcher link. Set here,
+# not only in .bashrc, so they also resolve in shells that do not read it.
 ENV HOME=/home/${USERNAME} \
     NVM_DIR=/home/${USERNAME}/.nvm \
     PATH=/home/${USERNAME}/.local/bin:${PATH}
@@ -207,6 +210,6 @@ USER ${USERNAME}
 WORKDIR /workspaces
 
 # ENTRYPOINT: runs on every container start (including docker compose up -d)
-# → setup-env.sh auto-runs to set permissions, SSH, and Claude CLI version sync.
+# → runs setup-env.sh (its numbered steps say what it sets up), then execs CMD.
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["sleep", "infinity"]

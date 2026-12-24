@@ -1,6 +1,9 @@
 #!/bin/bash
 # =============================================================================
-# Polyagent DevContainer — Environment Setup (postCreateCommand)
+# Polyagent DevContainer — Environment Setup
+# =============================================================================
+# Run by entrypoint.sh on every container start, and also by VS Code's
+# postCreateCommand when the container is created; the two runs can overlap.
 # =============================================================================
 set -e
 
@@ -192,8 +195,8 @@ fi
 # Skip with SKIP_CODEX_UPDATE=1.
 # Do NOT use `codex update`: its built-in updater runs `npm install -g
 # @openai/codex` against the default global prefix, which the unprivileged
-# vscode user cannot write. The Dockerfile installs Codex to ~/.npm-global, so
-# mirror that install command here.
+# vscode user cannot write. The Dockerfile installs Codex to ~/.npm-global, and
+# codex-launcher, called below with --update-only, updates it there.
 step "Codex CLI version..."
 CODEX_NPM_PREFIX="${HOME}/.npm-global"
 CODEX_REAL_BIN="${CODEX_NPM_PREFIX}/bin/codex"
@@ -243,7 +246,7 @@ else
             echo "      WARN: could not check the latest Codex version (npm missing or registry unreachable); continuing with ${AFTER:-unknown}"
             ;;
         4)
-            echo "      WARN: Codex reinstall failed; restored previous ${AFTER:-unknown}"
+            echo "      WARN: Codex reinstall failed or was aborted; continuing with installed ${AFTER:-unknown} (normally the previous version)"
             ;;
         5)
             echo "      WARN: Codex reinstall failed; no working codex is installed"
